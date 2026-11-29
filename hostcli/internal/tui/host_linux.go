@@ -146,9 +146,16 @@ func (b *HostBackend) ControlService(instance *inspect.Instance, verb, target st
 		return err
 	}
 	defer lock.Close()
-	id := instance.Bot.ID
+	fresh, err := inspect.Discover(b.Directory, b.Docker)
+	if err != nil {
+		return err
+	}
+	if fresh == nil || fresh.Version != instance.Version || fresh.Bot.ID != instance.Bot.ID || fresh.Gateway.ID != instance.Gateway.ID {
+		return errors.New("实例状态或容器身份已变化，请刷新后再试")
+	}
+	id := fresh.Bot.ID
 	if target == "gateway" {
-		id = instance.Gateway.ID
+		id = fresh.Gateway.ID
 	}
 	_, err = b.Docker(verb, id)
 	return err
@@ -291,6 +298,7 @@ func (b *HostBackend) ShowEntryStatus(instance *inspect.Instance, out io.Writer)
 		if verifyErr != nil {
 			return errors.New("当前为 v2/v3 代理状态，请通过 tgcloud --py-menu 或 tgcloud proxy check 检查入口")
 		}
+		// The Python status probe owns its timeout, including per-entry checks.
 		cmd := exec.Command(cliCmd, "proxy", "check")
 		cmd.Stdout = out
 		cmd.Stderr = out
@@ -353,6 +361,7 @@ func (b *HostBackend) RenewHTTPSDryRun(_ *inspect.Instance, domain string, out i
 	if verifyErr != nil {
 		return err
 	}
+	// Python bounds each domain's renewal and owns interruption cleanup.
 	cmd := exec.Command(cliCmd, "proxy", "maintain", "--dry-run", "--yes", "--authorize-proxy")
 	cmd.Stdout = out
 	cmd.Stderr = out

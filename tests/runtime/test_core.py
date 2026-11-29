@@ -1032,6 +1032,29 @@ class RcloneConfigTests(unittest.TestCase):
         )
         client.remote_size.assert_not_awaited()
 
+    def test_cloud_drive_move_reconciles_uncertain_failures(self) -> None:
+        from tgcloud.storage.rclone import MoveUncertainError, RcloneError
+
+        client = RcloneClient(SimpleNamespace(cd2_target="Telegram", storage_backend="clouddrive2"))
+        client._run = AsyncMock(side_effect=RcloneError("timeout"))
+
+        # Completed rename discovered via post-error probe returns cleanly for size verification.
+        client.exists = AsyncMock(side_effect=[False, True])
+        asyncio.run(client.move(".uploading-1-file.bin", "file.bin"))
+
+        # Still at source only -> re-raise retryable RcloneError.
+        client.exists = AsyncMock(side_effect=[True, False])
+        with self.assertRaises(RcloneError) as ctx:
+            asyncio.run(client.move(".uploading-1-file.bin", "file.bin"))
+        self.assertNotIsInstance(ctx.exception, MoveUncertainError)
+
+        # Ambiguous outcomes (both exist, neither exists, or probe failure) -> MoveUncertainError.
+        for outcomes in ([True, True], [False, False], [RcloneError("probe failed")]):
+            with self.subTest(outcomes=outcomes):
+                client.exists = AsyncMock(side_effect=outcomes)
+                with self.assertRaises(MoveUncertainError):
+                    asyncio.run(client.move(".uploading-1-file.bin", "file.bin"))
+
     def test_existing_config_is_reconciled_with_new_settings(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             config_path = Path(temp) / "rclone.conf"

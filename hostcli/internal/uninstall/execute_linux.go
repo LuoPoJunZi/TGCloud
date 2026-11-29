@@ -17,38 +17,66 @@ import (
 
 func Supported() bool { return true }
 
-func Run(args []string, progress io.Writer) (any, error) {
-	if len(args) == 0 {
-		return nil, errors.New("卸载子命令参数无效")
-	}
-	action := args[0]
+func parseUninstallArgs(action string, args []string) (Options, bool, error) {
 	opts := Options{PurgeData: true, PurgeBackups: true}
 	jsonOutput := false
 	confirmed := false
-	for i := 1; i < len(args); i++ {
+	modeCount := 0
+	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--keep-data":
 			opts.PurgeData = false
 			opts.PurgeBackups = false
+			modeCount++
 		case "--purge-data":
 			opts.PurgeData = true
 			opts.PurgeBackups = false
+			modeCount++
 		case "--purge-all":
 			opts.PurgeData = true
 			opts.PurgeBackups = true
+			modeCount++
 		case "--json":
 			jsonOutput = true
 		case "--yes":
 			confirmed = true
 		case "--plan":
 			if i+1 >= len(args) {
-				return nil, errors.New("缺少 --plan 摘要参数")
+				return Options{}, false, errors.New("缺少 --plan 摘要参数")
 			}
 			i++
 			opts.PlanDigest = args[i]
 		default:
-			return nil, errors.New("未知卸载参数：" + args[i])
+			return Options{}, false, errors.New("未知卸载参数：" + args[i])
 		}
+	}
+	if modeCount > 1 {
+		return Options{}, false, errors.New("卸载数据保留参数冲突；请只指定一种模式")
+	}
+	switch action {
+	case "check":
+		return opts, jsonOutput, nil
+	case "run":
+		if !confirmed {
+			return Options{}, false, errors.New("执行卸载必须显式传入 --yes 确认")
+		}
+		if modeCount == 0 {
+			return Options{}, false, errors.New("执行卸载必须显式指定 --keep-data、--purge-data 或 --purge-all")
+		}
+		return opts, jsonOutput, nil
+	default:
+		return Options{}, false, errors.New("卸载子命令参数无效")
+	}
+}
+
+func Run(args []string, progress io.Writer) (any, error) {
+	if len(args) == 0 {
+		return nil, errors.New("卸载子命令参数无效")
+	}
+	action := args[0]
+	opts, jsonOutput, err := parseUninstallArgs(action, args[1:])
+	if err != nil {
+		return nil, err
 	}
 	if _, err := inspect.DockerPreflight(false); err != nil {
 		return nil, err
@@ -70,9 +98,6 @@ func Run(args []string, progress io.Writer) (any, error) {
 		fmt.Fprintln(progress, "TGCLOUD_UNINSTALL_CHECK=OK；只是预检，不是已经卸载")
 		return nil, nil
 	case "run":
-		if !confirmed {
-			return nil, errors.New("执行卸载必须显式传入 --yes 确认")
-		}
 		plan, err := BuildPlan(paths, opts, inspect.RunDocker, hostutil.Mountpoints)
 		if err != nil {
 			return nil, err
@@ -118,6 +143,13 @@ func Execute(plan *Plan, docker inspect.DockerRunner, mountFn func() ([]string, 
 
 	if plan.Summary.HasHTTPSRoute && !plan.RemoveProxy {
 		return errors.New("共享代理仍有其他活动路由或外部接入，请先通过 tgcloud 管理菜单移除对应路由后再卸载")
+	}
+
+	if len(rechecked.keepDataRoutes) != 0 {
+		if err := clearProxyRoutesOnKeepData(rechecked.keepDataRoutes, os.Rename); err != nil {
+			return err
+		}
+		logLine(progress, "已移除全部所选 HTTPS 路由。")
 	}
 
 	order := []string{lanContainer, inspect.BotName, inspect.GatewayName}
@@ -212,6 +244,122 @@ func Execute(plan *Plan, docker inspect.DockerRunner, mountFn func() ([]string, 
 
 	if plan.PurgeBackups {
 		cleanupManagerIfUnused(plan.Paths, afterContainers, afterNetworks, mountFn, progress)
+	}
+	if pathExists(plan.Paths.ProxyRoot) {
+		finalState, present, err := readProxyState(plan.Paths.ProxyRoot)
+		if err != nil {
+			return err
+		}
+		if present {
+			if _, still := finalState.Domains[editionKey]; still {
+				return errors.New("所选 HTTPS 路由仍存在；卸载复检未通过")
+			}
+		}
+	}
+	return nil
+}
+
+type proxyRouteFile struct {
+	path   string
+	body   string
+	mode   os.FileMode
+	exists bool
+}
+
+func keepDataRouteFiles(proxyRoot string) ([]proxyRouteFile, error) {
+	const httpOnlyDefaultConf = "server {\n    listen 80 default_server;\n    listen [::]:80 default_server;\n    server_name _;\n    return 444;\n}\n"
+	confDir := filepath.Join(proxyRoot, "nginx", "conf.d")
+	var files []proxyRouteFile
+	if pathExists(confDir) {
+		files = append(files,
+			proxyRouteFile{path: filepath.Join(confDir, "20-"+editionKey+".conf")},
+			proxyRouteFile{path: filepath.Join(confDir, "10-acme-bootstrap.conf")},
+			proxyRouteFile{path: filepath.Join(confDir, "00-default.conf"), body: httpOnlyDefaultConf, mode: 0644},
+		)
+	}
+	files = append(files, proxyRouteFile{
+		path: filepath.Join(proxyRoot, "state", "domains.json"),
+		body: "{\"domains\":{},\"project\":\"tgcloud\",\"version\":1}\n",
+		mode: 0600,
+	})
+	checked := files[:0]
+	for _, file := range files {
+		if err := checkedPath(filepath.Dir(file.path)); err != nil {
+			return nil, err
+		}
+		info, err := os.Lstat(file.path)
+		if !hostutil.SafePath(file.path, false) ||
+			(!errors.Is(err, os.ErrNotExist) && (err != nil || !info.Mode().IsRegular())) {
+			return nil, errors.New("共享代理路由配置经过链接或不是安全的常规文件；停止卸载")
+		}
+		file.exists = err == nil
+		if file.exists || file.body != "" {
+			checked = append(checked, file)
+		}
+	}
+	return checked, nil
+}
+
+// Stage all writes on their destination filesystems before moving any active
+// file. Renaming the original into the private stage preserves its inode, mode
+// and content and allows rollback without allocating a new copy on disk.
+func clearProxyRoutesOnKeepData(files []proxyRouteFile, rename func(string, string) error) (retErr error) {
+	type stagedFile struct {
+		dir     string
+		changed bool
+	}
+	staged := make([]stagedFile, len(files))
+	defer func() {
+		rollback := retErr != nil
+		for i := len(staged) - 1; i >= 0; i-- {
+			stage, file := staged[i], files[i]
+			if stage.dir == "" {
+				continue
+			}
+			if rollback && stage.changed {
+				var err error
+				if file.exists {
+					err = os.Rename(filepath.Join(stage.dir, "original"), file.path)
+				} else {
+					err = os.Remove(file.path)
+				}
+				if err != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("共享代理路由恢复失败，保留暂存目录 %s：%w", stage.dir, err))
+					continue
+				}
+			}
+			if err := os.RemoveAll(stage.dir); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("共享代理路由暂存清理失败：%w", err))
+			}
+		}
+	}()
+
+	for i, file := range files {
+		dir, err := os.MkdirTemp(filepath.Dir(file.path), ".uninstall-route-")
+		if err != nil {
+			return fmt.Errorf("无法在代理目录暂存路由变更，尚未修改路由或容器：%w", err)
+		}
+		staged[i].dir = dir
+		if file.body != "" {
+			if err := hostutil.AtomicWrite(filepath.Join(dir, "next"), []byte(file.body), file.mode); err != nil {
+				return fmt.Errorf("准备共享代理路由失败，尚未修改路由或容器：%w", err)
+			}
+		}
+	}
+	for i, file := range files {
+		stage := &staged[i]
+		if file.exists {
+			if err := rename(file.path, filepath.Join(stage.dir, "original")); err != nil {
+				return fmt.Errorf("保存原共享代理路由失败，停止卸载：%w", err)
+			}
+			stage.changed = true
+		}
+		if file.body != "" {
+			if err := rename(filepath.Join(stage.dir, "next"), file.path); err != nil {
+				return fmt.Errorf("发布共享代理路由失败，停止卸载：%w", err)
+			}
+			stage.changed = true
+		}
 	}
 	return nil
 }
@@ -312,8 +460,15 @@ func safeDeleteTree(target string, allowed []string, mountFn func() ([]string, e
 	if !slices.Contains(allowed, target) {
 		return errors.New("删除目标不在本次已确认的精确目录白名单中")
 	}
-	if err := checkedPath(target); err != nil {
+	if err := checkedPath(filepath.Dir(target)); err != nil {
 		return err
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || (!info.IsDir() && !info.Mode().IsRegular()) {
+			return errors.New("删除目标经过链接或类型不受支持；停止")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("无法核对删除目标；停止")
 	}
 	points, err := mountFn()
 	if err != nil {

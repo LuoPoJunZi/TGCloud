@@ -37,7 +37,7 @@ def usage(connection, user_id: int, now: float, zone_name: str) -> dict:
     active = connection.execute(
         "SELECT COUNT(*) FROM tasks WHERE sender_id=? AND (state IN "
         "('reserved','downloading','streaming','uploading','verifying','finalizing') "
-        "OR id IN (SELECT task_id FROM quota_slots))", (user_id,)).fetchone()[0]
+        "OR (cancel_requested=0 AND id IN (SELECT task_id FROM quota_slots)))", (user_id,)).fetchone()[0]
     result.update(completed_bytes=completed, reserved_bytes=reserved, queued=queued, active=active,
                   available_bytes=max(0, result["daily_bytes"] - completed - reserved) if result["daily_bytes"] else None)
     return result
@@ -65,7 +65,7 @@ def slot_available(connection, user_id: int, task_id: int) -> bool:
     count = connection.execute(
         "SELECT COUNT(*) FROM tasks WHERE sender_id=? AND id!=? AND (state IN "
         "('reserved','downloading','streaming','uploading','verifying','finalizing') "
-        "OR id IN (SELECT task_id FROM quota_slots))", (user_id, task_id)).fetchone()[0]
+        "OR (cancel_requested=0 AND id IN (SELECT task_id FROM quota_slots)))", (user_id, task_id)).fetchone()[0]
     return count < limit
 
 

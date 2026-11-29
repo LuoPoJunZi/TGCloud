@@ -78,6 +78,7 @@ class TaskService:
         self._progress: dict[int, dict[str, Any]] = {}
         self._download_guards: dict[int, Any] = {}
         self._watch_messages: dict[int, Any] = {}
+        self._watch_last_text: dict[int, str] = {}
         self.download_tasks: dict[int, asyncio.Task[None]] = {}
         self.upload_tasks: dict[int, asyncio.Task[None]] = {}
         self.recent_download_errors: deque[float] = deque(maxlen=50)

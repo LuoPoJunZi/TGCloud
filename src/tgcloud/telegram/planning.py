@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import time
@@ -118,6 +119,7 @@ async def submit(owner, actor, plan_id, revision):
             owner.listener,
             {
                 "sender_id": actor,
+                "chat_id": p["chat"],
                 "read_identity": p["identity"],
                 "source_id": p["source"],
                 "message_id": p["message"],
@@ -514,7 +516,7 @@ async def _callback_batch(owner, event, actor, repo, action, args) -> bool:
                 try:
                     await submit(owner, actor, pid, rev)
                     good += 1
-                except (ValueError, RuntimeError):
+                except (ValueError, RuntimeError, PermissionError, OSError, asyncio.TimeoutError):
                     pass
             await output(
                 event,

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from telethon import events
+from telethon.errors import MessageNotModifiedError
 
 from tgcloud.domain.actors import current_user, user_event
 from tgcloud.domain.naming import (
@@ -254,21 +255,38 @@ class TelegramHandlers:
         )
 
     async def _watch_loop(self) -> None:
+        last_texts = vars(self).setdefault("_watch_last_text", {})
         while not self._stop.is_set():
             for task_id, message in list(self._watch_messages.items()):
+                if self._watch_messages.get(task_id) is not message:
+                    continue
                 task = self.db.get(task_id)
                 if task is None or not self._authorized(task["sender_id"]):
                     self._watch_messages.pop(task_id, None)
+                    last_texts.pop(task_id, None)
                     continue
                 text = self._format_task(task, verbose=True)
-                try:
-                    if text != getattr(message, "raw_text", None):
-                        await asyncio.wait_for(message.edit(text), timeout=5)
-                except Exception:  # noqa: BLE001 - Telegram progress is best-effort
-                    self._watch_messages.pop(task_id, None)
-                    self.log.warning("进度订阅更新失败，已停止订阅 #%s", task_id)
+                previous = last_texts.get(task_id, getattr(message, "raw_text", None))
+                if text != previous:
+                    edited = None
+                    try:
+                        edited = await asyncio.wait_for(message.edit(text), timeout=5)
+                    except MessageNotModifiedError:
+                        pass
+                    except Exception:  # noqa: BLE001 - Telegram progress is best-effort
+                        if self._watch_messages.get(task_id) is message:
+                            self._watch_messages.pop(task_id, None)
+                            last_texts.pop(task_id, None)
+                            self.log.warning("进度订阅更新失败，已停止订阅 #%s", task_id)
+                        continue
+                    if self._watch_messages.get(task_id) is not message:
+                        continue
+                    if edited is not None:
+                        self._watch_messages[task_id] = edited
+                    last_texts[task_id] = text
                 if task["state"] in {*FAILED_STATES, "completed", "confirmed", "cancelled"}:
                     self._watch_messages.pop(task_id, None)
+                    last_texts.pop(task_id, None)
             await asyncio.sleep(5)
 
     async def _notify(self, message: str) -> None:

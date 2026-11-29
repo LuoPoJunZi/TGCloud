@@ -209,3 +209,81 @@ class FamilyTests(unittest.IsolatedAsyncioTestCase):
             await self.service._watch_loop()
         self.assertEqual(self.service._watch_messages, {})
         message.edit.assert_not_called()
+
+    async def test_watch_loop_survives_unchanged_and_message_not_modified(self):
+        from telethon.errors import MessageNotModifiedError
+
+        task = self.task(self.admin, state="downloading")
+        message = SimpleNamespace(raw_text="stale-client-text", edit=AsyncMock(side_effect=[
+            MessageNotModifiedError(request=None),
+            None,
+        ]))
+        self.service._watch_messages = {task["id"]: message}
+        self.service._watch_last_text = {}
+        self.service._stop = asyncio.Event()
+        ticks = 0
+
+        async def step(_seconds):
+            nonlocal ticks
+            ticks += 1
+            if ticks == 1:
+                pass  # Unchanged text must not trigger another edit or unsubscribe.
+            elif ticks == 2:
+                self.db.update(task["id"], state="completed")
+            else:
+                self.service._stop.set()
+
+        from unittest.mock import patch
+        with patch("tgcloud.telegram.handlers.asyncio.sleep", side_effect=step):
+            await self.service._watch_loop()
+        self.assertEqual(message.edit.await_count, 2)
+        self.assertEqual(self.service._watch_messages, {})
+        self.service.log.warning.assert_not_called()
+
+    async def test_watch_in_flight_edit_preserves_replacement_subscription(self):
+        from unittest.mock import patch
+
+        from telethon.errors import MessageNotModifiedError
+
+        task = self.task(self.admin, state="downloading")
+        task_id = task["id"]
+
+        for result in (SimpleNamespace(), MessageNotModifiedError(request=None), RuntimeError("edit failed")):
+            with self.subTest(result=type(result).__name__):
+                self.service._stop = asyncio.Event()
+                new_message = SimpleNamespace(raw_text="new reply")
+                event = SimpleNamespace(sender_id=self.admin, chat_id=self.admin, is_private=True,
+                                        reply=AsyncMock(return_value=new_message))
+
+                async def edit(_text, *, result=result, event=event):
+                    await self.service._handle_command(event, f"/watch {task_id}")
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+
+                async def stop(_seconds):
+                    self.service._stop.set()
+
+                self.service._watch_messages[task_id] = SimpleNamespace(raw_text="stale", edit=edit)
+                self.service._watch_last_text[task_id] = "stale"
+                with patch("tgcloud.telegram.handlers.asyncio.sleep", side_effect=stop):
+                    await self.service._watch_loop()
+                self.assertIs(self.service._watch_messages[task_id], new_message)
+                self.assertEqual(self.service._watch_last_text[task_id], event.reply.await_args.args[0])
+        self.service.log.warning.assert_not_called()
+
+    async def test_missing_and_invalid_task_ids_return_consistent_response(self):
+        self.grant()
+        event = SimpleNamespace(sender_id=123, chat_id=123, is_private=True,
+                                reply=AsyncMock(), answer=AsyncMock(), edit=AsyncMock())
+        with user_scope(123):
+            for command in ("/task", "/cancel", "/retry", "/stream", "/watch", "/confirm", "/restart", "/recover"):
+                for raw_id in ("999999", "0", "-5"):
+                    await self.service._handle_command(event, f"{command} {raw_id}")
+                    self.assertEqual(event.reply.call_args.args[0], "没有找到这个任务。")
+            await self.service._handle_command(event, "/task")
+            self.assertIn("正确格式：/task", event.reply.call_args.args[0])
+            await self.service._handle_command(event, "/task not_an_int")
+            self.assertIn("正确格式：/task", event.reply.call_args.args[0])
+            await self.service._handle_command(event, "/confirm all")
+            self.assertIn("人工确认", event.reply.call_args.args[0])

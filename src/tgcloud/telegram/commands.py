@@ -361,8 +361,8 @@ class CommandHandlers:
             return
         if command in {"/task", "/watch", "/retry", "/cancel", "/stream", "/confirm", "/restart", "/recover"}:
             task_id = self._parse_task_id(parts)
-            task = self.db.get(task_id) if task_id else None
-            if task and task["sender_id"] != actor:
+            task = self.db.get(task_id) if task_id and task_id > 0 else None
+            if task_id is not None and (task_id <= 0 or task is None or task["sender_id"] != actor):
                 await event.reply("没有找到这个任务。")
                 return
         if command == "/start":
@@ -400,8 +400,10 @@ class CommandHandlers:
             if task is None:
                 await event.reply("用法：/watch <任务编号>")
             else:
-                message = await event.reply(self._format_task(task, verbose=True))
+                rendered = self._format_task(task, verbose=True)
+                message = await event.reply(rendered)
                 self._watch_messages[task_id] = message
+                vars(self).setdefault("_watch_last_text", {})[task_id] = rendered
         elif command in {"/pause", "/resume"}:
             self.db.set_paused(command == "/pause")
             await event.reply(

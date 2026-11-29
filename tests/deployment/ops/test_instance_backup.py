@@ -72,6 +72,13 @@ class SnapshotTests(SnapshotFixture):
             self.create(instance, docker, target)
         self.assertFalse(docker.calls)
 
+    def test_empty_config_directory_refused_before_stopping_services(self):
+        instance, docker, target = self.fixture()
+        (instance.directory / "config/rclone/rclone.conf").unlink()
+        with self.assertRaisesRegex(ValueError, "覆盖不完整"):
+            self.create(instance, docker, target)
+        self.assertFalse(docker.calls)
+
     def test_originally_stopped_bot_is_not_started(self):
         instance, docker, target = self.fixture()
         docker.states[instance.product.bot_container]["running"] = False

@@ -104,3 +104,21 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.failure_kind, kind)
                 self.assertIn(label, result.detail)
                 self.assertNotIn("PRIVATE_SECRET", result.detail)
+
+    async def test_member_non_auth_failure_does_not_trigger_admin_review_alert(self):
+        self.configure(notifications=True)
+        self.service.snapshot.disk_free = 200
+        member_task, _ = self.db.create_task(
+            chat_id=22, sender_id=22, message_id=10, file_name="member.mp4", file_size=5,
+        )
+        self.db.update(member_task["id"], state="upload_failed_retained", failure_kind="network")
+        await notifications.tick(self.service, now=10000)
+        self.service.client.send_message.assert_not_awaited()
+        admin_task, _ = self.db.create_task(
+            chat_id=11, sender_id=11, message_id=11, file_name="admin.mp4", file_size=5,
+        )
+        self.db.update(admin_task["id"], state="upload_failed_retained", failure_kind="network")
+        await notifications.tick(self.service, now=10001)
+        self.service.client.send_message.assert_awaited_once()
+        self.assertEqual(self.service.client.send_message.await_args.args[0], 11)
+        self.assertIn("任务需要人工处理", self.service.client.send_message.await_args.args[1])

@@ -37,11 +37,12 @@ def certbot_bindings(root: str) -> dict[str, str]:
 def render_certbot_loop() -> str:
     return (
         "umask 077; trap 'exit 0' TERM INT; while :; do "
+        ": >/var/log/letsencrypt/renew-console.log; "
         'for cert in $TGCLOUD_CERT_NAMES; do '
         'attempt=$(date -u +%s); '
         'before=$(sha256sum "/etc/letsencrypt/live/$cert/fullchain.pem" 2>/dev/null | cut -d" " -f1); '
         'if certbot renew --cert-name "$cert" '
-        "--webroot -w /var/www/certbot --quiet >/var/log/letsencrypt/renew-console.log 2>&1; "
+        "--webroot -w /var/www/certbot --quiet >>/var/log/letsencrypt/renew-console.log 2>&1; "
         'then result=OK; printf "%s\\n" "$attempt" >"/status/$cert.success"; '
         'after=$(sha256sum "/etc/letsencrypt/live/$cert/fullchain.pem" 2>/dev/null | cut -d" " -f1); '
         'if [ -n "$before" ] && [ -n "$after" ] && [ "$before" != "$after" ]; then '

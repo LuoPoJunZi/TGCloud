@@ -166,6 +166,12 @@ async def _cancel_task_command(
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
     task = self.db.get(task_id)
+    if task is None or task["state"] not in {
+        "reserved", "downloading", "streaming", "uploading", "verifying", "finalizing",
+    }:
+        release = getattr(self.db, "release_quota_slot", None)
+        if release:
+            release(task_id)
     if task is None:
         await event.reply(
             "操作结果\n\n执行状态：已经中止\n"

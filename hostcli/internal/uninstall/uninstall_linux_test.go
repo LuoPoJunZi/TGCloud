@@ -3,6 +3,7 @@ package uninstall
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -123,9 +124,24 @@ func TestBuildPlanAndRejectExternalWebDAVOrMounts(t *testing.T) {
 	}
 
 	// Active mountpoint under install dir must be rejected.
-	fuseMounts := func() ([]string, error) { return []string{"/", filepath.Join(paths.InstallDir, "clouddrive/mounts/cloud")}, nil }
+	fuseMounts := func() ([]string, error) {
+		return []string{"/", filepath.Join(paths.InstallDir, "clouddrive/mounts/cloud")}, nil
+	}
 	if _, err := BuildPlan(paths, Options{PurgeData: true, PurgeBackups: true}, docker, fuseMounts); err == nil {
 		t.Fatal("expected BuildPlan to reject active FUSE mountpoint under install dir")
+	}
+
+	// Keep-data still changes the proxy route files, so those mounts also block preflight.
+	if err := os.MkdirAll(filepath.Join(paths.ProxyRoot, "state"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	routeState := filepath.Join(paths.ProxyRoot, "state", "domains.json")
+	if err := os.WriteFile(routeState, []byte("{\"version\":1,\"project\":\"tgcloud\",\"domains\":{\"clouddrive2\":{\"domain\":\"a.example.com\"}}}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mountedRoute := func() ([]string, error) { return []string{"/", routeState}, nil }
+	if _, err := BuildPlan(paths, Options{}, docker, mountedRoute); err == nil || !strings.Contains(err.Error(), "挂载点") {
+		t.Fatalf("expected keep-data preflight to reject mounted route state, got: %v", err)
 	}
 
 	// External WebDAV config must block uninstall.
@@ -137,5 +153,92 @@ func TestBuildPlanAndRejectExternalWebDAVOrMounts(t *testing.T) {
 	}
 	if _, err := BuildPlan(paths, Options{PurgeData: true, PurgeBackups: true}, docker, noMounts); err == nil || !strings.Contains(err.Error(), "外部 WebDAV") {
 		t.Fatalf("expected external webdav block, got: %v", err)
+	}
+}
+
+func TestUninstallArgsAndKeepDataRouteCleanup(t *testing.T) {
+	if _, _, err := parseUninstallArgs("run", []string{"--yes"}); err == nil || !strings.Contains(err.Error(), "--keep-data") {
+		t.Fatalf("expected explicit mode error for run --yes, got: %v", err)
+	}
+	if _, _, err := parseUninstallArgs("run", []string{"--yes", "--keep-data", "--purge-all"}); err == nil {
+		t.Fatal("expected conflicting mode flags to fail")
+	}
+	if opts, _, err := parseUninstallArgs("check", nil); err != nil || !opts.PurgeData || !opts.PurgeBackups {
+		t.Fatalf("expected check without mode flag to preserve default preview, got %+v err=%v", opts, err)
+	}
+
+	prevUID := hostutil.ManagedOwnerUID
+	hostutil.ManagedOwnerUID = uint32(os.Geteuid())
+	t.Cleanup(func() { hostutil.ManagedOwnerUID = prevUID })
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	regularFile := filepath.Join(root, "not-a-dir")
+	if err := os.WriteFile(regularFile, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkedPath(regularFile); err == nil {
+		t.Fatal("expected checkedPath to reject a regular file target")
+	}
+
+	proxyRoot := filepath.Join(root, "tgcloud-proxy")
+	for _, sub := range []string{"state", "nginx/conf.d", "certbot/status"} {
+		if err := os.MkdirAll(filepath.Join(proxyRoot, sub), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(proxyRoot, "state/domains.json"), []byte(`{"version":1,"project":"tgcloud","domains":{"clouddrive2":{"domain":"a.example.com"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proxyRoot, "nginx/conf.d/20-clouddrive2.conf"), []byte("server {}"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proxyRoot, "docker-compose.yml"), []byte("services: {}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	files, err := keepDataRouteFiles(proxyRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(proxyRoot, "state", "domains.json")
+	initialState, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routePath := filepath.Join(proxyRoot, "nginx", "conf.d", "20-clouddrive2.conf")
+	injected := errors.New("domain state publication failed")
+	failState := func(from, to string) error {
+		if to == statePath {
+			return injected
+		}
+		return os.Rename(from, to)
+	}
+	if err := clearProxyRoutesOnKeepData(files, failState); !errors.Is(err, injected) {
+		t.Fatalf("expected state publication failure, got %v", err)
+	}
+	if body, err := os.ReadFile(statePath); err != nil || !bytes.Equal(body, initialState) {
+		t.Fatalf("original state was not restored: %v", err)
+	}
+	if body, err := os.ReadFile(routePath); err != nil || string(body) != "server {}" {
+		t.Fatalf("original route was not restored: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(proxyRoot, "nginx", "conf.d", "00-default.conf")); !os.IsNotExist(err) {
+		t.Fatalf("new default config survived rollback: %v", err)
+	}
+	if err := clearProxyRoutesOnKeepData(files, os.Rename); err != nil {
+		t.Fatalf("clearProxyRoutesOnKeepData failed: %v", err)
+	}
+	state, present, err := readProxyState(proxyRoot)
+	if err != nil || !present || len(state.Domains) != 0 {
+		t.Fatalf("expected empty proxy domains after keep-data cleanup, got %+v present=%v err=%v", state, present, err)
+	}
+	if _, err := os.Lstat(filepath.Join(proxyRoot, "nginx/conf.d/20-clouddrive2.conf")); !os.IsNotExist(err) {
+		t.Fatalf("expected route conf removed, err=%v", err)
+	}
+	composeTarget := filepath.Join(proxyRoot, "docker-compose.yml")
+	if err := safeDeleteTree(composeTarget, []string{composeTarget}, func() ([]string, error) { return []string{"/"}, nil }); err != nil {
+		t.Fatalf("safeDeleteTree failed on regular file target: %v", err)
 	}
 }

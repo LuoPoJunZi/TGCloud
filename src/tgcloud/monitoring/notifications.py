@@ -28,8 +28,10 @@ def observations(service, now: float) -> dict[str, bool | None]:
     kind = getattr(service, "destination_failure_kind", "")
     with service.db._lock:
         review = service.db._conn.execute(
-            "SELECT 1 FROM tasks WHERE state IN ('download_failed','upload_failed_retained',"
-            "'verification_failed_retained') LIMIT 1").fetchone() is not None
+            "SELECT 1 FROM tasks WHERE sender_id=? AND state IN ('download_failed','upload_failed_retained',"
+            "'verification_failed_retained') LIMIT 1",
+            (service.settings.allowed_user_id,),
+        ).fetchone() is not None
         task_auth = service.db._conn.execute(
             "SELECT 1 FROM tasks WHERE state IN ('download_failed','upload_failed_retained',"
             "'verification_failed_retained') AND failure_kind IN ('authentication','permission') LIMIT 1").fetchone() is not None
