@@ -114,10 +114,18 @@ async def _complete_cloud_receive(
 
 @task_actor
 async def _upload_one(self, task_id: int) -> None:
-    task = self.db.get(task_id)
-    if not task or task.get("cancel_requested") or task.get("state") in {"completed", "confirmed", "cancelled"}:
-        self.db.release_quota_slot(task_id)
-        return
+    try:
+        task = self.db.get(task_id)
+        if not task or task.get("cancel_requested") or task.get("state") in {"completed", "confirmed", "cancelled"}:
+            return
+        await _execute_upload(self, task_id, task)
+    finally:
+        release = getattr(self.db, "release_quota_slot", None)
+        if release:
+            release(task_id)
+
+
+async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
     from tgcloud.domain.classification import check_scope
     from tgcloud.domain.states import can_transition
     try:

@@ -240,7 +240,7 @@ fi
 CD2_IP="$(
   docker exec -e TGCLOUD_CD2_ENDPOINT="$CD2_ENDPOINT_HOST" \
     "$BOT_CONTAINER" python -c \
-    'import os,socket; print(socket.gethostbyname(os.environ["TGCLOUD_CD2_ENDPOINT"]))'
+    'import os,socket; ip=socket.getaddrinfo(os.environ["TGCLOUD_CD2_ENDPOINT"],19798,type=socket.SOCK_STREAM)[0][4][0]; print(f"[{ip}]" if ":" in ip else ip)'
 )"
 log "Bot 已解析并连通 CloudDrive2：$CD2_IP:19798"
 

@@ -1742,6 +1742,46 @@ class ListenerTests(unittest.IsolatedAsyncioTestCase):
             "第02讲", self.repo.get(self.admin, p2["id"])["payload"]["file_name"]
         )
 
+    async def test_submit_listener_plan_passes_chat_id_and_batch_approve_isolates_failures(self):
+        self.listener.client.get_messages.side_effect = [message(41), message(42), message(43)]
+        await self.listener.receive(self.source, message(41, group=88, original="合集 第01讲.mp4"))
+        await self.listener.receive(self.source, message(42, group=88, original="合集 第02讲.mp4"))
+        plans = self.repo.pending(self.admin)
+        self.assertEqual(len(plans), 2)
+        first = plans[0]
+        second = plans[1]
+        with user_scope(self.admin):
+            task, created = await planning.submit(self.owner, self.admin, first["id"], first["revision"])
+            self.assertTrue(created)
+            self.assertEqual(task["chat_id"], first["chat"])
+            self.assertEqual(self.repo.get(self.admin, first["id"])["status"], "submitted")
+
+            # Batch-approve must continue when one item hits PermissionError/TimeoutError.
+            await self.listener.receive(self.source, message(43, group=89, original="合集2 第01讲.mp4"))
+            third = next(p for p in self.repo.pending(self.admin) if p["message"] == 43)
+            with self.owner.db._lock:
+                self.owner.db._conn.execute(
+                    "UPDATE transfer_plans SET batch=? WHERE id IN (?,?)",
+                    ("b-mix", second["id"], third["id"]),
+                )
+            with patch.object(
+                planning,
+                "submit",
+                new=AsyncMock(side_effect=[PermissionError("denied"), ({"id": 999}, False)]),
+            ):
+                self.repo.edit(self.admin, second["id"], second["revision"], name="合集 第02讲.mp4")
+                second = self.repo.get(self.admin, second["id"])
+                reply_event = event(self.admin)
+                reply_event.edit = AsyncMock()
+                reply_event.answer = AsyncMock()
+                reply_event.data = callback_data(
+                    planning.token_button(
+                        self.owner, self.admin, "确认本批次", ("batch-approve", second["id"], second["revision"]),
+                    )
+                )
+                await planning.callback(self.owner, reply_event)
+            self.assertIn("已入队 1/2 项", reply_event.edit.call_args.args[0])
+
     async def test_batch_edit_rolls_back_all_members_when_one_revision_is_stale(self):
         m1, m2 = message(31, chat=self.admin), message(32, chat=self.admin)
         p1 = self.repo.create(

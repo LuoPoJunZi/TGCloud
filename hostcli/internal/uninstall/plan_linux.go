@@ -113,15 +113,16 @@ type PlanSummary struct {
 }
 
 type Plan struct {
-	Summary       PlanSummary
-	Paths         Paths
-	Containers    map[string]DockerContainer
-	Networks      map[string]DockerNetwork
-	ProxyState    proxyState
-	BackupEntries map[string][]string
-	PurgeData     bool
-	PurgeBackups  bool
-	RemoveProxy   bool
+	Summary        PlanSummary
+	Paths          Paths
+	Containers     map[string]DockerContainer
+	Networks       map[string]DockerNetwork
+	ProxyState     proxyState
+	BackupEntries  map[string][]string
+	keepDataRoutes []proxyRouteFile
+	PurgeData      bool
+	PurgeBackups   bool
+	RemoveProxy    bool
 }
 
 type proxyState struct {
@@ -324,6 +325,23 @@ func BuildPlan(paths Paths, opts Options, docker inspect.DockerRunner, mountFn f
 		}
 	}
 
+	var keepDataRoutes []proxyRouteFile
+	if !purgeData && hasRoute && removeProxy {
+		keepDataRoutes, err = keepDataRouteFiles(paths.ProxyRoot)
+		if err != nil {
+			return nil, err
+		}
+		for _, file := range keepDataRoutes {
+			if slices.Contains(points, paths.ProxyRoot) || slices.Contains(points, filepath.Join(paths.ProxyRoot, "nginx")) ||
+				slices.Contains(points, filepath.Dir(file.path)) || hasMountUnder(points, file.path) {
+				return nil, errors.New("待更新的共享代理路由路径有挂载点；停止卸载")
+			}
+			if otherContainerOverlaps(containers, selected, file.path) {
+				return nil, errors.New("其他容器正在使用待更新的共享代理路由文件；停止卸载")
+			}
+		}
+	}
+
 	backupEntries := make(map[string][]string)
 	var backupDirs []string
 	if purgeData {
@@ -411,15 +429,16 @@ func BuildPlan(paths Paths, opts Options, docker inspect.DockerRunner, mountFn f
 	summary.PlanDigest = computePlanDigest(summary, selected, selectedNetworks, backupEntries)
 
 	return &Plan{
-		Summary:       summary,
-		Paths:         paths,
-		Containers:    selected,
-		Networks:      selectedNetworks,
-		ProxyState:    state,
-		BackupEntries: backupEntries,
-		PurgeData:     purgeData,
-		PurgeBackups:  purgeBackups,
-		RemoveProxy:   removeProxy,
+		Summary:        summary,
+		Paths:          paths,
+		Containers:     selected,
+		Networks:       selectedNetworks,
+		ProxyState:     state,
+		BackupEntries:  backupEntries,
+		keepDataRoutes: keepDataRoutes,
+		PurgeData:      purgeData,
+		PurgeBackups:   purgeBackups,
+		RemoveProxy:    removeProxy,
 	}, nil
 }
 
@@ -705,7 +724,7 @@ func checkedPath(target string) error {
 	for current := target; ; current = filepath.Dir(current) {
 		info, err := os.Lstat(current)
 		if err == nil {
-			if info.Mode()&os.ModeSymlink != 0 || (current != target && !info.IsDir()) {
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 				return errors.New("目录路径经过链接或不是目录；停止")
 			}
 		} else if !errors.Is(err, os.ErrNotExist) {

@@ -49,6 +49,7 @@ def make_service(settings: Settings, db: TaskDB) -> TransferService:
     service.upload_tasks = {}
     service._progress = {}
     service._watch_messages = {}
+    service._watch_last_text = {}
     service.destination_last_checked = time.time()
     return service
 

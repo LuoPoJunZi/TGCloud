@@ -583,10 +583,26 @@ class RcloneClient:
         )
 
     async def move(self, source: str, destination: str) -> None:
-        await self._run(
-            "moveto", self.remote(source), self.remote(destination),
-            "--retries", "3", timeout=120,
-        )
+        try:
+            await self._run(
+                "moveto", self.remote(source), self.remote(destination),
+                "--retries", "3", timeout=120,
+            )
+        except RcloneError as exc:
+            try:
+                source_present = await self.exists(source)
+                destination_present = await self.exists(destination)
+            except RcloneError as probe_exc:
+                raise MoveUncertainError(
+                    f"MOVE_UNCERTAIN: {safe_failure(probe_exc)}"
+                ) from exc
+            if destination_present and not source_present:
+                return
+            if destination_present or not source_present:
+                raise MoveUncertainError(
+                    f"MOVE_UNCERTAIN: {safe_failure(exc)}"
+                ) from exc
+            raise
 
     async def remove(self, relative_path: str) -> None:
         code, out, err = await self._run(

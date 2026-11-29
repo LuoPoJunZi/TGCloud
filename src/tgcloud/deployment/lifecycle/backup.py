@@ -100,6 +100,10 @@ def selected_files(instance) -> dict[str, Path]:
         if not path.exists():
             raise ValueError("实例备份覆盖不完整，请先核对配置、Session 和网关状态")
         visit(path, path.stat().st_dev, path)
+    if not any(rel.startswith("config/") for rel in files) or not any(
+        rel.startswith("clouddrive/config/") for rel in files
+    ):
+        raise ValueError("实例备份覆盖不完整，请先核对配置、Session 和网关状态")
     return files
 
 

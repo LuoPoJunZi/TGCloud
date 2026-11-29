@@ -489,6 +489,17 @@ func collectSnapshotFiles(installDir string, mounts []string) (map[string]string
 			return nil, 0, walkErr
 		}
 	}
+	var hasConfig, hasGateway bool
+	for rel := range files {
+		if strings.HasPrefix(rel, "config/") {
+			hasConfig = true
+		} else if strings.HasPrefix(rel, "clouddrive/config/") {
+			hasGateway = true
+		}
+	}
+	if !hasConfig || !hasGateway {
+		return nil, 0, errors.New("实例备份覆盖不完整，请先核对配置、Session 和网关状态")
+	}
 	return files, total + sidecarBytes, nil
 }
 

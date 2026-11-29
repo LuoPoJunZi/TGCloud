@@ -182,3 +182,31 @@ class QuotaTests(unittest.TestCase):
                 self.assertEqual(migrated._conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
             finally:
                 migrated.close()
+
+    def test_cancel_requested_and_upload_exit_release_quota_slots(self):
+        from tgcloud.transfer.upload import _upload_one
+        self.limit(max_active=1)
+        first, _ = self.db.create_task(
+            chat_id=22, message_id=99, sender_id=22,
+            file_name="scope.mp4", file_size=2, target_base="/other",
+        )
+        second, _ = self.task(2)
+        self.db.update(first["id"], state="waiting_upload")
+        self.assertTrue(self.db.admit_upload(first["id"]))
+        self.assertEqual(self.db.quota_usage(22)["active"], 1)
+        self.assertFalse(self.db.admit_upload(second["id"]))
+
+        # Simulate _upload_one exiting early after scope check failure (state retained).
+        import asyncio
+        from types import SimpleNamespace
+
+        service = SimpleNamespace(db=self.db, settings=SimpleNamespace(cd2_target="/allowed"))
+        asyncio.run(_upload_one(service, first["id"]))
+        self.assertEqual(self.db.quota_usage(22)["active"], 0)
+
+        # Even if a slot row still exists while cancel_requested=1, quota accounting ignores it.
+        self.db.update(second["id"], state="waiting_upload")
+        self.assertTrue(self.db.admit_upload(second["id"]))
+        self.db.update(second["id"], cancel_requested=1)
+        self.assertEqual(self.db.quota_usage(22)["active"], 0)
+        self.assertTrue(quotas.slot_available(self.db._conn, 22, first["id"]))
