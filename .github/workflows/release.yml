@@ -229,6 +229,9 @@ jobs:
           retention-days: 30
 
   release:
+    concurrency:
+      group: tgcloud-release-publication
+      queue: max
     needs:
       - prepare
       - linux-validation
@@ -312,3 +315,9 @@ jobs:
           )
           diff <(printf '%s\n' "${expected[@]}") <(printf '%s\n' "${actual[@]}")
           gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url --jq .url
+
+      - name: Retain the three newest stable releases
+        if: env.RELEASE_PRERELEASE == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B .github/scripts/release_retention.py "${RELEASE_TAG}"
