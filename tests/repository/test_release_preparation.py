@@ -27,6 +27,7 @@ def load(name):
 
 planning, validation = load("prepare_release"), load("linux_validation")
 compose_release = load("compose_release")
+retention = load("release_retention")
 
 
 class PlanningTests(unittest.TestCase):
@@ -150,6 +151,44 @@ class ValidationTests(unittest.TestCase):
                     self.assertIn('https://github.com/LuoPoJunZi/TGCloud/releases/tag/' + stable_tag + ')', text)
         self.assertIn('自动下载并校验 ' + stable_tag, online)
         self.assertIn('/releases/download/${tgcloud_tag}', online)
+
+
+class RetentionTests(unittest.TestCase):
+    def test_deletes_only_stable_versions_outside_the_newest_three(self):
+        names = ("v0.9.2", "v1.2.3", "v1.10.0", "v1.2.10", "v1.2.9", "manual", "v9.0.0", "v2.0.0-rc.1")
+        releases = [
+            {"tag_name": name, "draft": name == "v9.0.0", "prerelease": name == "v2.0.0-rc.1"}
+            for name in names
+        ]
+        pages = [releases[:3], releases[3:]]
+        with (
+            patch.object(retention.subprocess, "check_output", return_value=json.dumps(pages)),
+            patch.object(retention.subprocess, "run") as run,
+        ):
+            retention.retain_stable_releases("owner/TGCloud", "v1.10.0")
+        self.assertEqual(
+            [entry.args[0] for entry in run.call_args_list],
+            [
+                ["gh", "release", "delete", "v1.2.3", "--cleanup-tag", "--yes", "--repo", "owner/TGCloud"],
+                ["gh", "release", "delete", "v0.9.2", "--cleanup-tag", "--yes", "--repo", "owner/TGCloud"],
+            ],
+        )
+
+    def test_keeps_current_three_and_refuses_cleanup_for_an_outdated_publication(self):
+        releases = [{"tag_name": f"v0.1.{i}", "draft": False, "prerelease": False} for i in range(4)]
+        with (
+            patch.object(retention.subprocess, "check_output", return_value=json.dumps([releases[1:]])),
+            patch.object(retention.subprocess, "run") as run,
+        ):
+            retention.retain_stable_releases("owner/TGCloud", "v0.1.3")
+            run.assert_not_called()
+        with (
+            patch.object(retention.subprocess, "check_output", return_value=json.dumps([releases])),
+            patch.object(retention.subprocess, "run") as run,
+            self.assertRaises(SystemExit),
+        ):
+            retention.retain_stable_releases("owner/TGCloud", "v0.1.0")
+        run.assert_not_called()
 
 
 class ComposeReleaseTests(unittest.TestCase):

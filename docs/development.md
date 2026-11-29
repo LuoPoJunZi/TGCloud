@@ -56,3 +56,5 @@ Linux CI 覆盖 AMD64／ARM64、Python 3.10／3.13 宿主检查、Go `hostcli` �
 `python3 -B scripts/run_source.py --help` 列出 `install`、`lan`、`manage`、`compose`、`proxy`、`webdav`、`listen`、`uninstall` 和 `naming-preview`。子命令使用自己的 `--help`；部署变更需要实例归属检查和必要确认。
 
 构建、测试和本地文档操作不会自动创建 Release。提交、推送、标签、镜像发布与部署按维护者明确指令执行。
+
+正式版本发布并核验附件后，工作流按版本号保留最近三个正式 Release，清理更旧的 Release 及其对应 Git 标签。草稿、预发布和单独的 Git 标签不计入保留数量。
