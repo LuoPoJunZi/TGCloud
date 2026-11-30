@@ -41,7 +41,7 @@ from tgcloud.deployment.proxy.manager import (
     ProxyReport,
     empty_state,
 )
-from tgcloud.deployment.resources import StorageAssessment
+from tgcloud.deployment.resources import GIB, StorageAssessment, VpsResources
 from tgcloud.version import VERSION
 
 _major, _minor, _patch = tgdep_releases.version_tuple(PRODUCTS["clouddrive2"].app_version)
@@ -1130,13 +1130,25 @@ class InstanceTests(unittest.TestCase):
         manager.status.return_value = report("not_configured", "")
         manager.probe.return_value = ProxyEnvironment("FAILED", "FAILED", "FREE", "FREE", ("203.0.113.10",), (), ("203.0.113.10",))
         ui = Mock()
-        ui.ask.side_effect = ["files.example.test", ""]
+        ui.ask.side_effect = [
+            "files.example.test", "", "1", VALUES["api_id"], VALUES["api_hash"], VALUES["bot_token"],
+            VALUES["user_id"], VALUES["webdav_user"], VALUES["webdav_password"], VALUES["target"],
+        ]
         session = Mock()
         session.run.return_value = (1, "")  # Docker missing on a fresh VPS
-        with patch.object(tgdep_install, "DomainProxyManager", return_value=manager), patch.object(tgdep_instances, "docker_inventory", return_value=set()), patch.object(tgdep_preflight, "choose_storage", return_value=("8", "8")) as storage, patch.object(tgdep_terminal, "collect_config", return_value=tgdep_configuration.new_config(self.product, VALUES)) as collect, patch.object(tgdep_preflight, "resource_check"), patch.object(tgdep_install, "apply_base") as apply:
+        sample = VpsResources(
+            "amd64", 1, GIB, GIB // 2, 0, "ext4", 20 * GIB, 12 * GIB, 100000, 90000,
+            False, 0, 0, 0, True, False, 20 * GIB, 12 * GIB, 100000, 90000, True,
+        )
+        with (
+            patch.object(tgdep_install, "DomainProxyManager", return_value=manager),
+            patch.object(tgdep_instances, "docker_inventory", return_value=set()),
+            patch.object(tgdep_preflight, "probe_resources", return_value=sample),
+            patch.object(tgdep_install, "apply_base") as apply,
+        ):
             plan = tgdep_install.make_plan(fresh, RELEASE, ROOT, None, session, self.log, ui)
-        storage.assert_called_once_with(fresh, session, self.log, ui)
-        collect.assert_called_once_with(ui, self.product, storage=("8", "8"))
+        self.assertEqual(plan.config["LOCAL_TEMP_BUDGET_GB"], "2")
+        self.assertEqual(plan.config["MIN_FREE_DISK_GB"], "4")
         self.assertTrue(plan.configure_https)
         self.assertEqual(plan.domain, "files.example.test")
         apply.assert_not_called()

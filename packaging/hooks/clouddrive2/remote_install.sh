@@ -289,7 +289,7 @@ elif [[ $? -eq 3 ]]; then
   INSTALL_TOTAL_KB="$(df -Pk -- "$INSTALL_PROBE_PATH" | awk 'NR==2 {print $2}')"
   INSTALL_FREE_KB="$(df -Pk -- "$INSTALL_PROBE_PATH" | awk 'NR==2 {print $4}')"
   log "检测到 ${CPU_CORES} 核 CPU、约 ${TOTAL_MEM_MB}MB 内存、安装文件系统可用约 $((INSTALL_FREE_KB / 1024))MB"
-  [[ "$TOTAL_MEM_MB" -ge 1800 ]] || fail "内存不足 2GB，当前约 ${TOTAL_MEM_MB}MB"
+  [[ "$TOTAL_MEM_MB" -ge 1024 ]] || fail "内存不足 1024 MiB，当前约 ${TOTAL_MEM_MB} MiB"
   [[ "$INSTALL_TOTAL_KB" -ge 45000000 ]] || log "警告：安装文件系统总容量低于推荐的 50GB"
   [[ "$INSTALL_FREE_KB" -ge 8000000 ]] || fail "安装文件系统可用空间不足 8GB，无法安全安装"
 else

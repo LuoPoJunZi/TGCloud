@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import struct
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from tgcloud.cli import host_cli, terminal
@@ -93,26 +93,27 @@ def write_candidate_config(path: Path, action: str, config: dict[str, str]) -> N
 def probe_resources(instance: instances.Instance, session: LocalSession):
     install_dir = str(instance.directory)
     backup_dir = instance.product.backup_dir
+    resources = None
     try:
         result = host_cli.invoke("resources", install_dir, backup_dir)
         if result is not None and result[0] == 0:
-            return parse_probe_output(result[1])
+            resources = parse_probe_output(result[1])
     except (OSError, TimeoutError, ValueError):
         # Incomplete Go observations never feed the recommendation or write guard.
         pass
-    code, output = session.run(
-        build_probe_command(install_dir, backup_dir), timeout=45,
-    )
-    if code:
-        raise ValueError("资源预检未完整执行")
-    return parse_probe_output(output)
+    if resources is None:
+        code, output = session.run(build_probe_command(install_dir, backup_dir), timeout=45)
+        if code:
+            raise ValueError("资源预检未完整执行")
+        resources = parse_probe_output(output)
+    # Discovery permits a fresh install into an empty existing directory.
+    return resources if instance.present else replace(resources, install_present=False)
 
 
 def storage_options(product: ProductProfile) -> dict:
     return {
         "managed_clouddrive": True, "managed_storage": True,
         "requires_fuse": product.requires_fuse,
-        "minimum_memory_mb": 1800,
     }
 
 
@@ -152,16 +153,24 @@ def choose_storage(instance: instances.Instance, session: LocalSession, log: Saf
     if resources.docker_root_detected and not resources.docker_same_filesystem:
         log(f"Docker 使用独立文件系统，可用 {resources.docker_storage_available_bytes / GIB:.1f}GB；与安装目录分别校验")
     log("性能档位：" + advice.performance_profile)
-    log("以下预算与保留空间由本次资源探测计算，执行前会再次校验。")
+    log("以下方案已按本次资源探测校验，执行前会再次检查。")
     log("任务预算是暂存额度，不是磁盘分区，也不限制网关全部缓存。")
     plans = {"1": advice.stream_first, "2": advice.balanced}
+    default = next((key for key, plan in plans.items() if plan.key == advice.preferred_key), "3")
+    if advice.preferred is None:
+        budget, reserve = map(int, configuration.SMALL_DISK_STORAGE)
+        minimum = storage_assessment(resources, instance.product, budget, reserve)
+        plans["1"] = replace(advice.stream_first, budget_gb=budget, reserve_gb=reserve,
+                             safe=minimum.safe, required_available_gb=minimum.required_available_gb,
+                             reason=minimum.reason)
+        if minimum.safe:
+            default = "1"
     for key, plan in plans.items():
-        state = "（推荐）" if plan.key == advice.preferred_key else ""
+        state = "（推荐）" if key == default else ""
         if not plan.safe:
             state = "（不可用：" + plan.reason + "）"
         log(f"[{key}] {plan.label}：任务预算 {plan.budget_gb}GB，最少保留 {plan.reserve_gb}GB{state}")
     log("[3] 手动设置（仍需通过容量、内存、FUSE 和 Docker 文件系统检查）")
-    default = next((key for key, plan in plans.items() if plan.key == advice.preferred_key), "3")
 
     def choice(value: str) -> str:
         if value not in {"1", "2", "3"}:
@@ -183,10 +192,11 @@ def choose_storage(instance: instances.Instance, session: LocalSession, log: Saf
                 continue
             budget, reserve = str(plan.budget_gb), str(plan.reserve_gb)
         assessment = storage_assessment(resources, instance.product, float(budget), float(reserve))
-        if float(reserve) >= 8 and assessment.safe:
+        reserve_allowed = selected != "3" or float(reserve) >= 8
+        if reserve_allowed and assessment.safe:
             log(f"已选择任务预算 {budget}GB / 最少保留 {reserve}GB；执行前将重新探测并校验")
             return budget, reserve
-        log("存储配置不可用：" + (assessment.reason if float(reserve) >= 8 else "最少保留空间不能低于 8GB"))
+        log("存储配置不可用：" + (assessment.reason if reserve_allowed else "最少保留空间不能低于 8GB"))
         if not ui.confirm("是否重新选择存储方案？"):
             raise ValueError("已停止安装，未写入配置")
 

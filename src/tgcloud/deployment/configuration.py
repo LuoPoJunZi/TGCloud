@@ -15,6 +15,8 @@ from tgcloud.deployment.resources import (
     validate_install_dir,
 )
 
+SMALL_DISK_STORAGE = ("2", "4")
+
 
 def regular_private(path: Path) -> bytes:
     if path.is_symlink() or path.resolve() != path or not path.is_file():

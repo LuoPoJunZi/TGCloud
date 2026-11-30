@@ -16,6 +16,29 @@ from tests.fixtures.shell import BASH, bash_path
 
 @unittest.skipUnless(BASH, "需要 Bash；Linux CI 必须运行脚本故障测试")
 class DeploymentShellTests(unittest.TestCase):
+    def test_install_resources_shell_fallback_accepts_one_gib(self):
+        script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
+        start = script.index("if native_check check-install-resources")
+        end = script.index("if CONFIG_MODE=", start)
+        harness = (
+            'native_check() { return 3; }\n'
+            'install_probe_path() { printf /; }\n'
+            'getconf() { printf 1; }\n'
+            'df() { printf "header\\nfs 20971520 8388608 12582912\\n"; }\n'
+            'awk() { if [[ "${2:-}" == /proc/meminfo ]]; then '
+            'printf "MemTotal: %s kB\\n" "$mem" | command awk "$1"; else command awk "$@"; fi; }\n'
+            'log() { printf "%s\\n" "$*"; }\n'
+            'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+            'mem="$1"\n'
+        )
+        for mem, expected in ((1024**2, 0), (1024**2 - 1, 1)):
+            with self.subTest(memory_kib=mem):
+                result = subprocess.run([BASH, "-c", harness + script[start:end], "fixture", str(mem)],
+                                        capture_output=True, encoding="utf-8", timeout=10, check=False)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected:
+                    self.assertIn("内存不足 1024 MiB", result.stderr)
+
     def test_gateway_discovery_queries_only_the_managed_container(self):
         script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
         discovery = 'EXISTING_CD2=""\n' + script.split('EXISTING_CD2=""\n', 1)[1].split('PORT_19798_CONTAINER=', 1)[0]
