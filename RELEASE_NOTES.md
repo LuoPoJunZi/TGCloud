@@ -1,17 +1,16 @@
-## TGCloud v0.1.2
+## TGCloud v0.1.3
 
-本版本修复 Telegram 审批、任务订阅、WebDAV 转存和 Linux 宿主运维中的异常处理。
+公网与内网一键安装现在支持 1 vCPU、Linux 实测总内存 1 GiB。新装的安装盘最低需要 12 GiB 空闲。
 
-- 修复监听审批缺少消息来源和批量审批被单条异常中断的问题。统一无效任务编号的反馈，并确保旧进度更新不会覆盖新的 `/watch` 订阅。
-- 在 WebDAV 改名报错后重新核对源和目标。仅目标存在时继续校验文件大小，状态不明时保留文件供核对。修复上传退出及取消任务时的并发额度释放，保留共享凭据异常的管理员提醒。
-- Go 保留数据卸载先核对并更新 HTTPS 路由，再移除容器。路由发布失败时恢复原文件。实例快照在停机前核对配置覆盖，服务启停在锁内重新核对容器身份。
-- CloudDrive2 网络检查兼容 IPv6。Certbot 续期日志每轮清空一次，保留当轮各域名的输出。Go 管理菜单调用 Python 代理操作时沿用原有时限和清理。
+- 常规存储方案空间不足时，向导通过原有「流式优先」推荐 2 GiB 任务暂存和 4 GiB 保留空间，预检另计算 6 GiB 安装余量。
+- Go、Python 和 Bash 回退使用相同的内存门槛。已有一键部署升级沿用保存的配置和数据，Bot 运行时继续按可用资源保护下载。
+- 正式发布并核验附件后，工作流保留最新三个正式版本及对应标签。
 
 ## 安装与升级
 
-公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例按安装向导或 `tgcloud` 管理菜单升级。
+公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.3/docs/install.md)
 
-Compose 下载、校验和初始化命令见 [Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.2/docs/compose-guide.md)。一键安装和升级步骤见 [安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.2/docs/install.md)。
+独立 Docker Compose 部署沿用现有步骤。下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.3/docs/compose-guide.md)
 
 ## 发布附件
 
