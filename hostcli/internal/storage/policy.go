@@ -8,7 +8,7 @@ import (
 
 const (
 	GiB               = 1024 * 1024 * 1024
-	MinimumInstallMiB = 1800
+	MinimumInstallMiB = 1024
 	storageTolerance  = 1e-9
 )
 
@@ -103,7 +103,7 @@ func storageBlocker(r Resources, requiresFuse bool, dockerHeadroom float64) stri
 		return "当前 CPU 架构暂不支持：" + r.Architecture
 	}
 	if r.MemoryTotal < MinimumInstallMiB*1024*1024 {
-		return fmt.Sprintf("VPS 总内存不足 %.1fGB 安装门槛", float64(MinimumInstallMiB)/1024)
+		return fmt.Sprintf("VPS 总内存不足 %d MiB 安装门槛", MinimumInstallMiB)
 	}
 	if requiresFuse && !r.Fuse {
 		return "VPS 未提供 /dev/fuse，无法运行受管 CloudDrive2"

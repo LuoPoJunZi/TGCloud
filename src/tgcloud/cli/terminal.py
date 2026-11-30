@@ -192,8 +192,8 @@ def collect_config(ui: Terminal, product: ProductProfile, *, storage: tuple[str,
         "reserve": storage[1] if storage else ui.ask("磁盘最少保留 GB", validate=configuration.size_gb),
         "timezone": "Asia/Shanghai",
     }
-    if float(values["reserve"]) < 8:
-        raise ValueError("首版首次安装的磁盘保留空间不能低于 8GB")
+    if float(values["reserve"]) < 8 and storage != configuration.SMALL_DISK_STORAGE:
+        raise ValueError("手动设置的磁盘保留空间不能低于 8GB")
     return configuration.new_config(product, values)
 
 

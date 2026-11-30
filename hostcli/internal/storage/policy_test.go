@@ -29,6 +29,7 @@ func TestInstallerStorageKeepsExistingRecommendationsAndUpgradeBudget(t *testing
 	}
 
 	r.Installed, r.Available, r.Downloads = true, 13*GiB, 7*GiB
+	r.CPU, r.MemoryTotal, r.MemoryAvailable = 1, GiB, GiB/2
 	request = Request{Resources: r, RequiresFuse: true, Budget: 8.5, Reserve: 8.5}
 	value, err = Decide("assess", request)
 	if err != nil || value != (Assessment{true, 13, "当前配置通过部署前容量校验"}) {
@@ -39,5 +40,35 @@ func TestInstallerStorageKeepsExistingRecommendationsAndUpgradeBudget(t *testing
 	value, err = Decide("assess", request)
 	if err != nil || value != (Assessment{false, 13, "Docker 数据文件系统至少需要 3GB 可用空间，当前只有 2.0GB"}) {
 		t.Fatalf("separate Docker filesystem or upgrade margin changed: %#v, %v", value, err)
+	}
+}
+
+func TestSmallDiskInstallStorage(t *testing.T) {
+	request := Request{
+		Resources: Resources{Architecture: "x86_64", CPU: 1, MemoryTotal: GiB,
+			MemoryAvailable: GiB / 2, Total: 20 * GiB, Available: 12 * GiB,
+			DockerTotal: 20 * GiB, DockerAvailable: 12 * GiB, DockerShared: true, Fuse: true},
+		RequiresFuse: true, Budget: 2, Reserve: 4,
+	}
+	for _, test := range []struct {
+		name              string
+		memory, available uint64
+		safe              bool
+	}{
+		{"at minimums", GiB, 12 * GiB, true},
+		{"below memory minimum", GiB - 1024*1024, 12 * GiB, false},
+		{"below disk minimum", GiB, 12*GiB - 1024*1024, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request.Resources.MemoryTotal, request.Resources.Available = test.memory, test.available
+			value, err := Decide("assess", request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := value.(Assessment)
+			if got.Safe != test.safe || got.Required != 12 {
+				t.Fatalf("want 12 GiB and safe=%v, got %#v", test.safe, got)
+			}
+		})
 	}
 }
