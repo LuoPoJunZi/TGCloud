@@ -24,10 +24,13 @@ INSTALL_SCRIPT = (ROOT / "packaging/hooks/clouddrive2/remote_install.sh").read_t
 PREFIX = INSTALL_SCRIPT.split('[[ "$(id -u)" -eq 0 ]]', 1)[0]
 
 
-UPGRADE_START = 'if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then\n  CONFIG_BACKUP_PENDING='
-UPGRADE = "ROLLBACK_ARMED=false\n" + UPGRADE_START + INSTALL_SCRIPT.split(
-    UPGRADE_START, 1,
-)[1].split('\nlog "提交已预检的程序和配置"', 1)[0]
+CANDIDATE_BUILD = 'native_check build-candidate "$RELEASE_STAGE" --candidate-tag "$CANDIDATE_TAG"'
+UPGRADE_START = INSTALL_SCRIPT.index(
+    '\nif [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then\n',
+    INSTALL_SCRIPT.index(CANDIDATE_BUILD),
+)
+UPGRADE_END = INSTALL_SCRIPT.index('\nlog "提交已预检的程序和配置"', UPGRADE_START)
+UPGRADE = "ROLLBACK_ARMED=false" + INSTALL_SCRIPT[UPGRADE_START:UPGRADE_END]
 
 
 DIGEST = "tgcloud-local@sha256:" + "a" * 64
@@ -47,6 +50,11 @@ RELEASE_STAGE="$TGCLOUD_TEST_PAYLOAD"
 
 # All Docker operations are simulated. SQLite and tar use real implementations.
 python3() { "$TGCLOUD_TEST_PYTHON" "$@"; }
+# Keep backup behavior tests independent of free space on the runner.
+df() {
+  printf '%s\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' \
+    'fixture 20971520 10485760 10485760 50% /'
+}
 native_check() {
   if [[ "$1:$TGCLOUD_TEST_MODE" == backup-config:go-config-fail || "$1:$TGCLOUD_TEST_MODE" == snapshot-database:go-snapshot-fail ]]; then
     printf '%s failed\n' "$1" >> "$test_root/calls"
