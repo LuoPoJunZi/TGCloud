@@ -1,6 +1,9 @@
 package storage
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestInstallerStorageKeepsExistingRecommendationsAndUpgradeBudget(t *testing.T) {
 	r := Resources{Architecture: "x86_64", CPU: 2, MemoryTotal: 4 * GiB,
@@ -51,24 +54,103 @@ func TestSmallDiskInstallStorage(t *testing.T) {
 		RequiresFuse: true, Budget: 2, Reserve: 3,
 	}
 	for _, test := range []struct {
-		name              string
-		memory, available uint64
-		safe              bool
+		name                             string
+		memory, available, download, bak uint64
+		budget, reserve                  float64
+		installed, safe                  bool
+		wantRequired                     float64
 	}{
-		{"at minimums", GiB, 8 * GiB, true},
-		{"below memory minimum", GiB - 1024*1024, 8 * GiB, false},
-		{"below disk minimum", GiB, 8*GiB - 1024*1024, false},
+		{"at minimums", GiB, 8 * GiB, 0, 0, 2, 3, false, true, 8},
+		{"below memory minimum", GiB - 1024*1024, 8 * GiB, 0, 0, 2, 3, false, false, 8},
+		{"below disk minimum", GiB, 8*GiB - 1024*1024, 0, 0, 2, 3, false, false, 8},
+		{"upgrade at 5 GiB", GiB, 5 * GiB, 0, 0, 2, 3, true, true, 5},
+		{"upgrade decimal 2.0/3.0 at 5 GiB", GiB, 5 * GiB, 0, 0, 2.0, 3.0, true, true, 5},
+		{"upgrade below 5 GiB", GiB, 5*GiB - 1024*1024, 0, 0, 2, 3, true, false, 5},
+		{"upgrade with occupied downloads preserves 5 GiB floor", GiB, 5 * GiB, 2 * GiB, 0, 2, 3, true, true, 5},
+		{"upgrade adds database snapshot backup need", GiB, 6 * GiB, 0, GiB, 2, 3, true, true, 6},
+		{"upgrade fails without backup space", GiB, 5 * GiB, 0, GiB, 2, 3, true, false, 6},
+		{"standard upgrade fails without backup space", GiB, 9 * GiB, 0, 2 * GiB, 3, 2, true, false, 10},
+		{"standard upgrade passes with backup space", GiB, 10 * GiB, 0, 2 * GiB, 3, 2, true, true, 10},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			request.Resources.MemoryTotal, request.Resources.Available = test.memory, test.available
+			request.Budget, request.Reserve = test.budget, test.reserve
+			request.Resources.MemoryTotal = test.memory
+			request.Resources.Available = test.available
+			request.Resources.Downloads = test.download
+			request.Resources.UpgradeBackupBytes = test.bak
+			request.Resources.UpgradeDataNeedBytes = 0
+			request.Resources.UpgradeDataAvailableBytes = 0
+			request.Resources.UpgradeBackupFSNeedBytes = 0
+			request.Resources.UpgradeBackupFSAvailableBytes = 0
+			request.Resources.Installed = test.installed
 			value, err := Decide("assess", request)
 			if err != nil {
 				t.Fatal(err)
 			}
 			got := value.(Assessment)
-			if got.Safe != test.safe || got.Required != 8 {
-				t.Fatalf("want 8 GiB and safe=%v, got %#v", test.safe, got)
+			if got.Safe != test.safe || got.Required != test.wantRequired {
+				t.Fatalf("want %.0f GiB and safe=%v, got %#v", test.wantRequired, test.safe, got)
 			}
 		})
+	}
+	for _, test := range []struct {
+		name                    string
+		dataNeed, dataAvail     uint64
+		backupNeed, backupAvail uint64
+		safe                    bool
+		wantReason              string
+	}{
+		{"separate data mount below snapshot need", 96 * 1024, 32 * 1024, 0, 0, false, "数据文件系统可用空间不足"},
+		{"separate data mount satisfies snapshot need", 96 * 1024, 128 * 1024, 0, 0, true, ""},
+		{"separate backup mount below backup need", 0, 0, 128 * 1024, 64 * 1024, false, "备份文件系统可用空间不足"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := request
+			r.Budget, r.Reserve = 2, 3
+			r.Resources.MemoryTotal = GiB
+			r.Resources.Available = 10 * GiB
+			r.Resources.Installed = true
+			r.Resources.UpgradeBackupBytes = 0
+			r.Resources.UpgradeDataNeedBytes = test.dataNeed
+			r.Resources.UpgradeDataAvailableBytes = test.dataAvail
+			r.Resources.UpgradeBackupFSNeedBytes = test.backupNeed
+			r.Resources.UpgradeBackupFSAvailableBytes = test.backupAvail
+			value, err := Decide("assess", r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := value.(Assessment)
+			if got.Safe != test.safe || (test.wantReason != "" && !strings.Contains(got.Reason, test.wantReason)) {
+				t.Fatalf("want safe=%v reason~=%q, got %#v", test.safe, test.wantReason, got)
+			}
+		})
+	}
+	for _, cfg := range []struct {
+		budget, reserve string
+		want            bool
+	}{
+		{"2", "3", true},
+		{"2.0", "3.0", true},
+		{" 2.00 ", " 3.00 ", true},
+		{"2e0", "3e0", true},
+		{"2.0000000005", "2.9999999995", true},
+		{"2.0000000015", "3", false},
+		{"2", "3.0000000015", false},
+		{"2E0", "3E0", true},
+		{"20e-1", "30e-1", true},
+		{"+2.0", "+3.0", true},
+		{".2e1", ".3e1", true},
+		{"0x1p1", "3", false},
+		{"2_0", "3", false},
+		{"2.5", "3.0", false},
+		{"bad", "3", false},
+	} {
+		got := IsSmallDiskConfig(map[string]string{
+			"LOCAL_TEMP_BUDGET_GB": cfg.budget,
+			"MIN_FREE_DISK_GB":     cfg.reserve,
+		})
+		if got != cfg.want {
+			t.Fatalf("IsSmallDiskConfig(%q,%q)=%v, want %v", cfg.budget, cfg.reserve, got, cfg.want)
+		}
 	}
 }

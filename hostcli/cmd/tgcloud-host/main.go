@@ -131,6 +131,12 @@ func run(args []string, out, errOut io.Writer, directory string, docker inspect.
 		fmt.Fprintf(out, "tgcloud-host v%s\n", hostutil.Version)
 		return 0
 	}
+	if len(args) == 2 && args[0] == "--capability" {
+		if args[1] == "small-disk-upgrade" {
+			return supportedExit(inspect.LinuxSupported())
+		}
+		return 1
+	}
 	if len(args) > 0 && args[0] == "preflight" && (len(args) == 1 || (len(args) == 2 && args[1] == "--allow-missing")) {
 		result, err := inspect.DockerPreflight(len(args) == 2)
 		if err != nil {

@@ -161,7 +161,13 @@ def generated_password() -> str:
             return value
 
 
-def collect_config(ui: Terminal, product: ProductProfile, *, storage: tuple[str, str] | None = None) -> dict[str, str]:
+def collect_config(
+    ui: Terminal,
+    product: ProductProfile,
+    *,
+    storage: tuple[str, str] | None = None,
+    memory_limits: tuple[int, int] | None = None,
+) -> dict[str, str]:
     def api_hash(value: str) -> str:
         if not re.fullmatch(r"[0-9a-fA-F]{32}", value):
             raise ValueError("API Hash 格式不正确")
@@ -192,7 +198,18 @@ def collect_config(ui: Terminal, product: ProductProfile, *, storage: tuple[str,
         "reserve": storage[1] if storage else ui.ask("磁盘最少保留 GB", validate=configuration.size_gb),
         "timezone": "Asia/Shanghai",
     }
-    if float(values["reserve"]) < 8 and storage != configuration.SMALL_DISK_STORAGE:
+    if memory_limits is not None:
+        values["memory_soft_min_mb"] = str(memory_limits[0])
+        values["memory_hard_min_mb"] = str(memory_limits[1])
+    small_disk_choice = False
+    if storage is not None:
+        from tgcloud.deployment.resources import is_small_disk_storage
+
+        try:
+            small_disk_choice = is_small_disk_storage(float(storage[0]), float(storage[1]))
+        except ValueError:
+            small_disk_choice = False
+    if float(values["reserve"]) < 8 and not small_disk_choice:
         raise ValueError("手动设置的磁盘保留空间不能低于 8GB")
     return configuration.new_config(product, values)
 

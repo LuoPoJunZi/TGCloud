@@ -1111,7 +1111,7 @@ class InstanceTests(unittest.TestCase):
 
     def test_fresh_config_requires_safe_dns_ports(self):
         fresh = tgdep_instances.Instance(self.product, self.directory, False)
-        manager = Mock()
+        manager = Mock(external_plan=None)
         manager.read_state.return_value = {"domains": {}}
         manager.status.return_value = report("not_configured", "")
         manager.probe.return_value = ProxyEnvironment("FAILED", "FAILED", "FREE", "FREE", ("203.0.113.10",), (), ("203.0.113.20",))
@@ -1125,7 +1125,7 @@ class InstanceTests(unittest.TestCase):
 
     def test_fresh_collects_but_never_installs_before_confirmation(self):
         fresh = tgdep_instances.Instance(self.product, self.directory, False)
-        manager = Mock()
+        manager = Mock(external_plan=None)
         manager.read_state.return_value = {"domains": {}}
         manager.status.return_value = report("not_configured", "")
         manager.probe.return_value = ProxyEnvironment("FAILED", "FAILED", "FREE", "FREE", ("203.0.113.10",), (), ("203.0.113.10",))
@@ -1149,6 +1149,8 @@ class InstanceTests(unittest.TestCase):
             plan = tgdep_install.make_plan(fresh, RELEASE, ROOT, None, session, self.log, ui)
         self.assertEqual(plan.config["LOCAL_TEMP_BUDGET_GB"], "2")
         self.assertEqual(plan.config["MIN_FREE_DISK_GB"], "3")
+        self.assertEqual(plan.config["MEMORY_SOFT_MIN_MB"], "384")
+        self.assertEqual(plan.config["MEMORY_HARD_MIN_MB"], "192")
         self.assertTrue(plan.configure_https)
         self.assertEqual(plan.domain, "files.example.test")
         apply.assert_not_called()
@@ -1170,7 +1172,7 @@ class InstanceTests(unittest.TestCase):
         manager.configure.assert_not_called()
 
     def test_unhealthy_https_blocks_implicit_upgrade(self):
-        manager = Mock()
+        manager = Mock(external_plan=None)
         manager.read_state.return_value = {"domains": {}}
         manager.status.return_value = report("not_configured", "")
         session = Mock()
@@ -1192,6 +1194,29 @@ class InstanceTests(unittest.TestCase):
         path.chmod(0o644)
         with self.assertRaisesRegex(ValueError, "root"):
             tgdep_configuration.regular_private(path)
+
+    def test_regular_upgrade_skips_legacy_go_transaction_helper(self):
+        self.instance.config["LOCAL_TEMP_BUDGET_GB"] = "3"
+        self.instance.config["MIN_FREE_DISK_GB"] = "2"
+        manager = Mock(external_plan=None)
+        manager.read_state.return_value = {"domains": {}}
+        plan = tgdep_install.Plan(self.instance, "upgrade", manager, config=dict(self.instance.config))
+        session = Mock()
+        session.run.return_value = (1, "stopped")
+        with (
+            patch.object(tgdep_preflight, "check_install_docker"),
+            patch.object(tgdep_install.payload, "build_install_payload", return_value=False),
+            patch.object(tgdep_install.local_source, "marker_for", return_value={"ok": True}),
+            patch.object(tgdep_install.local_source, "write_marker"),
+            patch.object(tgdep_install.host_cli, "deployment_tool", return_value=Path("/opt/tgcloud-cli/bin/tgcloud-host")),
+            patch.object(tgdep_install.host_cli, "supports_capability", return_value=False) as cap,
+            self.assertRaisesRegex(RuntimeError, "基础安装/升级失败"),
+        ):
+            tgdep_install.apply_base(plan, RELEASE, ROOT, session, self.log)
+        cap.assert_called_once_with("small-disk-upgrade", executable=Path("/opt/tgcloud-cli/bin/tgcloud-host"))
+        command = session.run.call_args.args[0]
+        self.assertIn("remote_install.sh", command)
+        self.assertNotIn("install-transaction", command)
 
 
 class LocalRuntimeTests(unittest.TestCase):

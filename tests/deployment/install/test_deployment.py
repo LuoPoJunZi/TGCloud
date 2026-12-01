@@ -51,18 +51,262 @@ class DeploymentShellTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "candidate.env"
+            decimal = Path(temporary) / "decimal.env"
+            scientific = Path(temporary) / "scientific.env"
+            sci_alt = Path(temporary) / "sci_alt.env"
+            decimal.write_bytes(b"LOCAL_TEMP_BUDGET_GB=2.0\nMIN_FREE_DISK_GB=3.0\n")
+            scientific.write_bytes(b"LOCAL_TEMP_BUDGET_GB=2e0\nMIN_FREE_DISK_GB=3e0\n")
+            sci_alt.write_bytes(b"LOCAL_TEMP_BUDGET_GB=+20e-1\nMIN_FREE_DISK_GB=.3e1\n")
             config.write_bytes(b"LOCAL_TEMP_BUDGET_GB=2\nMIN_FREE_DISK_GB=3\n")
-            for mode, free, error in (("install", 5 * 1024**2, ""),
-                                      ("install", 5 * 1024**2 - 1, "不足 5 GiB"),
-                                      ("upgrade", 5 * 1024**2, "不足 8GB")):
-                with self.subTest(mode=mode, free_kib=free):
+            for cfg, mode, free, error in (
+                (config, "install", 5 * 1024**2, ""),
+                (config, "install", 5 * 1024**2 - 1, "不足 5 GiB"),
+                (decimal, "install", 5 * 1024**2, ""),
+                (scientific, "install", 5 * 1024**2, ""),
+                (sci_alt, "install", 5 * 1024**2, ""),
+                (config, "upgrade", 5 * 1024**2, ""),
+                (decimal, "upgrade", 5 * 1024**2, ""),
+                (scientific, "upgrade", 5 * 1024**2, ""),
+                (sci_alt, "upgrade", 5 * 1024**2, ""),
+                (config, "upgrade", 5 * 1024**2 - 1, "不足 5 GiB"),
+            ):
+                with self.subTest(config=cfg.name, mode=mode, free_kib=free):
                     result = subprocess.run(
-                        [BASH, "-c", harness + script[start:end], "fixture", bash_path(config), mode, str(free)],
+                        [BASH, "-c", harness + script[start:end], "fixture", bash_path(cfg), mode, str(free)],
                         capture_output=True, encoding="utf-8", timeout=10, check=False,
                     )
                     self.assertEqual(result.returncode, int(bool(error)), result.stderr)
                     if error:
                         self.assertIn(error, result.stderr)
+            standard = Path(temporary) / "standard.env"
+            standard.write_bytes(b"LOCAL_TEMP_BUDGET_GB=8\nMIN_FREE_DISK_GB=8\n")
+            result = subprocess.run(
+                [BASH, "-c", harness + script[start:end], "fixture", bash_path(standard), "upgrade", str(5 * 1024**2)],
+                capture_output=True, encoding="utf-8", timeout=10, check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("不足 8GB", result.stderr)
+
+    def test_small_disk_upgrade_precheck_shell_fallback_uses_five_gib_plus_db(self):
+        script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
+        start = script.index("if native_check check-install-resources")
+        end = script.index("if CONFIG_MODE=", start)
+        with tempfile.TemporaryDirectory() as temporary:
+            install_dir = Path(temporary) / "inst"
+            backup_dir = Path(temporary) / "backups"
+            install_dir.mkdir()
+            backup_dir.mkdir()
+            (install_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            (install_dir / ".env").write_bytes(b"LOCAL_TEMP_BUDGET_GB=2.0\nMIN_FREE_DISK_GB=3.0\n")
+            harness = (
+                'INSTALL_DIR="$1"; BACKUP_DIR="$2"; free="$3"\n'
+                'native_check() { return 3; }\n'
+                'install_probe_path() { printf "%s" "$INSTALL_DIR"; }\n'
+                'getconf() { printf 1; }\n'
+                'df() { printf "header\\nfs 20971520 8388608 %s\\n" "$free"; }\n'
+                'awk() { if [[ "${2:-}" == /proc/meminfo ]]; then '
+                'printf "MemTotal: 1048576 kB\\n" | command awk "$1"; else command awk "$@"; fi; }\n'
+                'log() { printf "%s\\n" "$*"; }\n'
+                'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+            )
+            for free, expected in ((5 * 1024**2, 0), (5 * 1024**2 - 1, 1)):
+                with self.subTest(db=False, free_kib=free):
+                    result = subprocess.run(
+                        [BASH, "-c", harness + script[start:end], "fixture", bash_path(install_dir), bash_path(backup_dir), str(free)],
+                        capture_output=True, encoding="utf-8", timeout=10, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    if expected:
+                        self.assertIn("不足 5 GiB", result.stderr)
+            (install_dir / "data").mkdir()
+            (install_dir / "data/tgcloud.db").write_bytes(b"x" * (1024 * 1024))  # 1 MiB -> +66 MiB same-fs backup buffer
+            extra_kib = (2 * 1024 * 1024 + 67108864 + 1023) // 1024
+            for free, expected in ((5 * 1024**2, 1), (5 * 1024**2 + extra_kib, 0)):
+                with self.subTest(db=True, free_kib=free):
+                    result = subprocess.run(
+                        [BASH, "-c", harness + script[start:end], "fixture", bash_path(install_dir), bash_path(backup_dir), str(free)],
+                        capture_output=True, encoding="utf-8", timeout=10, check=False,
+                    )
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    if expected:
+                        self.assertIn("升级备份预留", result.stderr)
+
+    def test_small_disk_shell_scientific_and_separate_data_and_prestop_guards(self):
+        script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
+        precheck = script[
+            script.index("if native_check check-install-resources"):script.index("if CONFIG_MODE=")
+        ]
+        recheck = script[
+            script.index('  INSTALL_PROBE_PATH="$(install_probe_path)"\n  INSTALL_FREE_KB='):
+            script.index('  if [[ "$(stat -c %d', script.index('  INSTALL_FREE_KB='))
+        ]
+        prestop_start = script.index('if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then\n  _prestop_is_small_disk')
+        prestop_end = script.index('log "提交已预检的程序和配置"', prestop_start)
+        prestop = script[prestop_start:prestop_end]
+
+        stat_df_mock = (
+            'stat() {\n'
+            '  if [[ "${1:-}" == "-c" && "${2:-}" == "%d" ]]; then\n'
+            '    local p="${@: -1}"\n'
+            '    if [[ "$p" == *"/data" ]]; then printf "%s\\n" "$DATA_DEV"; return; fi\n'
+            '    if [[ "$p" == "$BACKUP_DIR" || "$p" == "$BACKUP_DIR"/* ]]; then printf "%s\\n" "$BACKUP_DEV"; return; fi\n'
+            '    printf "%s\\n" "$INSTALL_DEV"; return\n'
+            '  fi\n'
+            '  command stat "$@"\n'
+            '}\n'
+            'df() {\n'
+            '  local p="${@: -1}"\n'
+            '  if [[ "$p" == *"/data" ]]; then printf "header\\nfs 20971520 8388608 %s\\n" "$DATA_FREE_KB"; return; fi\n'
+            '  if [[ "$p" == "$BACKUP_DIR" || "$p" == "$BACKUP_DIR"/* ]]; then printf "header\\nfs 20971520 8388608 %s\\n" "$BACKUP_FREE_KB"; return; fi\n'
+            '  printf "header\\nfs 20971520 8388608 %s\\n" "$INSTALL_FREE_KB"\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install_dir = root / "inst"
+            backup_dir = root / "backups"
+            cfg_file = root / "candidate.env"
+            (install_dir / "data").mkdir(parents=True)
+            backup_dir.mkdir()
+            (install_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            (install_dir / ".env").write_bytes(b"LOCAL_TEMP_BUDGET_GB=2e0\nMIN_FREE_DISK_GB=3e0\n")
+            cfg_file.write_bytes(b"LOCAL_TEMP_BUDGET_GB=20e-1\nMIN_FREE_DISK_GB=30e-1\n")
+            (install_dir / "data/tgcloud.db").write_bytes(b"x" * (96 * 1024))  # 96 KiB
+
+            common = (
+                'INSTALL_DIR="$1"; BACKUP_DIR="$2"; CONFIG_FILE="$3"\n'
+                'INSTALL_DEV="$4"; DATA_DEV="$5"; BACKUP_DEV="$6"\n'
+                'INSTALL_FREE_KB="$7"; DATA_FREE_KB="$8"; BACKUP_FREE_KB="$9"\n'
+                'DEPENDENCY_MODE=upgrade; APPLY_UPGRADE_CONFIG=false; BOT_CONTAINER=tgcloud-clouddrive2-bot; RELEASE_STAGE=/tmp\n'
+                'native_check() { printf "NATIVE:%s\\n" "$1" >&2; return 3; }\n'
+                'install_probe_path() { printf "%s" "$INSTALL_DIR"; }\n'
+                'getconf() { printf 1; }\n'
+                'awk() { if [[ "${2:-}" == /proc/meminfo ]]; then '
+                'printf "MemTotal: 1048576 kB\\n" | command awk "$1"; else command awk "$@"; fi; }\n'
+                'log() { printf "%s\\n" "$*"; }\n'
+                'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+            ) + stat_df_mock
+
+            # 1) Separate data mount: 32 KiB < 96 KiB fails in precheck & recheck even with 10 GiB root.
+            for label, body, expect_err in (
+                ("precheck-sci-ok", precheck, ""),
+                ("recheck-sci-ok", recheck, ""),
+            ):
+                with self.subTest(label=label):
+                    res = subprocess.run(
+                        [
+                            BASH, "-c", common + body, "fixture",
+                            bash_path(install_dir), bash_path(backup_dir), bash_path(cfg_file),
+                            "1", "2", "1",
+                            str(5 * 1024**2 + (96 * 1024 + 67108864 + 1023) // 1024),
+                            "128", str(10 * 1024**2),
+                        ],
+                        capture_output=True, encoding="utf-8", timeout=10, check=False,
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+
+            for label, body in (("precheck-data-low", precheck), ("recheck-data-low", recheck)):
+                with self.subTest(label=label):
+                    res = subprocess.run(
+                        [
+                            BASH, "-c", common + body, "fixture",
+                            bash_path(install_dir), bash_path(backup_dir), bash_path(cfg_file),
+                            "1", "2", "1",
+                            str(10 * 1024**2), "32", str(10 * 1024**2),
+                        ],
+                        capture_output=True, encoding="utf-8", timeout=10, check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    self.assertIn("数据文件系统可用空间不足", res.stderr)
+
+            # 2) Pre-stop check runs BEFORE mktemp/backup/stop when build-candidate consumes disk to 5 GiB or data FS is full.
+            prestop_mocks = (
+                'mktemp() { printf "MKTEMP_CALLED\\n" >&2; return 1; }\n'
+                'docker() { printf "DOCKER:%s\\n" "$*" >&2; return 0; }\n'
+            )
+            for label, idev, ddev, bdev, ifree, dfree, bfree, want_msg in (
+                ("prestop-dropped-to-5gib", "1", "1", "1", str(5 * 1024**2), "0", "0", "尚未停止原 Bot"),
+                ("prestop-separate-data-low", "1", "2", "1", str(10 * 1024**2), "32", str(10 * 1024**2), "数据文件系统"),
+                ("prestop-separate-backup-low", "1", "2", "3", str(10 * 1024**2), "128", "64", "备份文件系统"),
+            ):
+                with self.subTest(label=label):
+                    res = subprocess.run(
+                        [
+                            BASH, "-s", "--",
+                            bash_path(install_dir), bash_path(backup_dir), bash_path(cfg_file),
+                            idev, ddev, bdev, ifree, dfree, bfree,
+                        ],
+                        input=common + prestop_mocks + prestop,
+                        capture_output=True, encoding="utf-8", timeout=10, check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    self.assertIn(want_msg, res.stderr)
+                    self.assertIn("尚未停止原 Bot", res.stderr)
+                    self.assertNotIn("MKTEMP_CALLED", res.stderr)
+                    self.assertNotIn("NATIVE:quiesce-upgrade", res.stderr)
+                    self.assertNotIn("DOCKER:stop", res.stderr)
+            res_ok = subprocess.run(
+                [
+                    BASH, "-s", "--",
+                    bash_path(install_dir), bash_path(backup_dir), bash_path(cfg_file),
+                    "1", "2", "1",
+                    str(5 * 1024**2 + (96 * 1024 + 67108864 + 1023) // 1024),
+                    "128", str(10 * 1024**2),
+                ],
+                input=common + prestop_mocks + prestop,
+                capture_output=True, encoding="utf-8", timeout=10, check=False,
+            )
+            self.assertIn("MKTEMP_CALLED", res_ok.stderr)
+            self.assertNotIn("尚未停止原 Bot", res_ok.stderr)
+
+            # At the ordinary floor, the same disk still needs space for both SQLite copies.
+            for budget, reserve, free, expected in (
+                ("3", "2", 8_000_000, "8GB 及升级备份"),
+                ("2.0000000015", "3", 6 * 1024**2, "不足 8GB"),
+                ("2", "3.0000000015", 6 * 1024**2, "不足 8GB"),
+                ("2.0000000005", "2.9999999995", 6 * 1024**2, ""),
+            ):
+                config = f"LOCAL_TEMP_BUDGET_GB={budget}\nMIN_FREE_DISK_GB={reserve}\n"
+                (install_dir / ".env").write_bytes(config.encode())
+                cfg_file.write_bytes(config.encode())
+                for label, body in (("before Docker", precheck), ("after Docker", recheck)):
+                    with self.subTest(budget=budget, reserve=reserve, phase=label):
+                        res = subprocess.run(
+                            [BASH, "-c", common + body, "fixture",
+                             bash_path(install_dir), bash_path(backup_dir), bash_path(cfg_file),
+                             "1", "1", "1", str(free), "0", "0"],
+                            capture_output=True, encoding="utf-8", timeout=10, check=False,
+                        )
+                        self.assertEqual(res.returncode, int(bool(expected)), res.stderr)
+                        self.assertIn(expected, res.stderr)
+
+            # The archive write changes the actual free space before quiesce-upgrade.
+            (install_dir / ".env").write_bytes(b"LOCAL_TEMP_BUDGET_GB=2e0\nMIN_FREE_DISK_GB=3e0\n")
+            archive_and_stop = (
+                'native_check() {\n'
+                '  case "$1" in\n'
+                '    commit-upgrade-backup) BACKUP_FREE_KB="$POST_ARCHIVE_FREE_KB"; return 0 ;;\n'
+                '    quiesce-upgrade) printf "NATIVE:quiesce-upgrade\\n" >&2; return 1 ;;\n'
+                '  esac\n'
+                '}\n'
+            )
+            stop_boundary = script.index('  DATABASE_NAME=', prestop_start)
+            upgrade_until_stop = script[prestop_start:stop_boundary] + "fi\n"
+            for free, can_stop in ((95, False), (96, True)):
+                with self.subTest(backup_kib_after_archive=free):
+                    res = subprocess.run(
+                        [BASH, "-s", "--", bash_path(install_dir), bash_path(backup_dir), bash_path(cfg_file),
+                         "1", "2", "3", str(10 * 1024**2), "128", str(70 * 1024)],
+                        input=common + f"POST_ARCHIVE_FREE_KB={free}\n" + archive_and_stop + upgrade_until_stop,
+                        capture_output=True, encoding="utf-8", timeout=10, check=False,
+                    )
+                    self.assertEqual(res.returncode, 1, res.stderr)
+                    if can_stop:
+                        self.assertIn("NATIVE:quiesce-upgrade", res.stderr)
+                    else:
+                        self.assertIn("备份文件系统可用空间不足", res.stderr)
+                        self.assertIn("尚未停止原 Bot", res.stderr)
+                        self.assertNotIn("NATIVE:quiesce-upgrade", res.stderr)
 
     def test_gateway_discovery_queries_only_the_managed_container(self):
         script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")

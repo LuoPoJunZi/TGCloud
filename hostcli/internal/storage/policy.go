@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
+	"strings"
 )
 
 const (
@@ -17,22 +19,27 @@ const (
 
 // Resources is the existing resource observation, shared with the Python fallback.
 type Resources struct {
-	Architecture     string `json:"architecture"`
-	CPU              int    `json:"cpu_cores"`
-	MemoryTotal      uint64 `json:"memory_total_bytes"`
-	MemoryAvailable  uint64 `json:"memory_available_bytes"`
-	Total            uint64 `json:"storage_total_bytes"`
-	Available        uint64 `json:"storage_available_bytes"`
-	Inodes           uint64 `json:"inodes_total"`
-	FreeInodes       uint64 `json:"inodes_available"`
-	Installed        bool   `json:"install_present"`
-	Downloads        uint64 `json:"downloads_used_bytes"`
-	DockerShared     bool   `json:"docker_same_filesystem"`
-	DockerAvailable  uint64 `json:"docker_storage_available_bytes"`
-	DockerTotal      uint64 `json:"docker_storage_total_bytes"`
-	DockerInodes     uint64 `json:"docker_inodes_total"`
-	DockerFreeInodes uint64 `json:"docker_inodes_available"`
-	Fuse             bool   `json:"fuse_available"`
+	Architecture                  string `json:"architecture"`
+	CPU                           int    `json:"cpu_cores"`
+	MemoryTotal                   uint64 `json:"memory_total_bytes"`
+	MemoryAvailable               uint64 `json:"memory_available_bytes"`
+	Total                         uint64 `json:"storage_total_bytes"`
+	Available                     uint64 `json:"storage_available_bytes"`
+	Inodes                        uint64 `json:"inodes_total"`
+	FreeInodes                    uint64 `json:"inodes_available"`
+	Installed                     bool   `json:"install_present"`
+	Downloads                     uint64 `json:"downloads_used_bytes"`
+	DockerShared                  bool   `json:"docker_same_filesystem"`
+	DockerAvailable               uint64 `json:"docker_storage_available_bytes"`
+	DockerTotal                   uint64 `json:"docker_storage_total_bytes"`
+	DockerInodes                  uint64 `json:"docker_inodes_total"`
+	DockerFreeInodes              uint64 `json:"docker_inodes_available"`
+	Fuse                          bool   `json:"fuse_available"`
+	UpgradeBackupBytes            uint64 `json:"upgrade_backup_bytes,omitempty"`
+	UpgradeDataNeedBytes          uint64 `json:"upgrade_data_need_bytes,omitempty"`
+	UpgradeDataAvailableBytes     uint64 `json:"upgrade_data_available_bytes,omitempty"`
+	UpgradeBackupFSNeedBytes      uint64 `json:"upgrade_backup_fs_need_bytes,omitempty"`
+	UpgradeBackupFSAvailableBytes uint64 `json:"upgrade_backup_fs_available_bytes,omitempty"`
 }
 
 type Request struct {
@@ -82,12 +89,30 @@ func Decide(operation string, request Request) (any, error) {
 		if !validStorageGB(request.Budget) || !validStorageGB(request.Reserve) {
 			return nil, errors.New("请输入有限的正数 GB")
 		}
-		if !r.Installed && request.Budget == SmallDiskBudgetGiB && request.Reserve == SmallDiskReserveGiB {
-			overhead = smallDiskHeadroomGiB
+		smallDisk := IsSmallDiskStorage(request.Budget, request.Reserve)
+		minimumRequired := 8.0
+		if smallDisk {
+			if r.Installed {
+				overhead = 0
+				minimumRequired = SmallDiskBudgetGiB + SmallDiskReserveGiB
+			} else {
+				overhead = smallDiskHeadroomGiB
+			}
 		}
-		required := max(8, request.Reserve+overhead+max(0, request.Budget-occupied))
+		required := max(minimumRequired, request.Reserve+overhead+max(0, request.Budget-occupied))
+		if r.Installed {
+			required += float64(r.UpgradeBackupBytes) / GiB
+		}
 		if blocker != "" {
 			return Assessment{false, required, blocker}, nil
+		}
+		if r.Installed {
+			if r.UpgradeDataNeedBytes > 0 && r.UpgradeDataAvailableBytes < r.UpgradeDataNeedBytes {
+				return Assessment{false, required, "数据文件系统可用空间不足，无法安全创建升级前数据库快照"}, nil
+			}
+			if r.UpgradeBackupFSNeedBytes > 0 && r.UpgradeBackupFSAvailableBytes < r.UpgradeBackupFSNeedBytes {
+				return Assessment{false, required, "备份文件系统可用空间不足，无法安全保存升级前数据库快照"}, nil
+			}
 		}
 		if available+storageTolerance < required {
 			return Assessment{false, required, fmt.Sprintf("当前配置至少需要 %.1fGB 可用空间，VPS 只有 %.1fGB", required, available)}, nil
@@ -96,6 +121,29 @@ func Decide(operation string, request Request) (any, error) {
 	default:
 		return nil, errors.New("未知的资源预算操作")
 	}
+}
+
+func ParseStorageGB(raw string) (float64, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "xX_") {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(trimmed, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || !validStorageGB(value) {
+		return 0, false
+	}
+	return value, true
+}
+
+func IsSmallDiskStorage(budget, reserve float64) bool {
+	return math.Abs(budget-SmallDiskBudgetGiB) <= storageTolerance &&
+		math.Abs(reserve-SmallDiskReserveGiB) <= storageTolerance
+}
+
+func IsSmallDiskConfig(values map[string]string) bool {
+	budget, okB := ParseStorageGB(values["LOCAL_TEMP_BUDGET_GB"])
+	reserve, okR := ParseStorageGB(values["MIN_FREE_DISK_GB"])
+	return okB && okR && IsSmallDiskStorage(budget, reserve)
 }
 
 func validStorageGB(value float64) bool {

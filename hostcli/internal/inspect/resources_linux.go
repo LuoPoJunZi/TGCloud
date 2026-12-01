@@ -21,7 +21,19 @@ import (
 
 var resourceDirectory = hostutil.OptPathRegex
 
-const minimumInstallFreeKiB = 8_000_000
+const (
+	minimumInstallFreeBytes        = uint64(8_000_000 * 1024)
+	smallDiskInstallFreeBytes      = uint64(storage.SmallDiskBudgetGiB+storage.SmallDiskReserveGiB) * storage.GiB
+	upgradeConfigBackupBufferBytes = uint64(64 * 1024 * 1024)
+)
+
+type upgradeBackupSpace struct {
+	installNeed     uint64
+	dataNeed        uint64
+	dataAvailable   uint64
+	backupNeed      uint64
+	backupAvailable uint64
+}
 
 func CheckInstallResources(directory string, progress io.Writer) error {
 	if err := checkInstallLayoutPath(directory); err != nil {
@@ -35,10 +47,136 @@ func CheckInstallResources(directory string, progress io.Writer) error {
 	if err != nil {
 		return errors.New("无法读取安装目录磁盘容量")
 	}
-	return checkInstallResourceLimits(onlineCPU(), memory.total, disk, progress)
+	compose, composeErr := os.Lstat(filepath.Join(directory, "docker-compose.yml"))
+	installed := composeErr == nil && compose.Mode().IsRegular()
+	if !installed && !errors.Is(composeErr, os.ErrNotExist) {
+		return errors.New("无法核实安装目录中的 Compose 文件")
+	}
+	smallDisk := installed && isInstalledSmallDisk(directory)
+	var space upgradeBackupSpace
+	if installed {
+		space, err = probeUpgradeBackupSpace(directory, upgradeBackupDir, disk, upgradeConfigBackupBufferBytes)
+		if err != nil {
+			return err
+		}
+	}
+	return checkInstallResourceLimitsWithSpace(onlineCPU(), memory.total, disk, smallDisk, space, progress)
+}
+
+func isInstalledSmallDisk(directory string) bool {
+	compose, err := os.Lstat(filepath.Join(directory, "docker-compose.yml"))
+	if err != nil || !compose.Mode().IsRegular() {
+		return false
+	}
+	data, err := readInstallConfig(filepath.Join(directory, ".env"))
+	if err != nil {
+		return false
+	}
+	values, err := parseDeploymentConfig(data)
+	if err != nil {
+		return false
+	}
+	return storage.IsSmallDiskConfig(values)
+}
+
+func upgradeDatabaseBytes(directory string) (uint64, error) {
+	dataDir := filepath.Join(directory, "data")
+	info, err := os.Lstat(dataDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return 0, errors.New("无法核实升级前数据库目录")
+	}
+	var total uint64
+	for _, name := range []string{"tgcloud.db", "tgcloud.db-wal", "tgcloud.db-journal"} {
+		fileInfo, err := os.Lstat(filepath.Join(dataDir, name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || fileInfo.Mode()&os.ModeSymlink != 0 || !fileInfo.Mode().IsRegular() || fileInfo.Size() < 0 {
+			return 0, errors.New("无法核实升级前数据库文件")
+		}
+		size := uint64(fileInfo.Size())
+		if size > math.MaxUint64-total {
+			return 0, errors.New("升级前数据库体积超出可用范围")
+		}
+		total += size
+	}
+	return total, nil
+}
+
+func computeUpgradeBackupSpace(dbBytes, configBuffer uint64, installDisk, dataDisk, backupDisk diskResources) upgradeBackupSpace {
+	if dbBytes == 0 {
+		return upgradeBackupSpace{}
+	}
+	backupCopyNeed := dbBytes + configBuffer
+	var space upgradeBackupSpace
+	if dataDisk.device == installDisk.device {
+		space.installNeed += dbBytes
+	} else {
+		space.dataNeed += dbBytes
+		space.dataAvailable = dataDisk.available
+	}
+	switch backupDisk.device {
+	case installDisk.device:
+		space.installNeed += backupCopyNeed
+	case dataDisk.device:
+		space.dataNeed += backupCopyNeed
+		space.dataAvailable = dataDisk.available
+	default:
+		space.backupNeed = backupCopyNeed
+		space.backupAvailable = backupDisk.available
+	}
+	return space
+}
+
+func probeUpgradeBackupSpace(directory, backupDir string, installDisk diskResources, configBuffer uint64) (upgradeBackupSpace, error) {
+	dbBytes, err := upgradeDatabaseBytes(directory)
+	if err != nil || dbBytes == 0 {
+		return upgradeBackupSpace{}, err
+	}
+	if dbBytes > (math.MaxUint64-configBuffer)/2 {
+		return upgradeBackupSpace{}, errors.New("升级前数据库体积超出可用范围")
+	}
+	dataDisk, err := filesystem(filepath.Join(directory, "data"))
+	if err != nil {
+		return upgradeBackupSpace{}, errors.New("无法读取数据目录磁盘容量")
+	}
+	backupDisk, err := filesystem(backupDir)
+	if err != nil {
+		return upgradeBackupSpace{}, errors.New("无法读取升级备份目录磁盘容量")
+	}
+	return computeUpgradeBackupSpace(dbBytes, configBuffer, installDisk, dataDisk, backupDisk), nil
+}
+
+func insufficientInstallSpace(available, floor, backup uint64) bool {
+	return available < floor || available-floor < backup
+}
+
+func checkUpgradeBackupMounts(space upgradeBackupSpace, preStop bool) error {
+	suffix := ""
+	if preStop {
+		suffix = "，尚未停止原 Bot"
+	}
+	if space.dataNeed > 0 && space.dataAvailable < space.dataNeed {
+		return errors.New("数据文件系统可用空间不足，无法安全创建升级前数据库快照" + suffix)
+	}
+	if space.backupNeed > 0 && space.backupAvailable < space.backupNeed {
+		return errors.New("备份文件系统可用空间不足，无法安全保存升级前数据库快照" + suffix)
+	}
+	return nil
 }
 
 func checkInstallResourceLimits(cpu int, memoryKiB uint64, disk diskResources, progress io.Writer) error {
+	return checkInstallResourceLimitsWithFloor(cpu, memoryKiB, disk, false, progress)
+}
+
+func checkInstallResourceLimitsWithFloor(cpu int, memoryKiB uint64, disk diskResources, smallDiskUpgrade bool, progress io.Writer) error {
+	return checkInstallResourceLimitsWithSpace(cpu, memoryKiB, disk, smallDiskUpgrade, upgradeBackupSpace{}, progress)
+}
+
+func checkInstallResourceLimitsWithSpace(cpu int, memoryKiB uint64, disk diskResources, smallDiskUpgrade bool, space upgradeBackupSpace, progress io.Writer) error {
 	memoryMiB := memoryKiB / 1024
 	fmt.Fprintf(progress, "[TGCloud] 检测到 %d 核 CPU、约 %dMB 内存、安装文件系统可用约 %dMB\n", cpu, memoryMiB, disk.available/(1024*1024))
 	if memoryMiB < storage.MinimumInstallMiB {
@@ -47,10 +185,20 @@ func checkInstallResourceLimits(cpu int, memoryKiB uint64, disk diskResources, p
 	if disk.total/1024 < 45_000_000 {
 		fmt.Fprintln(progress, "[TGCloud] 警告：安装文件系统总容量低于推荐的 50GB")
 	}
-	if disk.available/1024 < minimumInstallFreeKiB {
+	floor, label := minimumInstallFreeBytes, "8GB"
+	if smallDiskUpgrade {
+		floor, label = smallDiskInstallFreeBytes, "5 GiB"
+	}
+	if insufficientInstallSpace(disk.available, floor, space.installNeed) {
+		if space.installNeed > 0 {
+			return fmt.Errorf("安装文件系统可用空间不足 %s 及升级备份预留，无法安全升级", label)
+		}
+		if smallDiskUpgrade {
+			return errors.New("安装文件系统可用空间不足 5 GiB，无法安全升级")
+		}
 		return errors.New("安装文件系统可用空间不足 8GB，无法安全安装")
 	}
-	return nil
+	return checkUpgradeBackupMounts(space, false)
 }
 
 // ResourceProbe emits the existing installer probe format for the shared Python parser.
@@ -100,6 +248,13 @@ func ResourceProbe(install, backup string) (string, error) {
 	if err != nil {
 		return "", errors.New("无法核实安装目录")
 	}
+	var upgradeSpace upgradeBackupSpace
+	if installed {
+		upgradeSpace, err = probeUpgradeBackupSpace(install, backup, installDisk, upgradeConfigBackupBufferBytes)
+		if err != nil {
+			return "", err
+		}
+	}
 	fuse, err := os.Stat("/dev/fuse")
 	hasFuse := err == nil && fuse.Mode()&os.ModeCharDevice != 0
 	var result strings.Builder
@@ -113,7 +268,10 @@ func ResourceProbe(install, backup string) (string, error) {
 	fmt.Fprintf(&result, "DOCKER_SAME_FILESYSTEM=%d\nDOCKER_ROOT_DETECTED=%d\n", flag(installDisk.device == dockerDisk.device), flag(detected))
 	fmt.Fprintf(&result, "DOCKER_STORAGE_TOTAL_BYTES=%d\nDOCKER_STORAGE_AVAILABLE_BYTES=%d\n", dockerDisk.total, dockerDisk.available)
 	fmt.Fprintf(&result, "DOCKER_INODES_TOTAL=%d\nDOCKER_INODES_AVAILABLE=%d\n", dockerDisk.inodes, dockerDisk.freeInodes)
-	fmt.Fprintf(&result, "FUSE_AVAILABLE=%d\nTGCLOUD_VPS_PROBE_END\n", flag(hasFuse))
+	fmt.Fprintf(&result, "FUSE_AVAILABLE=%d\nUPGRADE_BACKUP_BYTES=%d\n", flag(hasFuse), upgradeSpace.installNeed)
+	fmt.Fprintf(&result, "UPGRADE_DATA_NEED_BYTES=%d\nUPGRADE_DATA_AVAILABLE_BYTES=%d\n", upgradeSpace.dataNeed, upgradeSpace.dataAvailable)
+	fmt.Fprintf(&result, "UPGRADE_BACKUP_FS_NEED_BYTES=%d\nUPGRADE_BACKUP_FS_AVAILABLE_BYTES=%d\nTGCLOUD_VPS_PROBE_END\n",
+		upgradeSpace.backupNeed, upgradeSpace.backupAvailable)
 	return result.String(), nil
 }
 

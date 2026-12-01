@@ -13,6 +13,35 @@ GIB = 1024**3
 MINIMUM_INSTALL_MEMORY_MIB = 1024
 SMALL_DISK_STORAGE_GIB = (2, 3)
 SMALL_DISK_INSTALL_HEADROOM_GIB = 3
+UPGRADE_CONFIG_BACKUP_BUFFER_BYTES = 64 * 1024**2
+LOW_MEMORY_THRESHOLD_BYTES = 2 * GIB
+LOW_MEMORY_LIMITS_MB = (384, 192)
+DEFAULT_MEMORY_LIMITS_MB = (1024, 512)
+_STORAGE_NUMBER_RE = re.compile(r"^[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$")
+
+
+def is_small_disk_storage(budget_gb: float, reserve_gb: float) -> bool:
+    return (
+        math.isfinite(budget_gb)
+        and math.isfinite(reserve_gb)
+        and math.isclose(budget_gb, SMALL_DISK_STORAGE_GIB[0], rel_tol=0, abs_tol=1e-9)
+        and math.isclose(reserve_gb, SMALL_DISK_STORAGE_GIB[1], rel_tol=0, abs_tol=1e-9)
+    )
+
+
+def is_small_disk_config(config: dict[str, str]) -> bool:
+    budget_raw = config.get("LOCAL_TEMP_BUDGET_GB", "").strip()
+    reserve_raw = config.get("MIN_FREE_DISK_GB", "").strip()
+    if not (_STORAGE_NUMBER_RE.fullmatch(budget_raw) and _STORAGE_NUMBER_RE.fullmatch(reserve_raw)):
+        return False
+    return is_small_disk_storage(float(budget_raw), float(reserve_raw))
+
+
+def recommended_memory_limits_mb(memory_total_bytes: int) -> tuple[int, int]:
+    """Scale default Bot runtime memory limits for <2 GiB hosts without touching upgrades."""
+    if 0 < memory_total_bytes < LOW_MEMORY_THRESHOLD_BYTES:
+        return LOW_MEMORY_LIMITS_MB
+    return DEFAULT_MEMORY_LIMITS_MB
 PROBE_BEGIN = "TGCLOUD_VPS_PROBE_BEGIN"
 PROBE_END = "TGCLOUD_VPS_PROBE_END"
 SAFE_INSTALL_DIR = re.compile(r"/opt/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
@@ -42,6 +71,11 @@ class VpsResources:
     docker_inodes_total: int
     docker_inodes_available: int
     fuse_available: bool
+    upgrade_backup_bytes: int = 0
+    upgrade_data_need_bytes: int = 0
+    upgrade_data_available_bytes: int = 0
+    upgrade_backup_fs_need_bytes: int = 0
+    upgrade_backup_fs_available_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -157,6 +191,41 @@ install_present=0
 [[ -d "$install_dir" ]] && install_present=1
 fuse_available=0
 [[ -c /dev/fuse ]] && fuse_available=1
+upgrade_backup_bytes=0
+upgrade_data_need_bytes=0
+upgrade_data_available_bytes=0
+upgrade_backup_fs_need_bytes=0
+upgrade_backup_fs_available_bytes=0
+if [[ "$install_present" -eq 1 && -d "$install_dir/data" && ! -L "$install_dir/data" ]]; then
+  db_bytes=0
+  for db_file in "$install_dir/data/tgcloud.db" "$install_dir/data/tgcloud.db-wal" "$install_dir/data/tgcloud.db-journal"; do
+    if [[ -f "$db_file" && ! -L "$db_file" ]]; then
+      file_size="$(stat -c %s -- "$db_file" 2>/dev/null)" || file_size=0
+      db_bytes=$((db_bytes + file_size))
+    fi
+  done
+  if [[ "$db_bytes" -gt 0 ]]; then
+    data_device="$(stat -c %d -- "$install_dir/data")"
+    backup_probe="$(nearest_existing "$backup_dir")"
+    backup_device="$(stat -c %d -- "$backup_probe")"
+    backup_copy_need=$((db_bytes + 67108864))
+    if [[ "$data_device" == "$install_device" ]]; then
+      upgrade_backup_bytes=$((upgrade_backup_bytes + db_bytes))
+    else
+      upgrade_data_need_bytes=$((upgrade_data_need_bytes + db_bytes))
+      upgrade_data_available_bytes="$(df -PB1 -- "$install_dir/data" | awk 'NR == 2 {print $4}')"
+    fi
+    if [[ "$backup_device" == "$install_device" ]]; then
+      upgrade_backup_bytes=$((upgrade_backup_bytes + backup_copy_need))
+    elif [[ "$backup_device" == "$data_device" ]]; then
+      upgrade_data_need_bytes=$((upgrade_data_need_bytes + backup_copy_need))
+      upgrade_data_available_bytes="$(df -PB1 -- "$install_dir/data" | awk 'NR == 2 {print $4}')"
+    else
+      upgrade_backup_fs_need_bytes="$backup_copy_need"
+      upgrade_backup_fs_available_bytes="$(df -PB1 -- "$backup_probe" | awk 'NR == 2 {print $4}')"
+    fi
+  fi
+fi
 
 printf '%s\n' 'TGCLOUD_VPS_PROBE_BEGIN'
 printf 'PROBE_VERSION=2\n'
@@ -181,6 +250,11 @@ printf 'DOCKER_STORAGE_AVAILABLE_BYTES=%s\n' "$docker_storage_available_bytes"
 printf 'DOCKER_INODES_TOTAL=%s\n' "$docker_inodes_total"
 printf 'DOCKER_INODES_AVAILABLE=%s\n' "$docker_inodes_available"
 printf 'FUSE_AVAILABLE=%s\n' "$fuse_available"
+printf 'UPGRADE_BACKUP_BYTES=%s\n' "$upgrade_backup_bytes"
+printf 'UPGRADE_DATA_NEED_BYTES=%s\n' "$upgrade_data_need_bytes"
+printf 'UPGRADE_DATA_AVAILABLE_BYTES=%s\n' "$upgrade_data_available_bytes"
+printf 'UPGRADE_BACKUP_FS_NEED_BYTES=%s\n' "$upgrade_backup_fs_need_bytes"
+printf 'UPGRADE_BACKUP_FS_AVAILABLE_BYTES=%s\n' "$upgrade_backup_fs_available_bytes"
 printf '%s\n' 'TGCLOUD_VPS_PROBE_END'
 '''.strip()
     return (
@@ -272,6 +346,16 @@ def parse_probe_output(output: str) -> VpsResources:
     ):
         if numbers[flag] not in {0, 1}:
             raise ValueError(f"VPS 资源探测标志 {flag} 格式异常")
+    upgrade_fields = {
+        key: _parse_non_negative(key, values) if key in values else 0
+        for key in (
+            "UPGRADE_BACKUP_BYTES",
+            "UPGRADE_DATA_NEED_BYTES",
+            "UPGRADE_DATA_AVAILABLE_BYTES",
+            "UPGRADE_BACKUP_FS_NEED_BYTES",
+            "UPGRADE_BACKUP_FS_AVAILABLE_BYTES",
+        )
+    }
     return VpsResources(
         architecture=architecture,
         cpu_cores=cpu_cores,
@@ -294,6 +378,11 @@ def parse_probe_output(output: str) -> VpsResources:
         docker_inodes_total=numbers["DOCKER_INODES_TOTAL"],
         docker_inodes_available=numbers["DOCKER_INODES_AVAILABLE"],
         fuse_available=bool(numbers["FUSE_AVAILABLE"]),
+        upgrade_backup_bytes=upgrade_fields["UPGRADE_BACKUP_BYTES"],
+        upgrade_data_need_bytes=upgrade_fields["UPGRADE_DATA_NEED_BYTES"],
+        upgrade_data_available_bytes=upgrade_fields["UPGRADE_DATA_AVAILABLE_BYTES"],
+        upgrade_backup_fs_need_bytes=upgrade_fields["UPGRADE_BACKUP_FS_NEED_BYTES"],
+        upgrade_backup_fs_available_bytes=upgrade_fields["UPGRADE_BACKUP_FS_AVAILABLE_BYTES"],
     )
 
 
@@ -480,10 +569,18 @@ def assess_storage_choice(
     available_gb = resources.storage_available_bytes / GIB
     occupied_gb = resources.downloads_used_bytes / GIB
     overhead_gb = _installation_headroom_gb(resources, managed_storage)
-    if not resources.install_present and (budget_gb, reserve_gb) == SMALL_DISK_STORAGE_GIB:
-        overhead_gb = SMALL_DISK_INSTALL_HEADROOM_GIB
+    small_disk = is_small_disk_storage(budget_gb, reserve_gb)
+    minimum_required = 8.0
+    if small_disk:
+        if resources.install_present:
+            overhead_gb = 0.0
+            minimum_required = float(sum(SMALL_DISK_STORAGE_GIB))
+        else:
+            overhead_gb = SMALL_DISK_INSTALL_HEADROOM_GIB
     additional_budget = max(0.0, budget_gb - occupied_gb)
-    required = max(8.0, reserve_gb + overhead_gb + additional_budget)
+    required = max(minimum_required, reserve_gb + overhead_gb + additional_budget)
+    if resources.install_present:
+        required += resources.upgrade_backup_bytes / GIB
     blocker = _resource_blocker(
         resources,
         managed_storage=managed_storage,
@@ -492,6 +589,26 @@ def assess_storage_choice(
     )
     if blocker:
         return StorageAssessment(False, required, blocker)
+    if resources.install_present:
+        if (
+            resources.upgrade_data_need_bytes > 0
+            and resources.upgrade_data_available_bytes < resources.upgrade_data_need_bytes
+        ):
+            return StorageAssessment(
+                False,
+                required,
+                "数据文件系统可用空间不足，无法安全创建升级前数据库快照",
+            )
+        if (
+            resources.upgrade_backup_fs_need_bytes > 0
+            and resources.upgrade_backup_fs_available_bytes
+            < resources.upgrade_backup_fs_need_bytes
+        ):
+            return StorageAssessment(
+                False,
+                required,
+                "备份文件系统可用空间不足，无法安全保存升级前数据库快照",
+            )
     if available_gb + 1e-9 < required:
         return StorageAssessment(
             False,

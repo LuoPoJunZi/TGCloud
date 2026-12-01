@@ -57,14 +57,19 @@ def deployment_tool(command: str, source: Path) -> Path | None:
     return installed if installed is not None and supports(command, executable=installed) else None
 
 
+def _resolve_executable(command: str, executable: Path | None = None) -> Path | None:
+    if executable is not None:
+        return executable
+    bundled = bundled_tool() if command in _BOOTSTRAP_COMMANDS else None
+    if command in _PREFER_BUNDLED and bundled is not None:
+        return bundled
+    return runtime.installed_host_cli() or bundled
+
+
 def invoke(*args: str, lock_fd: int | None = None, inherit_output: bool = False,
            input_text: str | None = None, executable: Path | None = None) -> tuple[int, str] | None:
     if executable is None:
-        bundled = bundled_tool() if args[0] in _BOOTSTRAP_COMMANDS else None
-        if args[0] in _PREFER_BUNDLED and bundled is not None:
-            executable = bundled
-        else:
-            executable = runtime.installed_host_cli() or bundled
+        executable = _resolve_executable(args[0])
     if executable is None:
         return None
     env = os.environ.copy()
@@ -96,7 +101,7 @@ def invoke(*args: str, lock_fd: int | None = None, inherit_output: bool = False,
                         "install-layout": 2500, "discover-install": 200, "plan-install": 200, "install-source": 200,
                         "manager-runtime": 180, "installer-preflight": 65, "lan-entry": 1100, "https-entry": 225, "install-acceptance": 140,
                         "uninstall": 300, "backups": 300, "webdav-entry": 60, "diagnostics": 60, "menu": 3600}
-            timeout = 10 if args[1:] == ("--supported",) else timeouts.get(args[0], 135)
+            timeout = 10 if (args[1:] == ("--supported",) or args[0] == "--capability") else timeouts.get(args[0], 135)
             stdout, stderr = process.communicate(input=input_text, timeout=timeout)
         except subprocess.TimeoutExpired:
             stop_process(process, grace=10)
@@ -125,6 +130,22 @@ def supports(command: str, *, executable: Path | None = None) -> bool:
     try:
         options = {} if executable is None else {"executable": executable}
         result = invoke(command, "--supported", **options)
+    except (OSError, TimeoutError):
+        return False
+    return result is not None and result[0] == 0
+
+
+def supports_capability(
+    capability: str, *, command: str | None = None, executable: Path | None = None
+) -> bool:
+    target = (
+        _resolve_executable(command, executable)
+        if (executable is not None or command is not None)
+        else None
+    )
+    options = {} if target is None else {"executable": target}
+    try:
+        result = invoke("--capability", capability, **options)
     except (OSError, TimeoutError):
         return False
     return result is not None and result[0] == 0
