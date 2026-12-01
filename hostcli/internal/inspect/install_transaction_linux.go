@@ -190,6 +190,9 @@ func (tx *installTransaction) backUp(ctx context.Context) error {
 	if err := checkUpgradeDirectory(upgradeBackupDir); err != nil {
 		return err
 	}
+	if err := checkUpgradeSpaceBeforeStop(tx.Directory, upgradeBackupDir, upgradeConfigBackupBufferBytes); err != nil {
+		return err
+	}
 	partial, err := openInstallTemporary(upgradeBackupDir, "config-", ".tar.gz.partial", &tx.temps.ConfigPartial)
 	if err != nil {
 		return err
@@ -200,6 +203,10 @@ func (tx *installTransaction) backUp(ctx context.Context) error {
 	tx.archive = strings.TrimSuffix(tx.temps.ConfigPartial, ".partial")
 	fmt.Fprintln(tx.output, "[TGCloud] 备份现有程序配置到", tx.archive)
 	if err := tx.cancellable(ctx, "配置备份失败，尚未替换程序文件", "commit-upgrade-backup", tx.Directory, tx.temps.ConfigPartial); err != nil {
+		return err
+	}
+	// The archive is already on disk. Re-probe while the old Bot is still running.
+	if err := checkUpgradeSpaceBeforeStop(tx.Directory, upgradeBackupDir, 0); err != nil {
 		return err
 	}
 	tx.phase = quiescingUpgrade
@@ -217,6 +224,27 @@ func (tx *installTransaction) backUp(ctx context.Context) error {
 		return fmt.Errorf("SQLite 一致性快照未通过：%w", err)
 	}
 	return nil
+}
+
+func checkUpgradeSpaceBeforeStop(directory, backupDir string, configBuffer uint64) error {
+	installDisk, err := filesystem(directory)
+	if err != nil {
+		return errors.New("无法复核升级前安装目录磁盘容量，尚未停止原 Bot")
+	}
+	space, err := probeUpgradeBackupSpace(directory, backupDir, installDisk, configBuffer)
+	if err != nil {
+		return fmt.Errorf("%w，尚未停止原 Bot", err)
+	}
+	floor := uint64(0)
+	if isInstalledSmallDisk(directory) {
+		floor = smallDiskInstallFreeBytes
+	} else if space.installNeed > 0 {
+		floor = minimumInstallFreeBytes
+	}
+	if insufficientInstallSpace(installDisk.available, floor, space.installNeed) {
+		return errors.New("升级前安装文件系统可用空间不足以容纳保留空间及数据库备份，尚未停止原 Bot")
+	}
+	return checkUpgradeBackupMounts(space, true)
 }
 
 func (tx *installTransaction) backUpDatabase(ctx context.Context) error {

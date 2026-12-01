@@ -672,6 +672,8 @@ class FreshLanInstallFlowTests(unittest.TestCase):
                 self.assertEqual(config["BOT_TOKEN_B64"], tgdep_install.configuration.encoded(token))
                 self.assertEqual(config["LOCAL_TEMP_BUDGET_GB"], "2")
                 self.assertEqual(config["MIN_FREE_DISK_GB"], "3")
+                self.assertEqual(config["MEMORY_SOFT_MIN_MB"], "384")
+                self.assertEqual(config["MEMORY_HARD_MIN_MB"], "192")
                 shutil.copytree(bundle, directory)
                 (directory / ".env").write_bytes(raw)
                 containers.update((product.bot_container, product.storage_container))

@@ -989,6 +989,34 @@ class AdaptiveWindowTests(unittest.TestCase):
             512,
         )
 
+    def test_low_memory_profile_keeps_worker_alive_above_hard_floor(self) -> None:
+        from dataclasses import replace
+
+        settings = replace(
+            self.settings(),
+            memory_soft_min_bytes=384 * 1024**2,
+            memory_hard_min_bytes=192 * 1024**2,
+        )
+        window = AdaptiveWindow(settings, "download")
+        self.assertEqual(
+            window.update(
+                self.snapshot(10.0, memory_mb=300),
+                recent_errors=0,
+                destination_healthy=True,
+                demand_present=True,
+            ),
+            1,
+        )
+        self.assertEqual(
+            window.update(
+                self.snapshot(10.0, memory_mb=150),
+                recent_errors=0,
+                destination_healthy=True,
+                demand_present=True,
+            ),
+            0,
+        )
+
 
 class RcloneConfigTests(unittest.TestCase):
     def test_blank_target_writes_directly_to_webdav_root(self) -> None:

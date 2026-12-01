@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/LuoPoJunZi/TGCloud/hostcli/internal/storage"
@@ -46,7 +45,14 @@ func CheckInstallHost(directory, config string, progress io.Writer) error {
 	if err != nil {
 		return errors.New("无法复核 Docker 数据文件系统可用空间")
 	}
-	return checkInstallDisk(installDisk, dockerDisk, installed, func() ([]byte, error) {
+	var space upgradeBackupSpace
+	if installed {
+		space, err = probeUpgradeBackupSpace(directory, upgradeBackupDir, installDisk, upgradeConfigBackupBufferBytes)
+		if err != nil {
+			return err
+		}
+	}
+	return checkInstallDiskWithSpace(installDisk, dockerDisk, installed, space, func() ([]byte, error) {
 		return readInstallConfig(config)
 	}, progress)
 }
@@ -80,26 +86,36 @@ func checkInstallPort(gateway *gatewayContainer, docker DockerRunner, listeners 
 }
 
 func checkInstallDisk(install, docker diskResources, installed bool, readConfig func() ([]byte, error), progress io.Writer) error {
+	return checkInstallDiskWithSpace(install, docker, installed, upgradeBackupSpace{}, readConfig, progress)
+}
+
+func checkInstallDiskWithSpace(install, docker diskResources, installed bool, space upgradeBackupSpace, readConfig func() ([]byte, error), progress io.Writer) error {
 	shared := install.device == docker.device
-	var values map[string]string
-	if !installed || !shared {
-		config, err := readConfig()
-		if err != nil {
-			return err
-		}
-		values, err = parseDeploymentConfig(config)
-		if err != nil {
-			return err
-		}
+	config, err := readConfig()
+	if err != nil {
+		return err
 	}
-	if !installed && values["LOCAL_TEMP_BUDGET_GB"] == strconv.Itoa(storage.SmallDiskBudgetGiB) &&
-		values["MIN_FREE_DISK_GB"] == strconv.Itoa(storage.SmallDiskReserveGiB) {
-		minimum := storage.SmallDiskBudgetGiB + storage.SmallDiskReserveGiB
-		if install.available < uint64(minimum)*storage.GiB {
-			return fmt.Errorf("安装 Docker 后安装文件系统可用空间不足 %d GiB，停止部署", minimum)
+	values, err := parseDeploymentConfig(config)
+	if err != nil {
+		return err
+	}
+	floor, label := minimumInstallFreeBytes, "8GB"
+	if storage.IsSmallDiskConfig(values) {
+		floor, label = smallDiskInstallFreeBytes, "5 GiB"
+	}
+	if insufficientInstallSpace(install.available, floor, space.installNeed) {
+		if space.installNeed > 0 {
+			return fmt.Errorf("安装 Docker 后安装文件系统可用空间不足 %s 及升级备份预留，停止部署", label)
 		}
-	} else if install.available/1024 < minimumInstallFreeKiB {
-		return errors.New("安装 Docker 后安装文件系统可用空间不足 8GB，停止部署")
+		return fmt.Errorf("安装 Docker 后安装文件系统可用空间不足 %s，停止部署", label)
+	}
+	if installed {
+		if space.dataNeed > 0 && space.dataAvailable < space.dataNeed {
+			return errors.New("数据文件系统可用空间不足，停止部署")
+		}
+		if space.backupNeed > 0 && space.backupAvailable < space.backupNeed {
+			return errors.New("备份文件系统可用空间不足，停止部署")
+		}
 	}
 	if shared {
 		return nil

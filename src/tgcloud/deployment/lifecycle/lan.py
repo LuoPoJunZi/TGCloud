@@ -118,7 +118,9 @@ def make_plan(instance, release, source, baseline, session, log, ui=None, *, add
         plan.config = terminal.collect_config(ui, product, storage=storage)
         log.register(plan.config)
     if action in {"install", "upgrade"}:
-        preflight.resource_check(instance, plan.config, session, log)
+        observed = preflight.resource_check(instance, plan.config, session, log)
+        if action == "install":
+            preflight.apply_low_memory_defaults(plan.config, observed, log)
     return plan
 
 

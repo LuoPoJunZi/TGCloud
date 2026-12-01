@@ -291,7 +291,84 @@ elif [[ $? -eq 3 ]]; then
   log "检测到 ${CPU_CORES} 核 CPU、约 ${TOTAL_MEM_MB}MB 内存、安装文件系统可用约 $((INSTALL_FREE_KB / 1024))MB"
   [[ "$TOTAL_MEM_MB" -ge 1024 ]] || fail "内存不足 1024 MiB，当前约 ${TOTAL_MEM_MB} MiB"
   [[ "$INSTALL_TOTAL_KB" -ge 45000000 ]] || log "警告：安装文件系统总容量低于推荐的 50GB"
-  [[ "$INSTALL_FREE_KB" -ge 8000000 ]] || fail "安装文件系统可用空间不足 8GB，无法安全安装"
+  _is_small_disk_env() {
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    LC_ALL=C awk -F= '
+      function abs(x) { return x < 0 ? -x : x }
+      /^[[:space:]]*(#|$)/ { next }
+      {
+        k = $1; v = substr($0, index($0, "=") + 1)
+        gsub(/\r$/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+        if (k == "LOCAL_TEMP_BUDGET_GB") { sb = 1; b = v }
+        else if (k == "MIN_FREE_DISK_GB") { sr = 1; r = v }
+      }
+      END {
+        pat = "^[+]?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))([eE][+-]?[0-9]+)?$"
+        exit !(sb && sr && b ~ pat && r ~ pat && abs(b + 0 - 2) <= 1e-9 && abs(r + 0 - 3) <= 1e-9)
+      }
+    ' "$1"
+  }
+  PRECHECK_EXTRA_KB=0
+  PRECHECK_DATA_EXTRA_KB=0
+  PRECHECK_BACKUP_EXTRA_KB=0
+  if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" && -d "${INSTALL_DIR:-}/data" && ! -L "${INSTALL_DIR:-}/data" ]]; then
+    PRECHECK_DB_BYTES=0
+    for db_file in "$INSTALL_DIR/data/tgcloud.db" "$INSTALL_DIR/data/tgcloud.db-wal" "$INSTALL_DIR/data/tgcloud.db-journal"; do
+      if [[ -f "$db_file" && ! -L "$db_file" ]]; then
+        db_size="$(stat -c %s -- "$db_file" 2>/dev/null)" || db_size=0
+        PRECHECK_DB_BYTES=$((PRECHECK_DB_BYTES + db_size))
+      fi
+    done
+    if [[ "$PRECHECK_DB_BYTES" -gt 0 ]]; then
+      PRECHECK_BACKUP_PROBE="${BACKUP_DIR:-/opt/tgcloud-backups}"
+      while [[ ! -e "$PRECHECK_BACKUP_PROBE" && "$PRECHECK_BACKUP_PROBE" != / ]]; do
+        PRECHECK_BACKUP_PROBE="$(dirname -- "$PRECHECK_BACKUP_PROBE")"
+      done
+      [[ -e "$PRECHECK_BACKUP_PROBE" ]] || PRECHECK_BACKUP_PROBE=/
+      PRECHECK_INSTALL_DEV="$(stat -c %d -- "$INSTALL_PROBE_PATH")"
+      PRECHECK_DATA_DEV="$(stat -c %d -- "$INSTALL_DIR/data")"
+      PRECHECK_BACKUP_DEV="$(stat -c %d -- "$PRECHECK_BACKUP_PROBE")"
+      PRECHECK_INSTALL_BYTES=0
+      PRECHECK_DATA_BYTES=0
+      PRECHECK_BACKUP_BYTES=0
+      PRECHECK_BACKUP_COPY_BYTES=$((PRECHECK_DB_BYTES + 67108864))
+      if [[ "$PRECHECK_DATA_DEV" == "$PRECHECK_INSTALL_DEV" ]]; then
+        PRECHECK_INSTALL_BYTES=$((PRECHECK_INSTALL_BYTES + PRECHECK_DB_BYTES))
+      else
+        PRECHECK_DATA_BYTES=$((PRECHECK_DATA_BYTES + PRECHECK_DB_BYTES))
+      fi
+      if [[ "$PRECHECK_BACKUP_DEV" == "$PRECHECK_INSTALL_DEV" ]]; then
+        PRECHECK_INSTALL_BYTES=$((PRECHECK_INSTALL_BYTES + PRECHECK_BACKUP_COPY_BYTES))
+      elif [[ "$PRECHECK_BACKUP_DEV" == "$PRECHECK_DATA_DEV" ]]; then
+        PRECHECK_DATA_BYTES=$((PRECHECK_DATA_BYTES + PRECHECK_BACKUP_COPY_BYTES))
+      else
+        PRECHECK_BACKUP_BYTES="$PRECHECK_BACKUP_COPY_BYTES"
+      fi
+      PRECHECK_EXTRA_KB=$(((PRECHECK_INSTALL_BYTES + 1023) / 1024))
+      PRECHECK_DATA_EXTRA_KB=$(((PRECHECK_DATA_BYTES + 1023) / 1024))
+      PRECHECK_BACKUP_EXTRA_KB=$(((PRECHECK_BACKUP_BYTES + 1023) / 1024))
+    fi
+  fi
+  if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" ]] && _is_small_disk_env "${INSTALL_DIR:-}/.env"; then
+    [[ "$INSTALL_FREE_KB" -ge $((5 * 1024 * 1024 + PRECHECK_EXTRA_KB)) ]] \
+      || fail "安装文件系统可用空间不足 5 GiB 及升级备份预留，无法安全升级"
+  else
+    [[ "$INSTALL_FREE_KB" -ge 8000000 ]] || fail "安装文件系统可用空间不足 8GB，无法安全安装"
+    [[ "$INSTALL_FREE_KB" -ge $((8000000 + PRECHECK_EXTRA_KB)) ]] \
+      || fail "安装文件系统可用空间不足 8GB 及升级备份预留，无法安全升级"
+  fi
+  if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" ]]; then
+    if [[ "$PRECHECK_DATA_EXTRA_KB" -gt 0 ]]; then
+      DATA_FREE_KB="$(df -Pk -- "$INSTALL_DIR/data" | awk 'NR==2 {print $4}')"
+      [[ "$DATA_FREE_KB" -ge "$PRECHECK_DATA_EXTRA_KB" ]] \
+        || fail "数据文件系统可用空间不足，无法安全创建升级前数据库快照"
+    fi
+    if [[ "$PRECHECK_BACKUP_EXTRA_KB" -gt 0 ]]; then
+      BACKUP_FREE_KB="$(df -Pk -- "$PRECHECK_BACKUP_PROBE" | awk 'NR==2 {print $4}')"
+      [[ "$BACKUP_FREE_KB" -ge "$PRECHECK_BACKUP_EXTRA_KB" ]] \
+        || fail "备份文件系统可用空间不足，无法安全保存升级前数据库快照"
+    fi
+  fi
 else
   fail "安装前资源检查未通过，已停止部署"
 fi
@@ -452,14 +529,84 @@ elif [[ $? -eq 3 ]]; then
   [[ -e "$DOCKER_PROBE_PATH" ]] || DOCKER_PROBE_PATH=/
   INSTALL_PROBE_PATH="$(install_probe_path)"
   INSTALL_FREE_KB="$(df -Pk -- "$INSTALL_PROBE_PATH" | awk 'NR==2 {print $4}')"
-  if [[ "$DEPENDENCY_MODE" == install ]] \
-    && grep -Fxq 'LOCAL_TEMP_BUDGET_GB=2' "$CONFIG_FILE" \
-    && grep -Fxq 'MIN_FREE_DISK_GB=3' "$CONFIG_FILE"; then
-    [[ "$INSTALL_FREE_KB" -ge $(((2 + 3) * 1024 * 1024)) ]] \
+  _is_small_disk_config() {
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    LC_ALL=C awk -F= '
+      function abs(x) { return x < 0 ? -x : x }
+      /^[[:space:]]*(#|$)/ { next }
+      {
+        k = $1; v = substr($0, index($0, "=") + 1)
+        gsub(/\r$/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+        if (k == "LOCAL_TEMP_BUDGET_GB") { sb = 1; b = v }
+        else if (k == "MIN_FREE_DISK_GB") { sr = 1; r = v }
+      }
+      END {
+        pat = "^[+]?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))([eE][+-]?[0-9]+)?$"
+        exit !(sb && sr && b ~ pat && r ~ pat && abs(b + 0 - 2) <= 1e-9 && abs(r + 0 - 3) <= 1e-9)
+      }
+    ' "$1"
+  }
+  RECHECK_EXTRA_KB=0
+  RECHECK_DATA_EXTRA_KB=0
+  RECHECK_BACKUP_EXTRA_KB=0
+  if [[ "$DEPENDENCY_MODE" == upgrade && -d "${INSTALL_DIR:-}/data" && ! -L "${INSTALL_DIR:-}/data" ]]; then
+    RECHECK_DB_BYTES=0
+    for db_file in "$INSTALL_DIR/data/tgcloud.db" "$INSTALL_DIR/data/tgcloud.db-wal" "$INSTALL_DIR/data/tgcloud.db-journal"; do
+      if [[ -f "$db_file" && ! -L "$db_file" ]]; then
+        db_size="$(stat -c %s -- "$db_file" 2>/dev/null)" || db_size=0
+        RECHECK_DB_BYTES=$((RECHECK_DB_BYTES + db_size))
+      fi
+    done
+    if [[ "$RECHECK_DB_BYTES" -gt 0 ]]; then
+      RECHECK_BACKUP_PROBE="${BACKUP_DIR:-/opt/tgcloud-backups}"
+      while [[ ! -e "$RECHECK_BACKUP_PROBE" && "$RECHECK_BACKUP_PROBE" != / ]]; do
+        RECHECK_BACKUP_PROBE="$(dirname -- "$RECHECK_BACKUP_PROBE")"
+      done
+      [[ -e "$RECHECK_BACKUP_PROBE" ]] || RECHECK_BACKUP_PROBE=/
+      RECHECK_INSTALL_DEV="$(stat -c %d -- "$INSTALL_PROBE_PATH")"
+      RECHECK_DATA_DEV="$(stat -c %d -- "$INSTALL_DIR/data")"
+      RECHECK_BACKUP_DEV="$(stat -c %d -- "$RECHECK_BACKUP_PROBE")"
+      RECHECK_INSTALL_BYTES=0
+      RECHECK_DATA_BYTES=0
+      RECHECK_BACKUP_BYTES=0
+      RECHECK_BACKUP_COPY_BYTES=$((RECHECK_DB_BYTES + 67108864))
+      if [[ "$RECHECK_DATA_DEV" == "$RECHECK_INSTALL_DEV" ]]; then
+        RECHECK_INSTALL_BYTES=$((RECHECK_INSTALL_BYTES + RECHECK_DB_BYTES))
+      else
+        RECHECK_DATA_BYTES=$((RECHECK_DATA_BYTES + RECHECK_DB_BYTES))
+      fi
+      if [[ "$RECHECK_BACKUP_DEV" == "$RECHECK_INSTALL_DEV" ]]; then
+        RECHECK_INSTALL_BYTES=$((RECHECK_INSTALL_BYTES + RECHECK_BACKUP_COPY_BYTES))
+      elif [[ "$RECHECK_BACKUP_DEV" == "$RECHECK_DATA_DEV" ]]; then
+        RECHECK_DATA_BYTES=$((RECHECK_DATA_BYTES + RECHECK_BACKUP_COPY_BYTES))
+      else
+        RECHECK_BACKUP_BYTES="$RECHECK_BACKUP_COPY_BYTES"
+      fi
+      RECHECK_EXTRA_KB=$(((RECHECK_INSTALL_BYTES + 1023) / 1024))
+      RECHECK_DATA_EXTRA_KB=$(((RECHECK_DATA_BYTES + 1023) / 1024))
+      RECHECK_BACKUP_EXTRA_KB=$(((RECHECK_BACKUP_BYTES + 1023) / 1024))
+    fi
+  fi
+  if _is_small_disk_config "$CONFIG_FILE"; then
+    [[ "$INSTALL_FREE_KB" -ge $((5 * 1024 * 1024 + RECHECK_EXTRA_KB)) ]] \
       || fail "安装 Docker 后安装文件系统可用空间不足 5 GiB，停止部署"
   else
     [[ "$INSTALL_FREE_KB" -ge 8000000 ]] \
       || fail "安装 Docker 后安装文件系统可用空间不足 8GB，停止部署"
+    [[ "$INSTALL_FREE_KB" -ge $((8000000 + RECHECK_EXTRA_KB)) ]] \
+      || fail "安装 Docker 后安装文件系统可用空间不足 8GB 及升级备份预留，停止部署"
+  fi
+  if [[ "$DEPENDENCY_MODE" == upgrade ]]; then
+    if [[ "$RECHECK_DATA_EXTRA_KB" -gt 0 ]]; then
+      DATA_FREE_KB="$(df -Pk -- "$INSTALL_DIR/data" | awk 'NR==2 {print $4}')"
+      [[ "$DATA_FREE_KB" -ge "$RECHECK_DATA_EXTRA_KB" ]] \
+        || fail "数据文件系统可用空间不足，停止部署"
+    fi
+    if [[ "$RECHECK_BACKUP_EXTRA_KB" -gt 0 ]]; then
+      BACKUP_FREE_KB="$(df -Pk -- "$RECHECK_BACKUP_PROBE" | awk 'NR==2 {print $4}')"
+      [[ "$BACKUP_FREE_KB" -ge "$RECHECK_BACKUP_EXTRA_KB" ]] \
+        || fail "备份文件系统可用空间不足，停止部署"
+    fi
   fi
   if [[ "$(stat -c %d -- "$INSTALL_PROBE_PATH")" != "$(stat -c %d -- "$DOCKER_PROBE_PATH")" ]]; then
     DOCKER_FREE_KB="$(df -Pk -- "$DOCKER_PROBE_PATH" | awk 'NR==2 {print $4}')"
@@ -540,6 +687,102 @@ if [[ "$GO_FRESH_INSTALL" == true && -f "$INSTALL_DIR/docker-compose.yml" ]]; th
   fail "新装目标目录已有部署文件，请核对现有内容"
 fi
 if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then
+  _prestop_is_small_disk() {
+    [[ -f "$1" && ! -L "$1" ]] || return 1
+    LC_ALL=C awk -F= '
+      function abs(x) { return x < 0 ? -x : x }
+      /^[[:space:]]*(#|$)/ { next }
+      {
+        k = $1; v = substr($0, index($0, "=") + 1)
+        gsub(/\r$/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+        if (k == "LOCAL_TEMP_BUDGET_GB") { sb = 1; b = v }
+        else if (k == "MIN_FREE_DISK_GB") { sr = 1; r = v }
+      }
+      END {
+        pat = "^[+]?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))([eE][+-]?[0-9]+)?$"
+        exit !(sb && sr && b ~ pat && r ~ pat && abs(b + 0 - 2) <= 1e-9 && abs(r + 0 - 3) <= 1e-9)
+      }
+    ' "$1"
+  }
+  check_upgrade_space_before_stop() {
+    local config_buffer_bytes="$1"
+    local PRESTOP_INSTALL_PROBE PRESTOP_INSTALL_FREE_KB PRESTOP_INSTALL_EXTRA_KB
+    local PRESTOP_DATA_EXTRA_KB PRESTOP_BACKUP_EXTRA_KB PRESTOP_DB_BYTES db_file db_size
+    local PRESTOP_BACKUP_PROBE PRESTOP_INSTALL_DEV PRESTOP_DATA_DEV PRESTOP_BACKUP_DEV
+    local PRESTOP_INSTALL_BYTES PRESTOP_DATA_BYTES PRESTOP_BACKUP_BYTES PRESTOP_BACKUP_COPY_BYTES
+    local PRESTOP_CONFIG_SOURCE PRESTOP_DATA_FREE_KB PRESTOP_BACKUP_FREE_KB
+    PRESTOP_INSTALL_PROBE="$INSTALL_DIR"
+    while [[ ! -e "$PRESTOP_INSTALL_PROBE" && "$PRESTOP_INSTALL_PROBE" != / ]]; do
+      PRESTOP_INSTALL_PROBE="$(dirname -- "$PRESTOP_INSTALL_PROBE")"
+    done
+    [[ -e "$PRESTOP_INSTALL_PROBE" ]] || PRESTOP_INSTALL_PROBE=/
+    PRESTOP_INSTALL_FREE_KB="$(df -Pk -- "$PRESTOP_INSTALL_PROBE" | awk 'NR==2 {print $4}')"
+    PRESTOP_INSTALL_EXTRA_KB=0
+    PRESTOP_DATA_EXTRA_KB=0
+    PRESTOP_BACKUP_EXTRA_KB=0
+    if [[ -d "$INSTALL_DIR/data" && ! -L "$INSTALL_DIR/data" ]]; then
+      PRESTOP_DB_BYTES=0
+      for db_file in "$INSTALL_DIR/data/tgcloud.db" "$INSTALL_DIR/data/tgcloud.db-wal" "$INSTALL_DIR/data/tgcloud.db-journal"; do
+        if [[ -f "$db_file" && ! -L "$db_file" ]]; then
+          db_size="$(stat -c %s -- "$db_file" 2>/dev/null)" || db_size=0
+          PRESTOP_DB_BYTES=$((PRESTOP_DB_BYTES + db_size))
+        fi
+      done
+      if [[ "$PRESTOP_DB_BYTES" -gt 0 ]]; then
+        PRESTOP_BACKUP_PROBE="${BACKUP_DIR:-/opt/tgcloud-backups}"
+        while [[ ! -e "$PRESTOP_BACKUP_PROBE" && "$PRESTOP_BACKUP_PROBE" != / ]]; do
+          PRESTOP_BACKUP_PROBE="$(dirname -- "$PRESTOP_BACKUP_PROBE")"
+        done
+        [[ -e "$PRESTOP_BACKUP_PROBE" ]] || PRESTOP_BACKUP_PROBE=/
+        PRESTOP_INSTALL_DEV="$(stat -c %d -- "$PRESTOP_INSTALL_PROBE")"
+        PRESTOP_DATA_DEV="$(stat -c %d -- "$INSTALL_DIR/data")"
+        PRESTOP_BACKUP_DEV="$(stat -c %d -- "$PRESTOP_BACKUP_PROBE")"
+        PRESTOP_INSTALL_BYTES=0
+        PRESTOP_DATA_BYTES=0
+        PRESTOP_BACKUP_BYTES=0
+        PRESTOP_BACKUP_COPY_BYTES=$((PRESTOP_DB_BYTES + config_buffer_bytes))
+        if [[ "$PRESTOP_DATA_DEV" == "$PRESTOP_INSTALL_DEV" ]]; then
+          PRESTOP_INSTALL_BYTES=$((PRESTOP_INSTALL_BYTES + PRESTOP_DB_BYTES))
+        else
+          PRESTOP_DATA_BYTES=$((PRESTOP_DATA_BYTES + PRESTOP_DB_BYTES))
+        fi
+        if [[ "$PRESTOP_BACKUP_DEV" == "$PRESTOP_INSTALL_DEV" ]]; then
+          PRESTOP_INSTALL_BYTES=$((PRESTOP_INSTALL_BYTES + PRESTOP_BACKUP_COPY_BYTES))
+        elif [[ "$PRESTOP_BACKUP_DEV" == "$PRESTOP_DATA_DEV" ]]; then
+          PRESTOP_DATA_BYTES=$((PRESTOP_DATA_BYTES + PRESTOP_BACKUP_COPY_BYTES))
+        else
+          PRESTOP_BACKUP_BYTES="$PRESTOP_BACKUP_COPY_BYTES"
+        fi
+        PRESTOP_INSTALL_EXTRA_KB=$(((PRESTOP_INSTALL_BYTES + 1023) / 1024))
+        PRESTOP_DATA_EXTRA_KB=$(((PRESTOP_DATA_BYTES + 1023) / 1024))
+        PRESTOP_BACKUP_EXTRA_KB=$(((PRESTOP_BACKUP_BYTES + 1023) / 1024))
+      fi
+    fi
+    PRESTOP_CONFIG_SOURCE="$INSTALL_DIR/.env"
+    if [[ "${APPLY_UPGRADE_CONFIG:-false}" == true && -f "${CONFIG_FILE:-}" ]]; then
+      PRESTOP_CONFIG_SOURCE="$CONFIG_FILE"
+    elif [[ ! -f "$PRESTOP_CONFIG_SOURCE" ]]; then
+      PRESTOP_CONFIG_SOURCE="${CONFIG_FILE:-}"
+    fi
+    if _prestop_is_small_disk "$PRESTOP_CONFIG_SOURCE"; then
+      [[ "$PRESTOP_INSTALL_FREE_KB" -ge $((5 * 1024 * 1024 + PRESTOP_INSTALL_EXTRA_KB)) ]] \
+        || fail "升级前磁盘空间已不足以容纳 5 GiB 保留边界及数据库备份，尚未停止原 Bot"
+    elif [[ "$PRESTOP_INSTALL_EXTRA_KB" -gt 0 ]]; then
+      [[ "$PRESTOP_INSTALL_FREE_KB" -ge $((8000000 + PRESTOP_INSTALL_EXTRA_KB)) ]] \
+        || fail "升级前磁盘空间已不足以容纳 8GB 及数据库备份，尚未停止原 Bot"
+    fi
+    if [[ "$PRESTOP_DATA_EXTRA_KB" -gt 0 ]]; then
+      PRESTOP_DATA_FREE_KB="$(df -Pk -- "$INSTALL_DIR/data" | awk 'NR==2 {print $4}')"
+      [[ "$PRESTOP_DATA_FREE_KB" -ge "$PRESTOP_DATA_EXTRA_KB" ]] \
+        || fail "数据文件系统可用空间不足，无法安全创建升级前数据库快照，尚未停止原 Bot"
+    fi
+    if [[ "$PRESTOP_BACKUP_EXTRA_KB" -gt 0 ]]; then
+      PRESTOP_BACKUP_FREE_KB="$(df -Pk -- "$PRESTOP_BACKUP_PROBE" | awk 'NR==2 {print $4}')"
+      [[ "$PRESTOP_BACKUP_FREE_KB" -ge "$PRESTOP_BACKUP_EXTRA_KB" ]] \
+        || fail "备份文件系统可用空间不足，无法安全保存升级前数据库快照，尚未停止原 Bot"
+    fi
+  }
+  check_upgrade_space_before_stop 67108864
   CONFIG_BACKUP_PENDING="$(mktemp "$BACKUP_DIR/config-XXXXXXXX.tar.gz.partial")" \
     || fail "无法创建配置备份暂存文件，请检查磁盘和权限"
   BACKUP="${CONFIG_BACKUP_PENDING%.partial}"
@@ -561,6 +804,8 @@ if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then
   else
     fail "配置备份失败，尚未替换程序文件；请先检查磁盘和权限"
   fi
+  # The configuration archive is already on disk. Reserve space only for SQLite.
+  check_upgrade_space_before_stop 0
   RESUME_GO_UPGRADE=true
   if UPGRADE_IMAGE="$(native_check quiesce-upgrade "$INSTALL_DIR" --stage-path "$RELEASE_STAGE")"; then
     IFS='|' read -r OLD_IMAGE_ID OLD_IMAGE_TAG <<< "$UPGRADE_IMAGE"

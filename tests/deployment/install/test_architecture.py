@@ -348,3 +348,24 @@ class CandidateTests(unittest.TestCase):
         with patch("tgcloud.cli.host_cli.subprocess.Popen", return_value=fake_proc):
             failed = host_cli.invoke("status", "--json", executable=Path("/opt/tgcloud-cli/tgcloud-host"))
         self.assertEqual(failed, (1, "fatal error\n"))
+
+    def test_upgrade_native_checks_fall_back_when_go_lacks_capability(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            env_path = root / ".env"
+            env_path.write_text("LOCAL_TEMP_BUDGET_GB=2.0\nMIN_FREE_DISK_GB=3.0\n", encoding="utf-8")
+            with (
+                patch.object(arch, "detect_host", return_value=arch.NativeHost("amd64", "x86_64", "Ubuntu")),
+                patch.object(arch, "check_environment"),
+                patch("tgcloud.cli.host_cli.invoke", return_value=(2, "unknown flag")) as invoke,
+            ):
+                self.assertEqual(arch.main(["check-install-resources", str(root)]), 3)
+                self.assertEqual(
+                    arch.main(["check-install-host", str(root), "--config-path", str(env_path)]),
+                    3,
+                )
+                env_path.write_text("LOCAL_TEMP_BUDGET_GB=3\nMIN_FREE_DISK_GB=2\n", encoding="utf-8")
+                self.assertEqual(arch.main(["check-install-resources", str(root)]), 3)
+                self.assertEqual(arch.main(["check-install-host", str(root), "--config-path", str(env_path)]), 3)
+            self.assertTrue(all(c.args[:2] == ("--capability", "small-disk-upgrade") for c in invoke.call_args_list))

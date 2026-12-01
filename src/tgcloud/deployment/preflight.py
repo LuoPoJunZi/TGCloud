@@ -19,6 +19,7 @@ from tgcloud.deployment.resources import (
     StoragePlan,
     assess_storage_choice,
     build_probe_command,
+    is_small_disk_storage,
     parse_probe_output,
     recommend_storage,
 )
@@ -97,7 +98,16 @@ def probe_resources(instance: instances.Instance, session: LocalSession):
     try:
         result = host_cli.invoke("resources", install_dir, backup_dir)
         if result is not None and result[0] == 0:
-            resources = parse_probe_output(result[1])
+            parsed = parse_probe_output(result[1])
+            required_upgrade_fields = (
+                "UPGRADE_BACKUP_BYTES",
+                "UPGRADE_DATA_NEED_BYTES",
+                "UPGRADE_DATA_AVAILABLE_BYTES",
+                "UPGRADE_BACKUP_FS_NEED_BYTES",
+                "UPGRADE_BACKUP_FS_AVAILABLE_BYTES",
+            )
+            if not (instance.present and any(f"{field}=" not in result[1] for field in required_upgrade_fields)):
+                resources = parsed
     except (OSError, TimeoutError, ValueError):
         # Incomplete Go observations never feed the recommendation or write guard.
         pass
@@ -130,6 +140,10 @@ def storage_advice(resources, product: ProductProfile) -> StorageAdvice:
 
 
 def storage_assessment(resources, product: ProductProfile, budget: float, reserve: float) -> StorageAssessment:
+    if (resources.install_present or is_small_disk_storage(budget, reserve)) and not host_cli.supports_capability(
+        "small-disk-upgrade", command="installer-preflight"
+    ):
+        return assess_storage_choice(resources, budget_gb=budget, reserve_gb=reserve, **storage_options(product))
     result = native_preflight("storage", "assess", input_data={
         "resources": asdict(resources), "requires_fuse": product.requires_fuse,
         "budget_gb": budget, "reserve_gb": reserve,
@@ -201,7 +215,7 @@ def choose_storage(instance: instances.Instance, session: LocalSession, log: Saf
             raise ValueError("已停止安装，未写入配置")
 
 
-def resource_check(instance: instances.Instance, config: dict[str, str], session: LocalSession, log: SafeLog) -> None:
+def resource_check(instance: instances.Instance, config: dict[str, str], session: LocalSession, log: SafeLog):
     resources = probe_resources(instance, session)
     assessment = storage_assessment(
         resources, instance.product, float(configuration.size_gb(config.get("LOCAL_TEMP_BUDGET_GB", "20"))),
@@ -210,3 +224,21 @@ def resource_check(instance: instances.Instance, config: dict[str, str], session
     log(assessment.reason)
     if not assessment.safe:
         raise ValueError("资源不足：" + assessment.reason + "；不会自动降低预算或修改已有配置")
+    return resources
+
+
+def apply_low_memory_defaults(config: dict[str, str], observed: object, log: SafeLog) -> None:
+    """Scale default Bot runtime memory limits for <2 GiB hosts on first install only."""
+    from tgcloud.deployment.resources import (
+        DEFAULT_MEMORY_LIMITS_MB,
+        VpsResources,
+        recommended_memory_limits_mb,
+    )
+
+    if not isinstance(observed, VpsResources):
+        return
+    soft_mb, hard_mb = recommended_memory_limits_mb(observed.memory_total_bytes)
+    config["MEMORY_SOFT_MIN_MB"] = str(soft_mb)
+    config["MEMORY_HARD_MIN_MB"] = str(hard_mb)
+    if (soft_mb, hard_mb) != DEFAULT_MEMORY_LIMITS_MB:
+        log(f"检测到总内存低于 2 GiB，已将运行内存保护调整为软限制 {soft_mb} MiB / 硬下限 {hard_mb} MiB")

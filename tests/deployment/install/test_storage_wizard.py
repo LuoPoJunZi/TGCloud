@@ -1,6 +1,9 @@
 """Offline first-install advice and pre-write disk guard regressions."""
 from __future__ import annotations
 
+import shlex
+import subprocess
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -9,9 +12,22 @@ from unittest.mock import Mock, patch
 import tgcloud.cli.terminal as tgdep_terminal
 import tgcloud.deployment.instances as tgdep_instances
 import tgcloud.deployment.preflight as tgdep_preflight
+from tests.fixtures.shell import BASH, bash_path
 from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.profiles import PRODUCTS
-from tgcloud.deployment.resources import GIB, VpsResources, recommend_storage
+from tgcloud.deployment.resources import (
+    DEFAULT_MEMORY_LIMITS_MB,
+    GIB,
+    LOW_MEMORY_LIMITS_MB,
+    UPGRADE_CONFIG_BACKUP_BUFFER_BYTES,
+    VpsResources,
+    assess_storage_choice,
+    build_probe_command,
+    is_small_disk_config,
+    parse_probe_output,
+    recommend_storage,
+    recommended_memory_limits_mb,
+)
 
 
 def resources(**changes):
@@ -142,6 +158,78 @@ class StorageWizardTests(unittest.TestCase):
         self.ui.ask.assert_not_called()
         self.assertEqual(self.instance.config, {"LOCAL_TEMP_BUDGET_GB": "13", "MIN_FREE_DISK_GB": "9"})
 
+    def test_existing_small_disk_instance_upgrades_at_five_gib_and_low_memory_limits(self):
+        installed = resources(
+            cpu_cores=1,
+            memory_total_bytes=GIB,
+            memory_available_bytes=GIB // 2,
+            storage_total_bytes=20 * GIB,
+            storage_available_bytes=5 * GIB,
+            docker_storage_total_bytes=20 * GIB,
+            docker_storage_available_bytes=5 * GIB,
+            install_present=True,
+        )
+        ok = assess_storage_choice(installed, budget_gb=2, reserve_gb=3, managed_clouddrive=True)
+        self.assertTrue(ok.safe)
+        self.assertEqual(ok.required_available_gb, 5.0)
+        low = assess_storage_choice(
+            replace(installed, storage_available_bytes=5 * GIB - 1024**2),
+            budget_gb=2, reserve_gb=3, managed_clouddrive=True,
+        )
+        self.assertFalse(low.safe)
+        self.assertEqual(low.required_available_gb, 5.0)
+        occupied = assess_storage_choice(
+            replace(installed, downloads_used_bytes=2 * GIB),
+            budget_gb=2, reserve_gb=3, managed_clouddrive=True,
+        )
+        self.assertTrue(occupied.safe)
+        self.assertEqual(occupied.required_available_gb, 5.0)
+        self.assertEqual(recommended_memory_limits_mb(GIB), LOW_MEMORY_LIMITS_MB)
+        self.assertEqual(recommended_memory_limits_mb(2 * GIB), DEFAULT_MEMORY_LIMITS_MB)
+        self.assertEqual(recommended_memory_limits_mb(4 * GIB), DEFAULT_MEMORY_LIMITS_MB)
+        self.assertTrue(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "2.0", "MIN_FREE_DISK_GB": "3.0"}))
+        self.assertTrue(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "2e0", "MIN_FREE_DISK_GB": "3e0"}))
+        self.assertTrue(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "+20e-1", "MIN_FREE_DISK_GB": ".3e1"}))
+        self.assertFalse(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "2_0", "MIN_FREE_DISK_GB": "3"}))
+        self.assertFalse(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "2.5", "MIN_FREE_DISK_GB": "3.0"}))
+        for budget, reserve, compact in (
+            ("2.0000000005", "2.9999999995", True),
+            ("2.0000000015", "3", False),
+            ("2", "3.0000000015", False),
+        ):
+            with self.subTest(budget=budget, reserve=reserve):
+                self.assertEqual(is_small_disk_config({
+                    "LOCAL_TEMP_BUDGET_GB": budget, "MIN_FREE_DISK_GB": reserve,
+                }), compact)
+        with_db = replace(installed, storage_available_bytes=6 * GIB, upgrade_backup_bytes=GIB)
+        self.assertTrue(assess_storage_choice(with_db, budget_gb=2.0, reserve_gb=3.0, managed_clouddrive=True).safe)
+        self.assertFalse(assess_storage_choice(replace(with_db, storage_available_bytes=5 * GIB), budget_gb=2.0, reserve_gb=3.0, managed_clouddrive=True).safe)
+        low_data = assess_storage_choice(
+            replace(installed, storage_available_bytes=10 * GIB, upgrade_data_need_bytes=96 * 1024, upgrade_data_available_bytes=32 * 1024),
+            budget_gb=2, reserve_gb=3, managed_clouddrive=True,
+        )
+        self.assertFalse(low_data.safe)
+        self.assertIn("数据文件系统", low_data.reason)
+        low_backup = assess_storage_choice(
+            replace(installed, storage_available_bytes=10 * GIB, upgrade_backup_fs_need_bytes=128 * 1024, upgrade_backup_fs_available_bytes=64 * 1024),
+            budget_gb=2, reserve_gb=3, managed_clouddrive=True,
+        )
+        self.assertFalse(low_backup.safe)
+        self.assertIn("备份文件系统", low_backup.reason)
+        with patch.object(tgdep_preflight.host_cli, "supports_capability", return_value=False), \
+                patch.object(tgdep_preflight, "native_preflight") as native:
+            assessment = tgdep_preflight.storage_assessment(installed, self.product, 2.0, 3.0)
+            standard = replace(installed, storage_available_bytes=9 * GIB, upgrade_backup_bytes=2 * GIB)
+            low_standard = tgdep_preflight.storage_assessment(standard, self.product, 3, 2)
+            enough_standard = tgdep_preflight.storage_assessment(
+                replace(standard, storage_available_bytes=10 * GIB), self.product, 3, 2,
+            )
+        self.assertTrue(assessment.safe)
+        self.assertFalse(low_standard.safe)
+        self.assertEqual(low_standard.required_available_gb, 10)
+        self.assertTrue(enough_standard.safe)
+        native.assert_not_called()
+
     def test_failed_or_incomplete_probe_does_not_guess(self):
         for result in ((1, ""), (0, "partial probe")):
             session = Mock()
@@ -161,6 +249,102 @@ class StorageWizardTests(unittest.TestCase):
         go.assert_called_once_with("resources", str(self.instance.directory), self.product.backup_dir)
         session.run.assert_called_once_with("python probe", timeout=45)
         self.assertEqual([call.args[0] for call in parse.call_args_list], ["partial Go observation", "python observation"])
+
+        self.instance.present = True
+        session.run.reset_mock()
+        legacy_go = (
+            "TGCLOUD_VPS_PROBE_BEGIN\nPROBE_VERSION=2\nARCHITECTURE=x86_64\nCPU_CORES=1\n"
+            "MEMORY_TOTAL_KIB=1048576\nMEMORY_AVAILABLE_KIB=524288\nSWAP_TOTAL_KIB=0\nFILESYSTEM_TYPE=ext4\n"
+            f"STORAGE_TOTAL_BYTES={20 * GIB}\nSTORAGE_AVAILABLE_BYTES={5 * GIB}\n"
+            "INODES_TOTAL=100000\nINODES_AVAILABLE=90000\nINSTALL_PRESENT=1\n"
+            "INSTALL_USED_KIB=1024\nDOWNLOADS_USED_KIB=0\nBACKUPS_USED_KIB=0\n"
+            "DOCKER_SAME_FILESYSTEM=1\nDOCKER_ROOT_DETECTED=1\n"
+            f"DOCKER_STORAGE_TOTAL_BYTES={20 * GIB}\nDOCKER_STORAGE_AVAILABLE_BYTES={5 * GIB}\n"
+            "DOCKER_INODES_TOTAL=100000\nDOCKER_INODES_AVAILABLE=90000\nFUSE_AVAILABLE=1\n"
+            "TGCLOUD_VPS_PROBE_END\n"
+        )
+        session.run.return_value = (
+            0,
+            legacy_go.replace("TGCLOUD_VPS_PROBE_END", f"UPGRADE_BACKUP_BYTES={GIB}\nTGCLOUD_VPS_PROBE_END"),
+        )
+        with (
+            patch.object(tgdep_preflight.host_cli, "invoke", return_value=(0, legacy_go)),
+            patch.object(tgdep_preflight, "build_probe_command", return_value="python probe"),
+        ):
+            probed = tgdep_preflight.probe_resources(self.instance, session)
+        session.run.assert_called_once()
+        self.assertEqual(probed.upgrade_backup_bytes, GIB)
+
+        # Partial Go probe with UPGRADE_BACKUP_BYTES= only (missing mount fields) also falls back.
+        session.run.reset_mock()
+        partial_go = legacy_go.replace("TGCLOUD_VPS_PROBE_END", "UPGRADE_BACKUP_BYTES=0\nTGCLOUD_VPS_PROBE_END")
+        full_python = legacy_go.replace(
+            "TGCLOUD_VPS_PROBE_END",
+            "UPGRADE_BACKUP_BYTES=0\nUPGRADE_DATA_NEED_BYTES=98304\n"
+            "UPGRADE_DATA_AVAILABLE_BYTES=32768\nUPGRADE_BACKUP_FS_NEED_BYTES=0\n"
+            "UPGRADE_BACKUP_FS_AVAILABLE_BYTES=0\nTGCLOUD_VPS_PROBE_END",
+        )
+        session.run.return_value = (0, full_python)
+        with (
+            patch.object(tgdep_preflight.host_cli, "invoke", return_value=(0, partial_go)),
+            patch.object(tgdep_preflight, "build_probe_command", return_value="python probe"),
+        ):
+            probed_partial = tgdep_preflight.probe_resources(self.instance, session)
+        session.run.assert_called_once()
+        self.assertEqual(probed_partial.upgrade_data_need_bytes, 98304)
+        self.assertEqual(probed_partial.upgrade_data_available_bytes, 32768)
+
+    @unittest.skipUnless(BASH, "需要 Bash；Linux CI 必须运行探测脚本测试")
+    def test_python_probe_command_accounts_separate_data_and_backup_mounts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            install_dir = root / "inst"
+            backup_dir = root / "backups"
+            (install_dir / "data").mkdir(parents=True)
+            backup_dir.mkdir()
+            (install_dir / "data/tgcloud.db").write_bytes(b"x" * (96 * 1024))
+            cmd = build_probe_command("/opt/tgcloud", "/opt/tgcloud-backups")
+            relocated = cmd.rsplit(" -- ", 1)[0] + f" -- {shlex.quote(bash_path(install_dir))} {shlex.quote(bash_path(backup_dir))}"
+            mocks = (
+                'export INSTALL_DIR=' + shlex.quote(bash_path(install_dir)) + ' BACKUP_DIR=' + shlex.quote(bash_path(backup_dir)) + '\n'
+                'uname() { printf "x86_64\\n"; }\n'
+                'getconf() { printf "1\\n"; }\n'
+                'docker() { printf "/var/lib/docker\\n"; }\n'
+                'timeout() { shift; "$@"; }\n'
+                'du() { printf "128\\t%s\\n" "${@: -1}"; }\n'
+                'awk() {\n'
+                '  if [[ "${2:-}" == /proc/meminfo ]]; then\n'
+                '    printf "MemTotal: 1048576 kB\\nMemAvailable: 524288 kB\\nSwapTotal: 0 kB\\n" | command awk "$1"\n'
+                '  else command awk "$@"; fi\n'
+                '}\n'
+                'stat() {\n'
+                '  if [[ "${1:-}" == "-f" ]]; then printf "ext4\\n"; return; fi\n'
+                '  if [[ "${1:-}" == "-c" && "${2:-}" == "%d" ]]; then\n'
+                '    local p="${@: -1}"\n'
+                '    if [[ "$p" == "$INSTALL_DIR/data" ]]; then printf "2\\n"; return; fi\n'
+                '    printf "1\\n"; return\n'
+                '  fi\n'
+                '  command stat "$@"\n'
+                '}\n'
+                'df() {\n'
+                '  local p="${@: -1}"\n'
+                '  if [[ "$1" == "-Pi" ]]; then printf "Filesystem Inodes IUsed IFree\\nfs 100000 10000 90000\\n"; return; fi\n'
+                '  if [[ "$p" == "$INSTALL_DIR/data" ]]; then printf "Filesystem 1B-blocks Used Available\\nfs 104857600 104824832 32768\\n"; return; fi\n'
+                '  printf "Filesystem 1B-blocks Used Available\\nfs 21474836480 10737418240 10737418240\\n"\n'
+                '}\n'
+                'export -f uname getconf docker timeout du awk stat df\n'
+                'bash() { shift; command bash -c "$@"; }\n'
+            )
+            result = subprocess.run(
+                [BASH, "-c", mocks + relocated],
+                capture_output=True, encoding="utf-8", timeout=15, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            parsed = parse_probe_output(result.stdout)
+            self.assertEqual(parsed.upgrade_data_need_bytes, 96 * 1024)
+            self.assertEqual(parsed.upgrade_data_available_bytes, 32 * 1024)
+            self.assertEqual(parsed.upgrade_backup_bytes, 96 * 1024 + UPGRADE_CONFIG_BACKUP_BUFFER_BYTES)
+            self.assertEqual(parsed.upgrade_backup_fs_need_bytes, 0)
 
 
 if __name__ == "__main__":

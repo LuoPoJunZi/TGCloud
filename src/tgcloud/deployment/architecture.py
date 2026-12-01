@@ -266,6 +266,31 @@ def build_candidate(session, stage: Path, tag: str, host: NativeHost) -> None:
         raise ValueError("候选 Bot 配置校验失败；现有实例保留")
 
 
+def _disk_check_helper_unsupported(action: str, directory: str | None, config_path: str | None) -> bool:
+    if action not in {"check-install-resources", "check-install-host"}:
+        return False
+    from tgcloud.cli import host_cli
+    from tgcloud.deployment.configuration import parse_config
+    from tgcloud.deployment.resources import is_small_disk_config
+
+    if directory:
+        compose = Path(directory) / "docker-compose.yml"
+        if not compose.is_symlink() and compose.is_file():
+            return not host_cli.supports_capability("small-disk-upgrade", command=action)
+    if action != "check-install-host" or not config_path:
+        return False
+    target = Path(config_path)
+    if target.is_symlink() or not target.is_file():
+        return False
+    try:
+        values = parse_config(target.read_bytes())
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not is_small_disk_config(values):
+        return False
+    return not host_cli.supports_capability("small-disk-upgrade", command=action)
+
+
 def dispatch_standalone_command(command: str, *arguments: str, inherit_output: bool = False) -> int:
     from tgcloud.cli import host_cli
 
@@ -346,6 +371,8 @@ def main(argv=None) -> int:
             return dispatch_standalone_command(args.action, args.reference, args.backup_path,
                                               args.restore_db, args.old_image_id, args.old_image_tag)
         elif args.reference and args.action in {"deploy-bot", "report-install", "start-gateway", "check-install-resources"}:
+            if _disk_check_helper_unsupported(args.action, args.reference, args.config_path):
+                return 3
             return dispatch_standalone_command(args.action, args.reference, inherit_output=True)
         elif args.reference and args.stage_path and gateway_network:
             return dispatch_standalone_command(args.action, args.reference, args.stage_path, inherit_output=True)
@@ -359,6 +386,8 @@ def main(argv=None) -> int:
         elif args.action == "prepare-dependencies" and args.reference in {"install", "upgrade"}:
             return dispatch_standalone_command(args.action, args.reference, inherit_output=True)
         elif args.reference and args.config_path and args.action == "check-install-host":
+            if _disk_check_helper_unsupported(args.action, args.reference, args.config_path):
+                return 3
             return dispatch_standalone_command(args.action, args.reference, args.config_path, inherit_output=True)
         elif args.reference and args.action in {"preflight-candidate", "check-install-compose"}:
             return dispatch_standalone_command(args.action, args.reference, inherit_output=True)

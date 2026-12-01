@@ -34,6 +34,7 @@ from tgcloud.deployment.proxy.state import (
     nat_public_ipv4_candidate,
     public_endpoint_error,
 )
+from tgcloud.deployment.resources import is_small_disk_config
 
 if TYPE_CHECKING:
     from tgcloud.deployment.lifecycle.lan import Plan as LanPlan
@@ -176,7 +177,9 @@ def make_plan(
         plan.config = terminal.collect_config(ui, instance.product, storage=storage)
         log.register(plan.config)
     if action in {"install", "upgrade"} and (ui is not None or instance.present):
-        preflight.resource_check(instance, plan.config, session, log)
+        observed = preflight.resource_check(instance, plan.config, session, log)
+        if action == "install":
+            preflight.apply_low_memory_defaults(plan.config, observed, log)
     if action == "upgrade":
         preflight.check_install_docker(session, "upgrade")
     return plan
@@ -201,6 +204,10 @@ def apply_base(plan: Plan | LanPlan, release: releases.Release, source: Path, se
         candidate = root / "config.env"
         preflight.write_candidate_config(candidate, plan.action, plan.config)
         helper = host_cli.deployment_tool("install-transaction", source)
+        if helper is not None and (instance.present or is_small_disk_config(plan.config)) and not host_cli.supports_capability(
+            "small-disk-upgrade", executable=helper
+        ):
+            helper = None
         use_go = helper is not None
         if helper is not None:
             config_digest = hashlib.sha256(instance.raw_config).hexdigest() if instance.present else ""
