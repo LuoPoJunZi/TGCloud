@@ -52,18 +52,18 @@ class StorageWizardTests(unittest.TestCase):
                 self.assertEqual(self.ui.ask.call_args.kwargs["default"], "1")
         self.assertIn("（推荐）", "\n".join(self.messages))
 
-    def test_default_stream_first_accepts_twelve_gib_and_rejects_less(self):
+    def test_default_stream_first_accepts_eight_gib_and_rejects_less(self):
         sample = resources(cpu_cores=1, memory_total_bytes=GIB, memory_available_bytes=GIB // 2,
-                           storage_total_bytes=20 * GIB, storage_available_bytes=12 * GIB,
-                           docker_storage_total_bytes=20 * GIB, docker_storage_available_bytes=12 * GIB)
-        self.assertEqual(self.choose(sample), ("2", "4"))
+                           storage_total_bytes=20 * GIB, storage_available_bytes=8 * GIB,
+                           docker_storage_total_bytes=20 * GIB, docker_storage_available_bytes=8 * GIB)
+        self.assertEqual(self.choose(sample), ("2", "3"))
         self.assertEqual(self.ui.ask.call_args.kwargs["default"], "1")
 
         self.ui.ask.side_effect = ["1"]
         self.ui.confirm.return_value = False
         with self.assertRaisesRegex(ValueError, "未写入配置"):
-            self.choose(replace(sample, storage_available_bytes=12 * GIB - 1024**2))
-        self.assertTrue(any("当前配置至少需要 12.0GB" in message for message in self.messages))
+            self.choose(replace(sample, storage_available_bytes=8 * GIB - 1024**2))
+        self.assertTrue(any("当前配置至少需要 8.0GB" in message for message in self.messages))
 
     def test_large_disk_prefers_balanced(self):
         self.assertEqual(self.choose(resources(storage_total_bytes=200 * GIB, storage_available_bytes=180 * GIB)), ("80", "40"))

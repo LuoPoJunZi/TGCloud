@@ -7,9 +7,12 @@ import (
 )
 
 const (
-	GiB               = 1024 * 1024 * 1024
-	MinimumInstallMiB = 1024
-	storageTolerance  = 1e-9
+	GiB                  = 1024 * 1024 * 1024
+	MinimumInstallMiB    = 1024
+	SmallDiskBudgetGiB   = 2
+	SmallDiskReserveGiB  = 3
+	smallDiskHeadroomGiB = 3
+	storageTolerance     = 1e-9
 )
 
 // Resources is the existing resource observation, shared with the Python fallback.
@@ -78,6 +81,9 @@ func Decide(operation string, request Request) (any, error) {
 	case "assess":
 		if !validStorageGB(request.Budget) || !validStorageGB(request.Reserve) {
 			return nil, errors.New("请输入有限的正数 GB")
+		}
+		if !r.Installed && request.Budget == SmallDiskBudgetGiB && request.Reserve == SmallDiskReserveGiB {
+			overhead = smallDiskHeadroomGiB
 		}
 		required := max(8, request.Reserve+overhead+max(0, request.Budget-occupied))
 		if blocker != "" {

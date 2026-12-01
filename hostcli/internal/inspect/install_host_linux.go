@@ -6,7 +6,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	"github.com/LuoPoJunZi/TGCloud/hostcli/internal/storage"
 )
 
 func CheckInstallHost(directory, config string, progress io.Writer) error {
@@ -77,28 +80,36 @@ func checkInstallPort(gateway *gatewayContainer, docker DockerRunner, listeners 
 }
 
 func checkInstallDisk(install, docker diskResources, installed bool, readConfig func() ([]byte, error), progress io.Writer) error {
-	if install.available/1024 < minimumInstallFreeKiB {
+	shared := install.device == docker.device
+	var values map[string]string
+	if !installed || !shared {
+		config, err := readConfig()
+		if err != nil {
+			return err
+		}
+		values, err = parseDeploymentConfig(config)
+		if err != nil {
+			return err
+		}
+	}
+	if !installed && values["LOCAL_TEMP_BUDGET_GB"] == strconv.Itoa(storage.SmallDiskBudgetGiB) &&
+		values["MIN_FREE_DISK_GB"] == strconv.Itoa(storage.SmallDiskReserveGiB) {
+		minimum := storage.SmallDiskBudgetGiB + storage.SmallDiskReserveGiB
+		if install.available < uint64(minimum)*storage.GiB {
+			return fmt.Errorf("安装 Docker 后安装文件系统可用空间不足 %d GiB，停止部署", minimum)
+		}
+	} else if install.available/1024 < minimumInstallFreeKiB {
 		return errors.New("安装 Docker 后安装文件系统可用空间不足 8GB，停止部署")
 	}
-	if install.device == docker.device {
+	if shared {
 		return nil
-	}
-	config, err := readConfig()
-	if err != nil {
-		return err
 	}
 	minimum, withoutGateway := uint64(6_000_000), uint64(4_000_000)
 	if installed {
 		minimum, withoutGateway = 3_000_000, 2_000_000
 	}
-	for _, line := range strings.Split(string(config), "\n") {
-		key, value, _ := strings.Cut(strings.TrimSuffix(line, "\r"), "=")
-		if key == "DEPLOY_CLOUDDRIVE2" {
-			if value != "" && value != "true" {
-				minimum = withoutGateway
-			}
-			break
-		}
+	if value := values["DEPLOY_CLOUDDRIVE2"]; value != "" && value != "true" {
+		minimum = withoutGateway
 	}
 	available := docker.available / 1024
 	fmt.Fprintf(progress, "[TGCloud] Docker 数据目录位于另一文件系统，可用约 %dMB\n", available/1024)

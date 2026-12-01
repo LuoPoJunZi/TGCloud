@@ -39,6 +39,31 @@ class DeploymentShellTests(unittest.TestCase):
                 if expected:
                     self.assertIn("内存不足 1024 MiB", result.stderr)
 
+    def test_small_disk_shell_fallback_rechecks_remaining_space_after_docker(self):
+        script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
+        start = script.index('  INSTALL_PROBE_PATH="$(install_probe_path)"\n  INSTALL_FREE_KB=')
+        end = script.index('  if [[ "$(stat -c %d', start)
+        harness = (
+            'CONFIG_FILE="$1"; DEPENDENCY_MODE="$2"; free="$3"\n'
+            'install_probe_path() { printf /; }\n'
+            'df() { printf "header\\nfs 20971520 8388608 %s\\n" "$free"; }\n'
+            'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n'
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "candidate.env"
+            config.write_bytes(b"LOCAL_TEMP_BUDGET_GB=2\nMIN_FREE_DISK_GB=3\n")
+            for mode, free, error in (("install", 5 * 1024**2, ""),
+                                      ("install", 5 * 1024**2 - 1, "不足 5 GiB"),
+                                      ("upgrade", 5 * 1024**2, "不足 8GB")):
+                with self.subTest(mode=mode, free_kib=free):
+                    result = subprocess.run(
+                        [BASH, "-c", harness + script[start:end], "fixture", bash_path(config), mode, str(free)],
+                        capture_output=True, encoding="utf-8", timeout=10, check=False,
+                    )
+                    self.assertEqual(result.returncode, int(bool(error)), result.stderr)
+                    if error:
+                        self.assertIn(error, result.stderr)
+
     def test_gateway_discovery_queries_only_the_managed_container(self):
         script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
         discovery = 'EXISTING_CD2=""\n' + script.split('EXISTING_CD2=""\n', 1)[1].split('PORT_19798_CONTAINER=', 1)[0]

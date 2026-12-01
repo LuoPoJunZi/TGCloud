@@ -12,10 +12,11 @@ from tgcloud.deployment.profiles import (
     require_product,
 )
 from tgcloud.deployment.resources import (
+    SMALL_DISK_STORAGE_GIB,
     validate_install_dir,
 )
 
-SMALL_DISK_STORAGE = ("2", "4")
+SMALL_DISK_STORAGE = tuple(map(str, SMALL_DISK_STORAGE_GIB))
 
 
 def regular_private(path: Path) -> bytes:

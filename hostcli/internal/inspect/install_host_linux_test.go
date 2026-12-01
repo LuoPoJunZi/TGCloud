@@ -26,12 +26,16 @@ func TestInstallPortRejectsDockerRangeAndHostListener(t *testing.T) {
 }
 
 func TestInstallDiskRecheckUsesActualDeviceAndInstallMode(t *testing.T) {
+	const smallDiskConfig = "LOCAL_TEMP_BUDGET_GB=2\nMIN_FREE_DISK_GB=3\n"
 	for _, test := range []struct {
 		name, config, want      string
 		installFree, dockerFree uint64
 		separate, installed     bool
 	}{
 		{"shared filesystem", "", "", 8_000_000, 8_000_000, false, false},
+		{"small disk after dependency install", smallDiskConfig, "", 5 * 1024 * 1024, 5 * 1024 * 1024, false, false},
+		{"small disk below reserved and temporary space", smallDiskConfig, "不足 5 GiB", 5*1024*1024 - 1, 5*1024*1024 - 1, false, false},
+		{"old upgrade floor with small disk values", smallDiskConfig, "不足 8GB", 5 * 1024 * 1024, 5 * 1024 * 1024, false, true},
 		{"install disk low on upgrade", "", "安装文件系统可用空间不足", 7_999_999, 8_000_000, true, true},
 		{"Docker disk low on new install", "", "Docker 数据文件系统空间不足", 8_000_000, 5_999_999, true, false},
 		{"same Docker disk supports upgrade", "", "", 8_000_000, 5_999_999, true, true},
