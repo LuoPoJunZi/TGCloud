@@ -452,8 +452,15 @@ elif [[ $? -eq 3 ]]; then
   [[ -e "$DOCKER_PROBE_PATH" ]] || DOCKER_PROBE_PATH=/
   INSTALL_PROBE_PATH="$(install_probe_path)"
   INSTALL_FREE_KB="$(df -Pk -- "$INSTALL_PROBE_PATH" | awk 'NR==2 {print $4}')"
-  [[ "$INSTALL_FREE_KB" -ge 8000000 ]] \
-    || fail "安装 Docker 后安装文件系统可用空间不足 8GB，停止部署"
+  if [[ "$DEPENDENCY_MODE" == install ]] \
+    && grep -Fxq 'LOCAL_TEMP_BUDGET_GB=2' "$CONFIG_FILE" \
+    && grep -Fxq 'MIN_FREE_DISK_GB=3' "$CONFIG_FILE"; then
+    [[ "$INSTALL_FREE_KB" -ge $(((2 + 3) * 1024 * 1024)) ]] \
+      || fail "安装 Docker 后安装文件系统可用空间不足 5 GiB，停止部署"
+  else
+    [[ "$INSTALL_FREE_KB" -ge 8000000 ]] \
+      || fail "安装 Docker 后安装文件系统可用空间不足 8GB，停止部署"
+  fi
   if [[ "$(stat -c %d -- "$INSTALL_PROBE_PATH")" != "$(stat -c %d -- "$DOCKER_PROBE_PATH")" ]]; then
     DOCKER_FREE_KB="$(df -Pk -- "$DOCKER_PROBE_PATH" | awk 'NR==2 {print $4}')"
     DEPLOY_CLOUDDRIVE2_REQUESTED="$(

@@ -1137,8 +1137,8 @@ class InstanceTests(unittest.TestCase):
         session = Mock()
         session.run.return_value = (1, "")  # Docker missing on a fresh VPS
         sample = VpsResources(
-            "amd64", 1, GIB, GIB // 2, 0, "ext4", 20 * GIB, 12 * GIB, 100000, 90000,
-            False, 0, 0, 0, True, False, 20 * GIB, 12 * GIB, 100000, 90000, True,
+            "amd64", 1, GIB, GIB // 2, 0, "ext4", 20 * GIB, 8 * GIB, 100000, 90000,
+            False, 0, 0, 0, True, False, 20 * GIB, 8 * GIB, 100000, 90000, True,
         )
         with (
             patch.object(tgdep_install, "DomainProxyManager", return_value=manager),
@@ -1148,7 +1148,7 @@ class InstanceTests(unittest.TestCase):
         ):
             plan = tgdep_install.make_plan(fresh, RELEASE, ROOT, None, session, self.log, ui)
         self.assertEqual(plan.config["LOCAL_TEMP_BUDGET_GB"], "2")
-        self.assertEqual(plan.config["MIN_FREE_DISK_GB"], "4")
+        self.assertEqual(plan.config["MIN_FREE_DISK_GB"], "3")
         self.assertTrue(plan.configure_https)
         self.assertEqual(plan.domain, "files.example.test")
         apply.assert_not_called()

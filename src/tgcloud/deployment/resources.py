@@ -11,6 +11,8 @@ from tgcloud.deployment.architecture import ALIASES
 
 GIB = 1024**3
 MINIMUM_INSTALL_MEMORY_MIB = 1024
+SMALL_DISK_STORAGE_GIB = (2, 3)
+SMALL_DISK_INSTALL_HEADROOM_GIB = 3
 PROBE_BEGIN = "TGCLOUD_VPS_PROBE_BEGIN"
 PROBE_END = "TGCLOUD_VPS_PROBE_END"
 SAFE_INSTALL_DIR = re.compile(r"/opt/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
@@ -478,6 +480,8 @@ def assess_storage_choice(
     available_gb = resources.storage_available_bytes / GIB
     occupied_gb = resources.downloads_used_bytes / GIB
     overhead_gb = _installation_headroom_gb(resources, managed_storage)
+    if not resources.install_present and (budget_gb, reserve_gb) == SMALL_DISK_STORAGE_GIB:
+        overhead_gb = SMALL_DISK_INSTALL_HEADROOM_GIB
     additional_budget = max(0.0, budget_gb - occupied_gb)
     required = max(8.0, reserve_gb + overhead_gb + additional_budget)
     blocker = _resource_blocker(
