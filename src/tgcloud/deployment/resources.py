@@ -10,9 +10,9 @@ from dataclasses import dataclass, replace
 from tgcloud.deployment.architecture import ALIASES
 
 GIB = 1024**3
-MINIMUM_INSTALL_MEMORY_MIB = 1024
+MINIMUM_INSTALL_MEMORY_MIB = 864
 SMALL_DISK_STORAGE_GIB = (2, 3)
-SMALL_DISK_INSTALL_HEADROOM_GIB = 3
+INSTALL_HEADROOM_GIB = 3
 UPGRADE_CONFIG_BACKUP_BUFFER_BYTES = 64 * 1024**2
 LOW_MEMORY_THRESHOLD_BYTES = 2 * GIB
 LOW_MEMORY_LIMITS_MB = (384, 192)
@@ -22,9 +22,8 @@ _STORAGE_NUMBER_RE = re.compile(r"^[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+
 
 def is_small_disk_storage(budget_gb: float, reserve_gb: float) -> bool:
     return (
-        math.isfinite(budget_gb)
+        0 < budget_gb <= 100000
         and math.isfinite(reserve_gb)
-        and math.isclose(budget_gb, SMALL_DISK_STORAGE_GIB[0], rel_tol=0, abs_tol=1e-9)
         and math.isclose(reserve_gb, SMALL_DISK_STORAGE_GIB[1], rel_tol=0, abs_tol=1e-9)
     )
 
@@ -397,20 +396,19 @@ def _performance_profile(resources: VpsResources) -> str:
     return "保守"
 
 
-def _installation_headroom_gb(
-    resources: VpsResources, managed_storage: bool
-) -> int:
-    if resources.install_present:
-        return 3
-    return 6 if managed_storage else 3
-
-
 def _docker_headroom_gb(
     resources: VpsResources, managed_storage: bool
 ) -> int:
     if resources.install_present:
         return 3 if managed_storage else 2
     return 6 if managed_storage else 4
+
+
+def install_memory_error(total_bytes: int, minimum_mib: int = MINIMUM_INSTALL_MEMORY_MIB) -> str | None:
+    total_mib = total_bytes // 1024**2
+    if total_mib < minimum_mib:
+        return f"VPS 总内存不足 {minimum_mib} MiB 安装门槛（当前 {total_mib} MiB）"
+    return None
 
 
 def _resource_blocker(
@@ -422,8 +420,9 @@ def _resource_blocker(
 ) -> str | None:
     if resources.architecture not in SUPPORTED_ARCHITECTURES:
         return f"当前 CPU 架构暂不支持：{resources.architecture}"
-    if resources.memory_total_bytes < minimum_memory_mb * 1024**2:
-        return f"VPS 总内存不足 {minimum_memory_mb} MiB 安装门槛"
+    memory_error = install_memory_error(resources.memory_total_bytes, minimum_memory_mb)
+    if memory_error:
+        return memory_error
     if requires_fuse and not resources.fuse_available:
         return "VPS 未提供 /dev/fuse，无法运行受管 CloudDrive2"
     if resources.inodes_total and resources.inodes_available < max(
@@ -503,9 +502,13 @@ def recommend_storage(
     total_gb = resources.storage_total_bytes / GIB
     available_gb = resources.storage_available_bytes / GIB
     occupied_gb = resources.downloads_used_bytes / GIB
-    overhead_gb = _installation_headroom_gb(resources, managed_storage)
-    stream_budget, balanced_budget, reserve_gb = storage_defaults(
-        resources.storage_total_bytes, resources.storage_available_bytes, overhead_gb=overhead_gb)
+    if total_gb <= 0 or not 0 <= available_gb <= total_gb:
+        raise ValueError("磁盘容量探测结果不合理，不能生成推荐值")
+    minimum_budget, reserve_gb = SMALL_DISK_STORAGE_GIB
+    overhead_gb = INSTALL_HEADROOM_GIB
+    pool_gb = max(0.0, available_gb - reserve_gb - overhead_gb)
+    balanced_budget = math.floor(pool_gb)
+    stream_budget = max(minimum_budget, math.floor(pool_gb * 0.25))
     balanced = _make_plan(
         key="balanced",
         label="均衡模式",
@@ -534,9 +537,11 @@ def recommend_storage(
         balanced = replace(balanced, safe=False, reason=blocker)
         stream_first = replace(stream_first, safe=False, reason=blocker)
     profile = _performance_profile(resources)
-    if stream_first.safe and (
-        profile == "保守" or total_gb < 50 or available_gb < 40 or balanced.budget_gb < 12
-    ):
+    prefer_stream = stream_first.budget_gb == balanced.budget_gb or (
+        stream_first.budget_gb > minimum_budget
+        and (profile == "保守" or total_gb < 50 or available_gb < 40 or balanced.budget_gb < 12)
+    )
+    if stream_first.safe and prefer_stream:
         preferred_key = stream_first.key
     elif balanced.safe:
         preferred_key = balanced.key
@@ -568,15 +573,11 @@ def assess_storage_choice(
         requires_fuse = managed_clouddrive
     available_gb = resources.storage_available_bytes / GIB
     occupied_gb = resources.downloads_used_bytes / GIB
-    overhead_gb = _installation_headroom_gb(resources, managed_storage)
-    small_disk = is_small_disk_storage(budget_gb, reserve_gb)
+    overhead_gb = INSTALL_HEADROOM_GIB
     minimum_required = 8.0
-    if small_disk:
-        if resources.install_present:
-            overhead_gb = 0.0
-            minimum_required = float(sum(SMALL_DISK_STORAGE_GIB))
-        else:
-            overhead_gb = SMALL_DISK_INSTALL_HEADROOM_GIB
+    if resources.install_present and is_small_disk_storage(budget_gb, reserve_gb):
+        overhead_gb = 0
+        minimum_required = float(sum(SMALL_DISK_STORAGE_GIB))
     additional_budget = max(0.0, budget_gb - occupied_gb)
     required = max(minimum_required, reserve_gb + overhead_gb + additional_budget)
     if resources.install_present:

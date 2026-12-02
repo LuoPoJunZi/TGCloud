@@ -24,6 +24,8 @@ _FQDN_RE = re.compile(
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+")
 
+MISSING_PUBLIC_DNS = "VPS 当前没有解析到该域名的 A/AAAA 记录。请等待 DNS 生效；Cloudflare 首次签发时使用“仅 DNS”。"
+
 _MARKER_RE = re.compile(r"^TGCLOUD_([A-Z0-9_]+)=(.*)$")
 
 @dataclass(frozen=True)
@@ -43,6 +45,7 @@ class ProxyEnvironment:
     local_addresses: tuple[str, ...] = ()
     # Ephemeral operator confirmation; never read from remote markers or state.
     confirmed_public_ipv4: str = ""
+    external_nginx: str = ""
 
     @property
     def ports_safe(self) -> bool:
@@ -309,7 +312,7 @@ def public_endpoint_error(environment: ProxyEnvironment, ssh_host: str) -> str:
         return "端口 " + "/".join(foreign) + " 已被非 TGCloud 服务占用。不会停止、修改或覆盖该服务。"
     if not dns_matches_environment(environment, ssh_host):
         if not environment.dns_a and not environment.dns_aaaa:
-            return "VPS 当前没有解析到该域名的 A/AAAA 记录。请等待 DNS 生效；Cloudflare 首次签发时使用“仅 DNS”。"
+            return MISSING_PUBLIC_DNS
         if nat_public_ipv4_candidate(environment):
             return "DNS A 未匹配本机网卡；可能使用公网 NAT。请在交互向导中核对并确认云控制台的公网 IPv4。"
         return "域名 A/AAAA 未全部匹配本机地址。请核对 A、删除错误的 AAAA，首次签发时将 Cloudflare 设为“仅 DNS”。"
@@ -323,7 +326,8 @@ def dns_diagnostic(environment: ProxyEnvironment, ssh_host: str) -> str:
     def display(values: tuple[str, ...] | set[str]) -> str:
         return ", ".join(sorted(values)) if values else "无"
 
-    ports = {"FREE": "空闲", "OWN": "TGCloud 代理持有", "FOREIGN": "其他服务占用"}
+    owner = f"外部 Docker Nginx（{environment.external_nginx}）持有" if environment.external_nginx else "TGCloud 代理持有"
+    ports = {"FREE": "空闲", "OWN": owner, "FOREIGN": "其他服务占用"}
     confirmation = ("；NAT 公网 IPv4：" + environment.confirmed_public_ipv4 + "（本次人工确认，入站仍待验证）"
                     if environment.confirmed_public_ipv4 else "")
     return (

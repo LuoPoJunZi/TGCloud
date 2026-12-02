@@ -11,6 +11,8 @@ from pathlib import Path
 
 from tgcloud.deployment import runtime
 
+INSTALL_RESOURCE_CAPABILITY = "install-resource-policy"
+
 _planner: ContextVar[tuple[Path, str] | None] = ContextVar("tgcloud_installer_planner", default=None)
 _PREFER_BUNDLED = {
     "install-source", "manager-runtime", "installer-preflight", "resources",

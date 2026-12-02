@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,7 +101,14 @@ func checkInstallDiskWithSpace(install, docker diskResources, installed bool, sp
 		return err
 	}
 	floor, label := minimumInstallFreeBytes, "8GB"
-	if storage.IsSmallDiskConfig(values) {
+	budget, budgetOK := storage.ParseStorageGB(values["LOCAL_TEMP_BUDGET_GB"])
+	reserve, reserveOK := storage.ParseStorageGB(values["MIN_FREE_DISK_GB"])
+	switch {
+	case !installed && budgetOK && reserveOK && reserve >= storage.SmallDiskReserveGiB:
+		requiredGiB := max(float64(smallDiskInstallFreeBytes)/storage.GiB, budget+reserve)
+		floor = uint64(math.Ceil(requiredGiB * storage.GiB))
+		label = fmt.Sprintf("%g GiB", requiredGiB)
+	case storage.IsSmallDiskStorage(budget, reserve):
 		floor, label = smallDiskInstallFreeBytes, "5 GiB"
 	}
 	if insufficientInstallSpace(install.available, floor, space.installNeed) {

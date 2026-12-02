@@ -424,6 +424,21 @@ class DetectionAndAuthorizationTests(unittest.TestCase):
         docker.command = Mock(return_value="")
         return docker
 
+    def test_verified_external_nginx_is_named_in_dns_port_diagnostics(self):
+        from tgcloud.deployment.proxy.state import dns_diagnostic
+
+        manager = SimpleNamespace(session=Mock(), product=CLOUDDRIVE2_PRODUCT, log=Mock())
+        adapter = ExternalEntry(manager, entry())
+        initial = ProxyEnvironment("OK", "OK", "FOREIGN", "FOREIGN")
+        item = {"network_mode": "host"}
+        with patch.object(adapter, "context", return_value=item), patch.object(adapter.docker, "check_ports") as check:
+            verified = adapter.environment("files.example.com", initial)
+        check.assert_called_once_with(item)
+        self.assertTrue(verified.ports_safe)
+        detail = dns_diagnostic(verified, "127.0.0.1")
+        self.assertIn("80 端口：外部 Docker Nginx（edge）持有", detail)
+        self.assertIn("443 端口：外部 Docker Nginx（edge）持有", detail)
+
     def test_expose_is_not_a_published_port(self):
         docker = self.docker()
         with self.assertRaisesRegex(ValueError, "EXPOSE"):

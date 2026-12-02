@@ -280,6 +280,32 @@ install_probe_path() {
   printf '%s\n' "$path"
 }
 
+install_disk_floor_gib() {
+  [[ -f "$1" && ! -L "$1" ]] || return 1
+  LC_ALL=C awk -F= -v mode="$2" '
+    function abs(x) { return x < 0 ? -x : x }
+    /^[[:space:]]*(#|$)/ { next }
+    {
+      k = $1; v = substr($0, index($0, "=") + 1)
+      gsub(/\r$/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+      if (k == "LOCAL_TEMP_BUDGET_GB") { sb = 1; b = v }
+      else if (k == "MIN_FREE_DISK_GB") { sr = 1; r = v }
+    }
+    END {
+      pat = "^[+]?(([0-9]+([.][0-9]*)?)|([.][0-9]+))([eE][+-]?[0-9]+)?$"
+      if (!(sb && sr && b ~ pat && r ~ pat && b + 0 > 0 && b + 0 <= 100000 && r + 0 > 0 && r + 0 <= 100000)) exit 1
+      if (mode == "install" && r + 0 >= 3) {
+        sum = b + r
+        printf "%.17g\n", (sum > 5 ? sum : 5)
+      } else if (abs(r + 0 - 3) <= 1e-9) {
+        print 5
+      } else {
+        exit 1
+      }
+    }
+  ' "$1"
+}
+
 if native_check check-install-resources "$INSTALL_DIR"; then
   :
 elif [[ $? -eq 3 ]]; then
@@ -288,26 +314,9 @@ elif [[ $? -eq 3 ]]; then
   INSTALL_PROBE_PATH="$(install_probe_path)"
   INSTALL_TOTAL_KB="$(df -Pk -- "$INSTALL_PROBE_PATH" | awk 'NR==2 {print $2}')"
   INSTALL_FREE_KB="$(df -Pk -- "$INSTALL_PROBE_PATH" | awk 'NR==2 {print $4}')"
-  log "检测到 ${CPU_CORES} 核 CPU、约 ${TOTAL_MEM_MB}MB 内存、安装文件系统可用约 $((INSTALL_FREE_KB / 1024))MB"
-  [[ "$TOTAL_MEM_MB" -ge 1024 ]] || fail "内存不足 1024 MiB，当前约 ${TOTAL_MEM_MB} MiB"
+  log "检测到 ${CPU_CORES} 核 CPU、约 ${TOTAL_MEM_MB} MiB 内存、安装文件系统可用约 $((INSTALL_FREE_KB / 1024))MB"
+  [[ "$TOTAL_MEM_MB" -ge 864 ]] || fail "内存不足 864 MiB，当前约 ${TOTAL_MEM_MB} MiB"
   [[ "$INSTALL_TOTAL_KB" -ge 45000000 ]] || log "警告：安装文件系统总容量低于推荐的 50GB"
-  _is_small_disk_env() {
-    [[ -f "$1" && ! -L "$1" ]] || return 1
-    LC_ALL=C awk -F= '
-      function abs(x) { return x < 0 ? -x : x }
-      /^[[:space:]]*(#|$)/ { next }
-      {
-        k = $1; v = substr($0, index($0, "=") + 1)
-        gsub(/\r$/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-        if (k == "LOCAL_TEMP_BUDGET_GB") { sb = 1; b = v }
-        else if (k == "MIN_FREE_DISK_GB") { sr = 1; r = v }
-      }
-      END {
-        pat = "^[+]?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))([eE][+-]?[0-9]+)?$"
-        exit !(sb && sr && b ~ pat && r ~ pat && abs(b + 0 - 2) <= 1e-9 && abs(r + 0 - 3) <= 1e-9)
-      }
-    ' "$1"
-  }
   PRECHECK_EXTRA_KB=0
   PRECHECK_DATA_EXTRA_KB=0
   PRECHECK_BACKUP_EXTRA_KB=0
@@ -349,7 +358,7 @@ elif [[ $? -eq 3 ]]; then
       PRECHECK_BACKUP_EXTRA_KB=$(((PRECHECK_BACKUP_BYTES + 1023) / 1024))
     fi
   fi
-  if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" ]] && _is_small_disk_env "${INSTALL_DIR:-}/.env"; then
+  if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" ]] && install_disk_floor_gib "${INSTALL_DIR:-}/.env" upgrade >/dev/null; then
     [[ "$INSTALL_FREE_KB" -ge $((5 * 1024 * 1024 + PRECHECK_EXTRA_KB)) ]] \
       || fail "安装文件系统可用空间不足 5 GiB 及升级备份预留，无法安全升级"
   else
@@ -529,23 +538,6 @@ elif [[ $? -eq 3 ]]; then
   [[ -e "$DOCKER_PROBE_PATH" ]] || DOCKER_PROBE_PATH=/
   INSTALL_PROBE_PATH="$(install_probe_path)"
   INSTALL_FREE_KB="$(df -Pk -- "$INSTALL_PROBE_PATH" | awk 'NR==2 {print $4}')"
-  _is_small_disk_config() {
-    [[ -f "$1" && ! -L "$1" ]] || return 1
-    LC_ALL=C awk -F= '
-      function abs(x) { return x < 0 ? -x : x }
-      /^[[:space:]]*(#|$)/ { next }
-      {
-        k = $1; v = substr($0, index($0, "=") + 1)
-        gsub(/\r$/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-        if (k == "LOCAL_TEMP_BUDGET_GB") { sb = 1; b = v }
-        else if (k == "MIN_FREE_DISK_GB") { sr = 1; r = v }
-      }
-      END {
-        pat = "^[+]?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))([eE][+-]?[0-9]+)?$"
-        exit !(sb && sr && b ~ pat && r ~ pat && abs(b + 0 - 2) <= 1e-9 && abs(r + 0 - 3) <= 1e-9)
-      }
-    ' "$1"
-  }
   RECHECK_EXTRA_KB=0
   RECHECK_DATA_EXTRA_KB=0
   RECHECK_BACKUP_EXTRA_KB=0
@@ -587,9 +579,10 @@ elif [[ $? -eq 3 ]]; then
       RECHECK_BACKUP_EXTRA_KB=$(((RECHECK_BACKUP_BYTES + 1023) / 1024))
     fi
   fi
-  if _is_small_disk_config "$CONFIG_FILE"; then
-    [[ "$INSTALL_FREE_KB" -ge $((5 * 1024 * 1024 + RECHECK_EXTRA_KB)) ]] \
-      || fail "安装 Docker 后安装文件系统可用空间不足 5 GiB，停止部署"
+  if INSTALL_REQUIRED_GIB="$(install_disk_floor_gib "$CONFIG_FILE" "$DEPENDENCY_MODE")"; then
+    LC_ALL=C awk -v free="$INSTALL_FREE_KB" -v required="$INSTALL_REQUIRED_GIB" -v extra="$RECHECK_EXTRA_KB" \
+      'BEGIN {exit !(free >= required * 1048576 + extra)}' \
+      || fail "安装 Docker 后安装文件系统可用空间不足 ${INSTALL_REQUIRED_GIB} GiB，停止部署"
   else
     [[ "$INSTALL_FREE_KB" -ge 8000000 ]] \
       || fail "安装 Docker 后安装文件系统可用空间不足 8GB，停止部署"
@@ -687,23 +680,6 @@ if [[ "$GO_FRESH_INSTALL" == true && -f "$INSTALL_DIR/docker-compose.yml" ]]; th
   fail "新装目标目录已有部署文件，请核对现有内容"
 fi
 if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then
-  _prestop_is_small_disk() {
-    [[ -f "$1" && ! -L "$1" ]] || return 1
-    LC_ALL=C awk -F= '
-      function abs(x) { return x < 0 ? -x : x }
-      /^[[:space:]]*(#|$)/ { next }
-      {
-        k = $1; v = substr($0, index($0, "=") + 1)
-        gsub(/\r$/, "", v); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-        if (k == "LOCAL_TEMP_BUDGET_GB") { sb = 1; b = v }
-        else if (k == "MIN_FREE_DISK_GB") { sr = 1; r = v }
-      }
-      END {
-        pat = "^[+]?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))([eE][+-]?[0-9]+)?$"
-        exit !(sb && sr && b ~ pat && r ~ pat && abs(b + 0 - 2) <= 1e-9 && abs(r + 0 - 3) <= 1e-9)
-      }
-    ' "$1"
-  }
   check_upgrade_space_before_stop() {
     local config_buffer_bytes="$1"
     local PRESTOP_INSTALL_PROBE PRESTOP_INSTALL_FREE_KB PRESTOP_INSTALL_EXTRA_KB
@@ -764,7 +740,7 @@ if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then
     elif [[ ! -f "$PRESTOP_CONFIG_SOURCE" ]]; then
       PRESTOP_CONFIG_SOURCE="${CONFIG_FILE:-}"
     fi
-    if _prestop_is_small_disk "$PRESTOP_CONFIG_SOURCE"; then
+    if install_disk_floor_gib "$PRESTOP_CONFIG_SOURCE" upgrade >/dev/null; then
       [[ "$PRESTOP_INSTALL_FREE_KB" -ge $((5 * 1024 * 1024 + PRESTOP_INSTALL_EXTRA_KB)) ]] \
         || fail "升级前磁盘空间已不足以容纳 5 GiB 保留边界及数据库备份，尚未停止原 Bot"
     elif [[ "$PRESTOP_INSTALL_EXTRA_KB" -gt 0 ]]; then

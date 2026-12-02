@@ -26,6 +26,7 @@ func TestInstallPortRejectsDockerRangeAndHostListener(t *testing.T) {
 }
 
 func TestInstallDiskRecheckUsesActualDeviceAndInstallMode(t *testing.T) {
+	const balancedConfig = "LOCAL_TEMP_BUDGET_GB=4\nMIN_FREE_DISK_GB=3\n"
 	const smallDiskConfig = "LOCAL_TEMP_BUDGET_GB=2\nMIN_FREE_DISK_GB=3\n"
 	const decimalSmallDiskConfig = "LOCAL_TEMP_BUDGET_GB=2.0\nMIN_FREE_DISK_GB=3.0\n"
 	const scientificSmallDiskConfig = "LOCAL_TEMP_BUDGET_GB=2e0\nMIN_FREE_DISK_GB=3e0\n"
@@ -35,6 +36,8 @@ func TestInstallDiskRecheckUsesActualDeviceAndInstallMode(t *testing.T) {
 		separate, installed     bool
 		space                   upgradeBackupSpace
 	}{
+		{"balanced after dependency install", balancedConfig, "", 7 * 1024 * 1024, 7 * 1024 * 1024, false, false, upgradeBackupSpace{}},
+		{"balanced below reserved and temporary space", balancedConfig, "不足 7 GiB", 7*1024*1024 - 1, 7*1024*1024 - 1, false, false, upgradeBackupSpace{}},
 		{"shared filesystem", "", "", 8_000_000, 8_000_000, false, false, upgradeBackupSpace{}},
 		{"small disk after dependency install", smallDiskConfig, "", 5 * 1024 * 1024, 5 * 1024 * 1024, false, false, upgradeBackupSpace{}},
 		{"decimal small disk after dependency install", decimalSmallDiskConfig, "", 5 * 1024 * 1024, 5 * 1024 * 1024, false, false, upgradeBackupSpace{}},

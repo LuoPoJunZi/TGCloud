@@ -171,7 +171,7 @@ class VpsResourceRecommendationTests(unittest.TestCase):
                 "/opt/tgcloud-backups",
             )
 
-    def test_small_vps_prefers_stream_first_without_changing_defaults(self) -> None:
+    def test_small_vps_prefers_stream_first_with_lower_disk_reserve(self) -> None:
         advice = recommend_storage(
             sample_vps_resources(total_gb=39, available_gb=30, memory_gb=2.4),
             managed_clouddrive=True,
@@ -180,7 +180,7 @@ class VpsResourceRecommendationTests(unittest.TestCase):
         self.assertEqual(advice.preferred_key, "stream_first")
         self.assertEqual(
             (advice.stream_first.budget_gb, advice.stream_first.reserve_gb),
-            (4, 8),
+            (6, 3),
         )
         self.assertTrue(advice.stream_first.safe)
 
@@ -191,7 +191,7 @@ class VpsResourceRecommendationTests(unittest.TestCase):
         self.assertEqual(standard.preferred_key, "balanced")
         self.assertEqual(
             (standard.balanced.budget_gb, standard.balanced.reserve_gb),
-            (15, 10),
+            (36, 3),
         )
         large = recommend_storage(
             sample_vps_resources(
@@ -203,12 +203,12 @@ class VpsResourceRecommendationTests(unittest.TestCase):
         self.assertEqual(large.preferred_key, "balanced")
         self.assertEqual(
             (large.balanced.budget_gb, large.balanced.reserve_gb),
-            (38, 20),
+            (84, 3),
         )
 
     def test_insufficient_disk_has_no_applicable_plan(self) -> None:
         advice = recommend_storage(
-            sample_vps_resources(total_gb=20, available_gb=10),
+            sample_vps_resources(total_gb=20, available_gb=7),
             managed_clouddrive=True,
         )
         self.assertIsNone(advice.preferred)
@@ -272,7 +272,7 @@ class VpsResourceRecommendationTests(unittest.TestCase):
         self.assertFalse(no_fuse.safe)
         self.assertIn("/dev/fuse", no_fuse.reason)
         low_memory = assess_storage_choice(
-            sample_vps_resources(memory_gb=0.99),
+            sample_vps_resources(memory_gb=0.8),
             budget_gb=4,
             reserve_gb=8,
             managed_clouddrive=False,
