@@ -1,5 +1,11 @@
 # TGCloud 更新记录
 
+## TGCloud v0.1.7
+
+- 更新 Bot 运行依赖 `Telethon` 至 `1.46.0`，并同步更新 `python:3.12-slim-trixie` 基础镜像与 `cloudnas/clouddrive2` 网关镜像摘要。
+- 更新开发与校验依赖锁定文件（`certifi 2026.11.20`、`cachecontrol 0.15.0`、`cyclonedx-python-lib 11.13.0`、`charset-normalizer 3.5.3`）。
+- 更新 GitHub Actions 中的 `actions/setup-go` 至 `v7.1.0` 固定提交摘要。
+
 ## TGCloud v0.1.6
 
 - 公网和内网一键新装将磁盘保留和安装余量各设为 3 GiB。安装盘实测空闲 10 GiB 时，均衡模式推荐 4 GiB 暂存预算。安装 Docker 依赖后复核预算和保留空间。
