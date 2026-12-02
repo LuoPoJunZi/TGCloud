@@ -1,6 +1,6 @@
 services:
   clouddrive2:
-    image: cloudnas/clouddrive2@sha256:12984fd22925d45b56027dea0ecff8655fe4b8d53eb631e779df5b534be9bc7d
+    image: cloudnas/clouddrive2@sha256:2492b77c943eb3a279420ebe7b2f78d84c50443c24622c738c30afb1e1d9d34d
     container_name: tgcloud-clouddrive2
     environment:
       TZ: ${TZ:-Asia/Shanghai}
