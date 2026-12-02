@@ -601,6 +601,7 @@ class QueueAndResourceSimulationTests(unittest.TestCase):
                 )
                 service.destination_healthy = True
                 service.download_window = SimpleNamespace(value=5)
+                service.upload_window = SimpleNamespace(value=1)
                 service._sample_fresh = Mock(return_value=True)  # type: ignore[method-assign]
                 service._destination_ready = Mock(return_value=True)  # type: ignore[method-assign]
 

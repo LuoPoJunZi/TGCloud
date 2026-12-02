@@ -701,6 +701,25 @@ class OptimizationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("用户选择", reason)
         self.assertEqual(self.db.get(task["id"])["transfer_mode"], "stream")
 
+    async def test_retained_failures_trigger_streaming_when_upload_slot_and_disk_are_available(self) -> None:
+        self.service.settings = replace(self.settings, local_budget_bytes=4, min_free_disk_bytes=10)
+        held = self.task(local=True)
+        self.db.update(held["id"], state="upload_failed_retained")
+        new = self.task(message_id=2)
+        self.service._download_one = AsyncMock()
+        self.service.upload_window.value = 0
+        await self.service._start_downloads()
+        self.assertIn("共享上传窗口", self.db.get(new["id"])["wait_reason"])
+        self.service.upload_window.value = 1
+        good_snapshot = self.service.snapshot
+        self.service.snapshot = replace(good_snapshot, disk_free=10)
+        await self.service._start_downloads()
+        self.assertEqual(self.db.get(new["id"])["state"], "queued")
+        self.service.snapshot = good_snapshot
+        await self.service._start_downloads()
+        self.assertEqual(self.db.get(new["id"])["transfer_mode"], "stream")
+        self.assertEqual(self.db.used_local_bytes(), 4)
+
     async def test_manual_stream_still_uses_shared_upload_window(self) -> None:
         task = self.task(size=4)
         self.db.request_stream(task["id"])
@@ -847,6 +866,18 @@ class OptimizationTests(unittest.IsolatedAsyncioTestCase):
         await self.service._command_retry(SimpleNamespace(reply=AsyncMock()), ["/retry", "all"])
         self.assertEqual(self.db.get(1)["state"], "queued")
         self.assertEqual(self.db.get(2)["state"], "download_failed")
+
+    async def test_retry_all_prioritizes_retained_copy_and_reaches_beyond_first_page(self) -> None:
+        for message_id in range(1, 102):
+            task = self.task(message_id=message_id)
+            self.db.update(task["id"], state="download_failed")
+        held = self.task(message_id=102, local=True)
+        self.db.update(held["id"], state="upload_failed_retained")
+        with patch.object(self.service, "_retry_task", wraps=self.service._retry_task) as retry:
+            await self.service._command_retry(SimpleNamespace(reply=AsyncMock()), ["/retry", "all"])
+        self.assertEqual(retry.call_args_list[0].args[0]["id"], held["id"])
+        self.assertEqual(self.db.get(held["id"])["state"], "waiting_upload")
+        self.assertEqual(self.db.count_states(("queued",)), 101)
 
     async def test_watch_edits_existing_message_and_stops_at_completion(self) -> None:
         self.task()

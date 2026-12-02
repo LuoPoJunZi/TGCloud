@@ -8,6 +8,7 @@ from typing import Any
 from tgcloud.domain.actors import task_actor
 from tgcloud.domain.errors import (
     RemoteReviewRequired,
+    SourceAttachmentMissing,
     failure_kind,
     safe_failure,
 )
@@ -86,16 +87,17 @@ async def _stream_one(self, task_id: int) -> None:
             int(task["download_retries"]), self.settings.max_retries
         ):
             try:
-                if await self._resume_remote(task_id, task, None, safe_name):
+                complete, staging = await self._resume_remote(task_id, task, None, safe_name)
+                if complete:
                     return
                 guard = DownloadGuard(self, task_id)
                 message = await guard.run(source.get_messages(
                     int(task["chat_id"]), ids=int(task["message_id"])
                 ))
                 if not message or not message.media:
-                    raise RuntimeError("Telegram 消息或文件已经不可访问")
+                    raise SourceAttachmentMissing()
                 remote_write = await self._begin_remote_write(
-                    task_id, task, safe_name, "streaming", remote_temp,
+                    task_id, task, safe_name, "streaming", staging or remote_temp,
                     transfer_mode="stream",
                     local_path=None,
                     downloaded_bytes=0,
@@ -138,6 +140,8 @@ async def _stream_one(self, task_id: int) -> None:
                 await stream.finish()
                 self.db.transition(task_id, "verifying")
                 remote_size = await self.rclone.remote_size(remote_write)
+                if 0 <= remote_size < int(task["file_size"]):
+                    raise OSError("远端流式临时写入未完成")
                 if remote_size != int(task["file_size"]):
                     raise RemoteReviewRequired(
                         f"流式远端大小错误：{remote_size} "

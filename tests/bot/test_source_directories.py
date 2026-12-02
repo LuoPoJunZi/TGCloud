@@ -328,7 +328,7 @@ class SourceDirectoryTests(unittest.IsolatedAsyncioTestCase):
             task, _ = repo.submit(self.admin, p["id"], p["revision"])
             self.assertEqual(task["target_directory"], "城市旅行/视频")
             self.assertEqual(
-                reopened._conn.execute("PRAGMA user_version").fetchone()[0], 3
+                reopened._conn.execute("PRAGMA user_version").fetchone()[0], 4
             )
         finally:
             reopened.close()

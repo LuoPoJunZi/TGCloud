@@ -7,7 +7,8 @@ from tgcloud.domain.models import STAGING_PATTERN, StagingScan
 __all__ = ["STAGING_PATTERN", "DownloadStalledError", "RemoteReviewRequired", "SourceTemporaryError", "StagingScan", "failure_kind", "needs_review", "redact_text", "safe_failure"]
 
 import re
-from typing import ClassVar
+from pathlib import Path
+from typing import Any, ClassVar
 from urllib.parse import quote
 
 
@@ -20,6 +21,10 @@ class DownloadStalledError(TimeoutError):
 
     def __init__(self):
         super().__init__("Telegram 下载长时间无数据进度；本次尝试已安全回收，按现有次数限制重试")
+
+class SourceAttachmentMissing(RuntimeError):
+    """Telegram returned the message without a usable attachment."""
+
 
 class SourceTemporaryError(ConnectionError):
     """A fixed, safe source error that retains the existing bounded retries."""
@@ -36,6 +41,8 @@ class SourceTemporaryError(ConnectionError):
 
 
 def failure_kind(error: BaseException | str) -> str:
+    if isinstance(error, SourceAttachmentMissing):
+        return "source_missing"
     if isinstance(error, SourceTemporaryError):
         return error.kind
     text = str(error)
@@ -61,6 +68,7 @@ FAILURE_MESSAGES = {
     "server": "存储服务暂时异常（5xx）；已保留任务信息",
     "remote_conflict": "远端文件不完整或结果不确定；保留远端和本地文件，请核对后选择换名重传",
     "local_missing": "本地文件不可访问；请检查磁盘和挂载状态",
+    "source_missing": "Telegram 源消息没有返回可用附件",
     "network": "传输连接或验证失败；已保留任务信息供重试",
 }
 
@@ -78,6 +86,30 @@ def needs_review(task: dict) -> bool:
     return task.get("failure_kind") == "remote_conflict" or str(task.get("error") or "").startswith(
         ("REMOTE_REVIEW:", "MOVE_UNCERTAIN:")
     )
+
+def unfinished_staging_path(task: dict[str, Any]) -> str | None:
+    """Require the recorded staging identity before replacing an incomplete upload."""
+    path = str(task.get("remote_temp_path") or "")
+    match = STAGING_PATTERN.fullmatch(path)
+    if (match and int(match[1]) == task["id"] and path == task.get("remote_path")
+            and not task.get("remote_final_path") and not task.get("cancel_requested")
+            and task.get("state") not in {"finalizing", "cleanup_pending"}
+            and not str(task.get("error") or "").startswith("MOVE_UNCERTAIN:")):
+        return path
+    return None
+
+
+def local_copy_complete(task: dict[str, Any], download_dir: Path) -> bool:
+    if not task.get("local_path"):
+        return False
+    path = Path(task["local_path"])
+    try:
+        return (path.resolve().is_relative_to(download_dir.resolve())
+                and not path.is_symlink() and not path.name.endswith(".part")
+                and path.is_file() and path.stat().st_size == task["file_size"])
+    except (OSError, RuntimeError):
+        return False
+
 
 def redact_text(text: str, settings) -> str:
     # Mask labelled values before exact replacement can obscure the label itself.

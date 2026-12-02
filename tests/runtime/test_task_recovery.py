@@ -94,6 +94,155 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.service.rclone.removed)
         self.assertTrue(self.local().exists())
 
+    async def test_reopened_database_retries_legacy_unfinished_upload(self):
+        local = self.local()
+        original = ".uploading-1-example.bin"
+        task = self.task(state="upload_failed_retained", local_path=str(local),
+                         remote_path=original, remote_temp_path=original, failure_kind="remote_conflict")
+        self.service.rclone.files[original] = b"te"
+        self.assertEqual(self.db.recover(self.settings.download_dir)["waiting_upload"], 1)
+        scheduled = self.db.get(task["id"])
+        self.assertEqual(scheduled["retained_upload_attempts"], 0)
+        self.assertEqual(scheduled["next_retry_at"], task["updated_at"] + 300)
+        await self.service._upload_one(task["id"])
+        finished = self.db.get(task["id"])
+        self.assertEqual((finished["state"], finished["retained_upload_attempts"]), ("completed", 1))
+        self.assertEqual(self.service.rclone.files, {original: b"te", "example.bin": b"test"})
+        self.assertFalse(local.exists())
+
+    async def test_deferred_upload_counts_started_copy_across_restart_and_releases_local_budget(self):
+        self.service.settings = replace(self.settings, max_retries=1)
+        local = self.local()
+        task_id = self.task(state="waiting_upload", local_path=str(local))["id"]
+        fake = self.service.rclone
+        fake.files["already-stored.bin"] = b"keep"
+        self.service.upload_window = SimpleNamespace(value=1)
+        self.service.destination_healthy = True
+        now = time.time()
+        starts = []
+        preflight_error = True
+
+        async def failed_copy(path, remote, *, progress=None, on_start=None):
+            nonlocal preflight_error
+            if on_start and preflight_error:
+                preflight_error = False
+                raise RcloneError("preflight unavailable")
+            if on_start:
+                on_start()
+                starts.append(self.db.get(task_id)["retained_upload_attempts"])
+            raise RcloneError("connection reset after copy started")
+
+        async def download(message, *, file, progress_callback):
+            await file.write(b"te")
+            await file.write(b"st")
+
+        fake.upload = failed_copy
+        self.service._source = SimpleNamespace(
+            get_messages=AsyncMock(return_value=SimpleNamespace(media=True)), download_media=download,
+        )
+
+        async def tick():
+            self.service.snapshot = ResourceSnapshot(0, 2 * 1024**3, 0, 0, 0, now)
+            self.service.destination_last_checked = now
+            await self.service._start_uploads()
+            jobs = list(self.service.upload_tasks.values())
+            if jobs:
+                await asyncio.gather(*jobs)
+
+        with patch("time.time", side_effect=lambda: now):
+            await self.service._upload_one(task_id)
+            next_at = self.db.get(task_id)["next_retry_at"]
+            self.assertEqual(next_at, now + 300)
+            now = next_at - 1
+            await tick()
+            self.assertTrue(preflight_error)
+            now += 1
+            self.service.destination_healthy = False
+            await tick()
+            self.assertEqual(starts, [])
+            self.service.destination_healthy = True
+            await tick()
+            current = self.db.get(task_id)
+            self.assertEqual(current["retained_upload_attempts"], 0)
+            self.assertFalse(preflight_error)
+            now = current["next_retry_at"]
+            await tick()
+            current = self.db.get(task_id)
+            self.assertEqual((current["retained_upload_attempts"], current["next_retry_at"]), (1, now + 900))
+
+            filename = self.db.path
+            self.db.close()
+            self.db = TaskDB(filename)
+            self.addCleanup(self.db.close)
+            self.service.db = self.db
+            self.db.recover(self.settings.download_dir)
+            self.assertEqual(self.db.get(task_id)["next_retry_at"], current["next_retry_at"])
+            now = current["next_retry_at"]
+            await tick()
+            current = self.db.get(task_id)
+            self.assertEqual((current["retained_upload_attempts"], current["next_retry_at"]), (2, now + 1800))
+
+            now = current["next_retry_at"]
+            await tick()
+            self.assertEqual(starts, [1, 2, 3])
+            self.assertEqual(self.db.get(task_id)["state"], "retained_cleanup_pending")
+            self.assertTrue(local.exists())
+            self.assertEqual(self.db.used_local_bytes(), 4)
+            self.service.destination_healthy = False
+            await tick()
+
+        self.assertEqual(self.db.get(task_id)["state"], "upload_failed_released")
+        self.assertFalse(local.exists())
+        self.assertEqual(self.db.used_local_bytes(), 0)
+        self.assertEqual(fake.files, {"already-stored.bin": b"keep"})
+        self.assertEqual(fake.removed, [])
+        next_task, _ = self.db.create_task(chat_id=1, message_id=2, sender_id=self.settings.allowed_user_id,
+                                          file_name="next.bin", file_size=4)
+        ok, _ = self.db.reserve(next_task["id"], budget_bytes=4, current_free_bytes=100, minimum_free_bytes=10)
+        self.assertTrue(ok)
+        self.assertEqual(self.db.get(next_task["id"])["transfer_mode"], "local")
+
+    async def test_exhausted_upload_keeps_local_copy_when_original_cannot_be_read(self):
+        local = self.local()
+        task_id = self.task(state="retained_cleanup_pending", local_path=str(local), retained_upload_attempts=3)["id"]
+        source = SimpleNamespace(
+            get_messages=AsyncMock(return_value=SimpleNamespace(media=True)),
+            download_media=AsyncMock(side_effect=OSError("cannot read file")),
+        )
+        self.service._source = source
+        await self.service._upload_one(task_id)
+        self.db.recover(self.settings.download_dir)
+        status = self.db.get(task_id)
+        self.assertEqual((status["state"], status["retained_upload_attempts"], status["next_retry_at"]),
+                         ("upload_failed_retained", 3, 0))
+        self.assertEqual(local.read_bytes(), b"test")
+        self.assertEqual(self.db.used_local_bytes(), 4)
+        self.assertIn("已保留 VPS 副本", self.service._notify.await_args.args[0])
+        self.assertFalse(self.service.rclone.removed)
+
+    async def test_upload_disconnect_retries_with_a_new_staging_name(self):
+        local = self.local()
+        task = self.task(state="waiting_upload", local_path=str(local))
+        fake = self.service.rclone
+        upload = fake.upload
+        attempts = []
+
+        async def flaky_upload(path, remote, *, progress=None):
+            attempts.append(remote)
+            if len(attempts) == 1:
+                fake.files[remote] = b"te"
+                raise RcloneError("connection reset")
+            await upload(path, remote, progress=progress)
+
+        fake.upload = flaky_upload
+        with patch("tgcloud.app.asyncio.sleep", new=AsyncMock()) as delay:
+            await self.service._upload_one(task["id"])
+        delay.assert_awaited_once_with(3)
+        self.assertEqual(len(set(attempts)), 2)
+        self.assertEqual(self.db.get(task["id"])["state"], "completed")
+        self.assertEqual(fake.files, {attempts[0]: b"te", "example.bin": b"test"})
+        self.assertFalse(local.exists())
+
     async def test_reopened_database_recognizes_already_received_final_without_reupload(self):
         local = self.local()
         task = self.task(state="uploading", local_path=str(local), remote_final_path="example.bin",
@@ -242,27 +391,59 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[args.index("--retries") + 1], "2")
         self.assertEqual(args[args.index("--low-level-retries") + 1], "5")
 
-    async def test_interrupted_stream_preserves_partial_staging_object(self):
+    async def test_interrupted_stream_retries_without_touching_partial_staging_object(self):
         task = self.task(state="reserved", transfer_mode="stream", remote_path=None,
                          remote_temp_path=None, remote_final_path=None, download_retries=0)
         fake = FakeRclone()
+        open_upload_stream = fake.open_upload_stream
+        attempts = []
+
         async def open_stream(path, exact_size):
-            async def write(data):
-                fake.files[path] = data
-            return SimpleNamespace(write=write, abort=AsyncMock())
+            attempts.append(path)
+            if len(attempts) == 1:
+                async def write(data):
+                    fake.files[path] = data
+                return SimpleNamespace(write=write, abort=AsyncMock())
+            return await open_upload_stream(path, exact_size)
+
         async def interrupted(message, *, file, progress_callback):
-            await file.write(b"pa")
-            raise RcloneError("connection reset")
+            if len(attempts) == 1:
+                await file.write(b"pa")
+                raise RcloneError("connection reset")
+            await file.write(b"test")
+
         fake.open_upload_stream = open_stream
         self.service.rclone = fake
         self.service._source = SimpleNamespace(get_messages=AsyncMock(return_value=SimpleNamespace(media=True)),
                                                download_media=interrupted)
         with patch("tgcloud.app.asyncio.sleep", new=AsyncMock()):
             await self.service._stream_one(task["id"])
-        self.assertEqual(self.db.get(task["id"])["failure_kind"], "remote_conflict")
-        self.assertEqual(list(fake.files.values()), [b"pa"])
-        self.assertTrue(next(iter(fake.files)).startswith(".uploading-"))
+        self.assertEqual(self.db.get(task["id"])["state"], "completed")
+        self.assertEqual(len(set(attempts)), 2)
+        self.assertEqual(fake.files, {attempts[0]: b"pa", "example.bin": b"test"})
         self.assertFalse(fake.removed)
+
+    async def test_missing_attachment_can_be_retired_after_confirmation(self):
+        task = self.task(state="reserved")
+        self.service._source = SimpleNamespace(get_messages=AsyncMock(return_value=None))
+        with patch("tgcloud.app.asyncio.sleep", new=AsyncMock()):
+            await self.service._download_one(task["id"])
+        self.assertEqual(self.db.get(task["id"])["failure_kind"], "source_missing")
+        event = SimpleNamespace(reply=AsyncMock())
+        await self.service._handle_command(event, "/retry all")
+        self.assertEqual(self.db.get(task["id"])["state"], "download_failed")
+        retained, _ = self.db.create_task(chat_id=1, message_id=2, sender_id=self.settings.allowed_user_id,
+                                         file_name="retained.bin", file_size=4)
+        remote = f".uploading-{retained['id']}-retained.bin"
+        self.service.rclone.files[remote] = b"re"
+        self.db.update(retained["id"], state="download_failed", transfer_mode="stream",
+                       failure_kind="source_missing", remote_temp_path=remote)
+        await self.service._handle_command(event, "/retry clean")
+        token = self.service._retry_cleanup_plans[self.settings.allowed_user_id][0]
+        await self.service._handle_command(event, f"/retry clean {token}")
+        self.assertEqual(self.db.get(task["id"])["state"], "cancelled")
+        self.assertEqual(self.db.get(retained["id"])["state"], "download_failed")
+        self.assertEqual(self.service.rclone.files[remote], b"re")
 
     async def test_cancelled_after_failed_state_never_requeues_review_task(self):
         from tgcloud.transfer.ports import DestinationProbe

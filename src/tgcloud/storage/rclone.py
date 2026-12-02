@@ -199,6 +199,7 @@ class RcloneClient:
         check: bool = True,
         progress: Callable[[int, float | None], None] | None = None,
         input_data: bytes | None = None,
+        on_start: Callable[[], None] | None = None,
     ) -> tuple[int, str, str]:
         if input_data is not None and progress is not None:
             raise ValueError("凭据标准输入不能与传输进度通道混用")
@@ -217,6 +218,8 @@ class RcloneClient:
         )
         readers: list[asyncio.Task[str]] = []
         try:
+            if on_start is not None:
+                on_start()
             if progress is None:
                 pending = process.communicate(input_data) if input_data is not None else process.communicate()
                 stdout, stderr = await asyncio.wait_for(pending, timeout=timeout)
@@ -497,6 +500,7 @@ class RcloneClient:
     async def upload(
         self, local_path: Path, remote_temp: str, *,
         progress: Callable[[int, float | None], None] | None = None,
+        on_start: Callable[[], None] | None = None,
     ) -> None:
         await self.prepare_destination()
         await self._run(
@@ -521,6 +525,7 @@ class RcloneClient:
             "--use-json-log",
             timeout=None,
             progress=progress,
+            on_start=on_start,
         )
 
     async def open_upload_stream(

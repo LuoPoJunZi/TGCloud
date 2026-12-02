@@ -64,6 +64,7 @@ class ReleaseAuditTests(unittest.IsolatedAsyncioTestCase):
             c = sqlite3.connect(path, isolation_level=None)
             try:
                 c.execute("ALTER TABLE tasks DROP COLUMN source_id")
+                c.execute("ALTER TABLE tasks DROP COLUMN retained_upload_attempts")
                 c.execute("ALTER TABLE tasks DROP COLUMN read_identity")
                 for table in ("transfer_preferences", "transfer_directories", "listener_events",
                               "transfer_plans", "listener_revisions", "naming_feedback", "listener_sources"):
@@ -82,6 +83,6 @@ class ReleaseAuditTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(c.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall(), old_schema)
                 self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 migrate(c, columns)
-                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 3)
+                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 4)
             finally:
                 c.close()

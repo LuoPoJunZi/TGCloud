@@ -14,11 +14,16 @@ from tgcloud.domain.states import (
     FAILED_STATES,
     GROWING_STATES,
     LOCAL_STATES,
+    RETAINED_UPLOAD_DELAYS,
     STATE_LABELS,
     can_transition,
 )
 from tgcloud.persistence.migrations import SCHEMA_VERSION, migrate
 from tgcloud.persistence.private import private_sqlite
+
+MISSING_SOURCE_FAILURE = """state='download_failed' AND failure_kind='source_missing'
+    AND cancel_requested=0 AND COALESCE(local_path, '')='' AND COALESCE(remote_path, '')=''
+    AND COALESCE(remote_temp_path, '')='' AND COALESCE(remote_final_path, '')=''"""
 
 
 class TaskDB:
@@ -125,8 +130,15 @@ class TaskDB:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                task = self._conn.execute("SELECT sender_id,state,cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
-                allowed = bool(task and not task["cancel_requested"] and task["state"] in {"downloaded", "waiting_upload", "cleanup_pending"})
+                task = self._conn.execute(
+                    "SELECT sender_id, state, cancel_requested, next_retry_at, retained_upload_attempts "
+                    "FROM tasks WHERE id=?", (task_id,),
+                ).fetchone()
+                automatic = (task and task["state"] == "upload_failed_retained"
+                             and task["retained_upload_attempts"] is not None
+                             and 0 < task["next_retry_at"] <= time.time())
+                allowed = bool(task and not task["cancel_requested"] and
+                               (automatic or task["state"] in {"downloaded", "waiting_upload", "cleanup_pending"}))
                 allowed = allowed and (task["state"] == "cleanup_pending" or slot_available(self._conn, task["sender_id"], task_id))
                 if allowed and task["state"] != "cleanup_pending":
                     self._conn.execute("INSERT OR IGNORE INTO quota_slots(task_id) VALUES(?)", (task_id,))
@@ -135,6 +147,20 @@ class TaskDB:
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def start_retained_upload(self, task_id: int, previous_attempts: int) -> None:
+        # Called by the uploader when the copy process has started.
+        attempts = previous_attempts + 1
+        delay = RETAINED_UPLOAD_DELAYS[attempts] if attempts < len(RETAINED_UPLOAD_DELAYS) else 0
+        with self._lock:
+            now = time.time()
+            cursor = self._conn.execute(
+                "UPDATE tasks SET retained_upload_attempts=?, next_retry_at=?, updated_at=? "
+                "WHERE id=? AND state='uploading' AND cancel_requested=0 AND retained_upload_attempts=?",
+                (attempts, now + delay, now, task_id, previous_attempts),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("延期上传任务已变化")
 
     def release_quota_slot(self, task_id: int) -> None:
         with self._lock:
@@ -192,9 +218,7 @@ class TaskDB:
             try:
                 row = self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
                 task = dict(row) if row else None
-                eligible = task and task["state"] in {
-                    "download_failed", "upload_failed_retained", "verification_failed_retained",
-                }
+                eligible = task and task["state"] in FAILED_STATES
                 if restart_cancelled:
                     eligible = task and task["state"] == "cancelled"
                 if (not eligible or task["sender_id"] != sender_id
@@ -226,7 +250,7 @@ class TaskDB:
                 self._conn.execute(
                     """UPDATE tasks SET state=?, local_path=CASE WHEN ? THEN local_path ELSE NULL END,
                     downloaded_bytes=CASE WHEN ? THEN file_size ELSE 0 END,
-                    uploaded_bytes=0, download_retries=0, upload_retries=0,
+                    uploaded_bytes=0, download_retries=0, upload_retries=0, retained_upload_attempts=NULL,
                     remote_path=CASE WHEN ? THEN NULL ELSE remote_path END,
                     remote_temp_path=CASE WHEN ? THEN NULL ELSE remote_temp_path END,
                     remote_final_path=CASE WHEN ? THEN NULL ELSE remote_final_path END,
@@ -445,6 +469,9 @@ class TaskDB:
         if ready_only:
             query += " AND next_retry_at <= ? AND cancel_requested=0"
             params.append(time.time())
+            if "upload_failed_retained" in state_values:
+                query += (" AND (state!='upload_failed_retained' OR "
+                          "(retained_upload_attempts IS NOT NULL AND next_retry_at>0))")
         query += " ORDER BY id ASC LIMIT ?"
         params.append(limit)
         with self._lock:
@@ -452,6 +479,29 @@ class TaskDB:
                 dict(row)
                 for row in self._conn.execute(query, params).fetchall()
             ]
+
+    def missing_source_failures(self, sender_id: int, *, limit: int) -> list[tuple[int, float]]:
+        with self._lock:
+            return [tuple(row) for row in self._conn.execute(
+                # MISSING_SOURCE_FAILURE is a fixed SQL predicate.
+                f"SELECT id,updated_at FROM tasks WHERE sender_id=? AND {MISSING_SOURCE_FAILURE} "  # nosec B608
+                "ORDER BY id LIMIT ?", (sender_id, limit),
+            )]
+
+    def retire_missing_sources(self, sender_id: int, snapshot: list[tuple[int, float]]) -> int:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                changed = self._conn.executemany(
+                    "UPDATE tasks SET state='cancelled', updated_at=?, wait_reason=NULL, next_retry_at=0 "
+                    f"WHERE sender_id=? AND id=? AND updated_at=? AND {MISSING_SOURCE_FAILURE}",  # nosec B608
+                    ((time.time(), sender_id, task_id, revision) for task_id, revision in snapshot),
+                ).rowcount
+                self._conn.execute("COMMIT")
+                return changed
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def list_recent(self, limit: int = 20, offset: int = 0, *, sender_id: int | None = None) -> list[dict[str, Any]]:
         if limit <= 0 or offset < 0:
@@ -562,10 +612,14 @@ class TaskDB:
         budget_bytes: int,
         current_free_bytes: int,
         minimum_free_bytes: int,
+        stream_slot_available: bool = True,
     ) -> tuple[bool, str]:
         placeholders = ",".join("?" for _ in LOCAL_STATES)
         local_sum_query = (
-            "SELECT COALESCE(SUM(file_size), 0) AS total "  # nosec B608
+            "SELECT COALESCE(SUM(file_size), 0) AS total, "  # nosec B608
+            "COALESCE(SUM(CASE WHEN state IN ('upload_failed_retained','verification_failed_retained',"
+            "'retained_cleanup_pending') "
+            "THEN file_size ELSE 0 END), 0) AS retained "
             f"FROM tasks WHERE state IN ({placeholders}) "
             "AND transfer_mode != 'stream'"
         )
@@ -604,7 +658,15 @@ class TaskDB:
                 pending_growth = int(growth_row["total"])
                 size = int(task["file_size"])
                 requested_stream = task["transfer_mode"] == "stream"
-                if requested_stream or size > budget_bytes:
+                retained = int(row["retained"])
+                # Let normal local uploads drain before redirecting work to the shared upload window.
+                retained_blocks = used - retained + size <= budget_bytes < used + size
+                if requested_stream or size > budget_bytes or retained_blocks:
+                    if not stream_slot_available:
+                        reason = "流式任务等待共享上传窗口"
+                        self.set_wait_reason(task_id, reason, states=("queued",))
+                        self._conn.execute("COMMIT")
+                        return False, reason
                     if current_free_bytes <= minimum_free_bytes:
                         reason = "等待真实磁盘空间恢复后使用流式模式"
                         self.set_wait_reason(task_id, reason, states=("queued",))
@@ -620,11 +682,11 @@ class TaskDB:
                         (time.time(), task_id),
                     )
                     self._conn.execute("COMMIT")
-                    return True, (
-                        "已按用户选择使用流式模式"
-                        if requested_stream
-                        else "单文件超过本地预算，已切换流式模式"
-                    )
+                    if requested_stream:
+                        return True, "已按用户选择使用流式模式"
+                    if retained_blocks:
+                        return True, "失败保留文件占用暂存额度，已切换流式模式"
+                    return True, "单文件超过本地预算，已切换流式模式"
                 if used + size > budget_bytes:
                     reason = "等待本地临时空间额度"
                     self.set_wait_reason(task_id, reason, states=("queued",))
@@ -675,6 +737,7 @@ class TaskDB:
             "uploaded_bytes",
             "download_retries",
             "upload_retries",
+            "retained_upload_attempts",
             "error",
             "wait_reason",
             "next_retry_at",
@@ -702,7 +765,7 @@ class TaskDB:
             "failure_kind", "verification_method", "verified_at",
             "transfer_mode", "local_path", "remote_path", "remote_temp_path",
             "remote_final_path", "cancel_requested", "downloaded_bytes",
-            "uploaded_bytes", "download_retries", "upload_retries", "error",
+            "uploaded_bytes", "download_retries", "upload_retries", "retained_upload_attempts", "error",
             "wait_reason", "next_retry_at",
         }
         unknown = set(fields) - allowed

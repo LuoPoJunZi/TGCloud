@@ -56,7 +56,7 @@ def collect(data_dir: Path, *, environment=None, started_at: float = 0) -> dict:
             connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
             rows = connection.execute(
                 "SELECT failure_kind,COUNT(*) FROM tasks WHERE state IN "
-                "('download_failed','upload_failed_retained','verification_failed_retained') "
+                "('download_failed','upload_failed_retained','verification_failed_retained','upload_failed_released') "
                 "AND updated_at>=? GROUP BY failure_kind", (time.time() - 7 * 86400,)).fetchall()
             for kind, count in rows:
                 kind = kind if kind in KINDS else "other"

@@ -9,12 +9,16 @@ from tgcloud.domain.actors import task_actor
 from tgcloud.domain.errors import (
     RemoteReviewRequired,
     failure_kind,
+    local_copy_complete,
+    needs_review,
     safe_failure,
 )
 from tgcloud.domain.naming import (
     safe_file_name,
 )
+from tgcloud.domain.states import RETAINED_UPLOAD_DELAYS
 from tgcloud.storage.rclone import MoveUncertainError
+from tgcloud.transfer.recovery import _release_retained_copy
 
 
 async def _choose_remote_final(self, file_name: str, task_id: int) -> str:
@@ -41,10 +45,33 @@ async def _choose_remote_final(self, file_name: str, task_id: int) -> str:
     return candidate
 
 
+def _defer_retained_upload(self, task_id: int, error: str, kind: str | None, *, failed_copy: bool = False) -> bool:
+    task = self.db.get(task_id)
+    root = getattr(self.settings, "download_dir", None)
+    if (not task or root is None or task.get("cancel_requested") or kind == "remote_conflict"
+            or task.get("remote_final_path") or needs_review(task)
+            or not local_copy_complete(task, root)):
+        return False
+    attempts = task.get("retained_upload_attempts") or 0
+    expired = failed_copy and attempts >= len(RETAINED_UPLOAD_DELAYS)
+    delay = RETAINED_UPLOAD_DELAYS[min(attempts, len(RETAINED_UPLOAD_DELAYS) - 1)]
+    self.db.transition(
+        task_id, "retained_cleanup_pending" if expired else "upload_failed_retained",
+        retained_upload_attempts=attempts, error=error, failure_kind=kind,
+        next_retry_at=0 if expired else time.time() + delay,
+        wait_reason=("3 次延期重传失败；等待核对 Telegram 原附件" if expired
+                     else f"本地文件保留，约 {delay // 60} 分钟后自动补传"),
+    )
+    return True
+
+
 async def _hold_transfer_failure(self, task_id: int, exc: Exception, *, stream: bool = False) -> bool:
     kind = failure_kind(exc)
     if kind not in {"remote_conflict", "authentication", "permission", "rate_limited"}:
         return False
+    if not stream and _defer_retained_upload(self, task_id, safe_failure(exc), kind):
+        await self._notify(f"⚠️ 任务 #{task_id} 上传暂未完成\n{safe_failure(exc)}\n本地副本已保留，等待自动补传。")
+        return True
     self.db.transition(
         task_id, "download_failed" if stream else "upload_failed_retained",
         error=safe_failure(exc), failure_kind=kind,
@@ -118,7 +145,10 @@ async def _upload_one(self, task_id: int) -> None:
         task = self.db.get(task_id)
         if not task or task.get("cancel_requested") or task.get("state") in {"completed", "confirmed", "cancelled"}:
             return
-        await _execute_upload(self, task_id, task)
+        if task.get("state") == "retained_cleanup_pending":
+            await _release_retained_copy(self, task)
+        else:
+            await _execute_upload(self, task_id, task)
     finally:
         release = getattr(self.db, "release_quota_slot", None)
         if release:
@@ -139,6 +169,13 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
                            wait_reason="需要人工核对原任务目标目录", verification_method=None, verified_at=None)
         return
     local_path = Path(task["local_path"]) if task.get("local_path") else None
+    deferred_attempts = task.get("retained_upload_attempts")
+    deferred = deferred_attempts is not None and task.get("state") == "upload_failed_retained"
+    if deferred and local_path is not None and local_path.exists() and not self._local_complete(task):
+        self.db.transition(task_id, "upload_failed_retained", next_retry_at=0,
+                           wait_reason="无法核验本地暂存文件；已保留现有文件")
+        await self._notify(f"⚠️ 任务 #{task_id} 的本地暂存无法核验，保留文件供检查。")
+        return
     if task.get("state") == "cleanup_pending":
         recorded_remote = str(task.get("remote_path") or "")
         try:
@@ -213,7 +250,7 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
             local_path=None,
             downloaded_bytes=0,
             download_retries=0,
-            upload_retries=0,
+            upload_retries=0, retained_upload_attempts=None,
             error="数据库记录的本地完整文件不存在",
             wait_reason="本地文件不存在，已自动重新排队下载",
             next_retry_at=0,
@@ -239,7 +276,7 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
             local_path=None,
             downloaded_bytes=0,
             download_retries=0,
-            upload_retries=0,
+            upload_retries=0, retained_upload_attempts=None,
             error=error,
             wait_reason="本地文件不完整，已自动重新排队下载",
             next_retry_at=0,
@@ -250,10 +287,16 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
         return
     safe_name = safe_file_name(task["file_name"], f"task-{task_id}.bin")
     remote_temp = self.db.staging_name(task_id, safe_name)
+    started = False
+
+    def start_delayed_copy() -> None:
+        nonlocal started
+        self.db.start_retained_upload(task_id, int(deferred_attempts))
+        started = True
+
     try:
-        for attempt in range(
-            int(task["upload_retries"]), self.settings.max_retries
-        ):
+        attempts = range(1) if deferred else range(int(task["upload_retries"]), self.settings.max_retries)
+        for attempt in attempts:
             self.db.update(
                 task_id,
                 upload_retries=attempt,
@@ -261,10 +304,17 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
                 wait_reason=None,
             )
             try:
-                if await self._resume_remote(task_id, task, local_path, safe_name):
+                complete, staging = await self._resume_remote(task_id, task, local_path, safe_name)
+                if complete:
+                    return
+                if deferred and task.get("remote_final_path"):
+                    raise RemoteReviewRequired("先前的正式改名结果无法核实")
+                if deferred and deferred_attempts >= len(RETAINED_UPLOAD_DELAYS):
+                    _defer_retained_upload(self, task_id, task.get("error") or "延期重传已耗尽",
+                                           task.get("failure_kind"), failed_copy=True)
                     return
                 remote_write = await self._begin_remote_write(
-                    task_id, task, safe_name, "uploading", remote_temp,
+                    task_id, task, safe_name, "uploading", staging or remote_temp,
                 )
                 self._record_progress(task_id, "upload", 0, reset=True)
 
@@ -280,9 +330,14 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
                         last_persisted = uploaded
                     self._record_progress(task_id, "upload", count, speed)
 
-                await self.rclone.upload(local_path, remote_write, progress=progress)
+                if deferred:
+                    await self.rclone.upload(local_path, remote_write, progress=progress, on_start=start_delayed_copy)
+                else:
+                    await self.rclone.upload(local_path, remote_write, progress=progress)
                 self.db.transition(task_id, "verifying")
                 remote_size = await self.rclone.remote_size(remote_write)
+                if 0 <= remote_size < int(task["file_size"]):
+                    raise OSError("远端临时写入未完成")
                 if remote_size != int(task["file_size"]):
                     raise RemoteReviewRequired(
                         f"远端大小错误：{remote_size} != {task['file_size']}"
@@ -297,7 +352,7 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
                 self.db.transition(
                     task_id, "upload_failed_retained", error=safe_failure(exc), failure_kind="remote_conflict",
                     verification_method=None, verified_at=None,
-                    wait_reason="WebDAV 改名结果未确认；保留本地和远端文件",
+                    wait_reason="WebDAV 改名结果未确认；保留本地和远端文件", next_retry_at=0,
                 )
                 await self._notify(
                     f"❌ WebDAV 改名结果未确认，任务 #{task_id} 已停止自动重试。"
@@ -305,6 +360,10 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
                 )
                 return
             except Exception as exc:  # noqa: BLE001 - retry external I/O
+                if deferred and _defer_retained_upload(
+                    self, task_id, safe_failure(exc), failure_kind(exc), failed_copy=started,
+                ):
+                    return
                 if await self._hold_transfer_failure(task_id, exc):
                     return
                 self.recent_upload_errors.append(time.time())
@@ -316,29 +375,28 @@ async def _execute_upload(self, task_id: int, task: dict[str, Any]) -> None:
                     upload_retries=attempt + 1,
                     error=safe_failure(exc), failure_kind=failure_kind(exc),
                 )
-                if attempt + 1 < self.settings.max_retries:
+                if not deferred and attempt + 1 < self.settings.max_retries:
                     await asyncio.sleep(min(120, 3 ** (attempt + 1)))
-        self.db.transition(
-            task_id,
-            "upload_failed_retained",
-            error="上传重试次数已经用完；本地完整文件已保留",
-        )
+        error = "上传重试次数已经用完；本地完整文件已保留"
+        current = self.db.get(task_id) or task
+        if _defer_retained_upload(self, task_id, error, current.get("failure_kind"), failed_copy=started):
+            return
+        self.db.transition(task_id, "upload_failed_retained", error=error, next_retry_at=0)
         await self._notify(
             f"❌ 上传失败但本地文件已保留\n任务：#{task_id}\n"
             f"修复 {self.destination_label} 后使用 /retry 重试。"
         )
     except asyncio.CancelledError:
-        from tgcloud.domain.errors import needs_review
         from tgcloud.domain.states import FAILED_STATES
         current = self.db.get(task_id)
         if (current and current["state"] not in {"cancelled", "cleanup_pending", "completed", "confirmed", *FAILED_STATES}
                 and not needs_review(current)):
-            self.db.transition(task_id, "waiting_upload")
+            self.db.transition(task_id, "upload_failed_retained" if deferred else "waiting_upload")
         raise
     except Exception as exc:
         self.log.exception("任务 #%s 上传发生未处理异常", task_id)
         self.db.transition(
             task_id,
             "upload_failed_retained",
-            error=safe_failure(exc),
+            error=safe_failure(exc), next_retry_at=0,
         )

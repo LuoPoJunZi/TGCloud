@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import secrets
 import time
 from typing import Any
@@ -22,6 +23,8 @@ from tgcloud.telegram.views import (
     TASK_ACTION_TTL_SECONDS,
     truncate_display,
 )
+
+RETRY_BATCH_SIZE = 100
 
 
 class CommandHandlers:
@@ -604,19 +607,16 @@ class CommandHandlers:
     async def _command_retry(
         self, event: events.NewMessage.Event, parts: list[str]
     ) -> None:
+        if len(parts) >= 2 and parts[1].lower() == "clean":
+            await self._command_retry_cleanup(event, parts[2:])
+            return
         if len(parts) == 2 and parts[1].lower() == "all":
-            tasks = self.db.list_states(FAILED_STATES, limit=100, sender_id=current_user(self.settings.allowed_user_id))
-            count = sum(
-                self._retry_task(task)
-                for task in tasks
-                if not task.get("cancel_requested")
-                and not needs_review(task)
-            )
+            count = await self._retry_failed_tasks(current_user(self.settings.allowed_user_id))
             await event.reply(
                 self._format_operation_result(
                     status="操作成功",
                     operation="批量重试失败任务",
-                    note=f"已重新排队 {count} 个；取消清理中的任务不会参与",
+                    note=f"已重新排队 {count} 个，优先重传已有完整本地副本的任务。",
                 )
             )
             return
@@ -647,6 +647,52 @@ class CommandHandlers:
                     task=task,
                 )
             )
+
+    async def _retry_failed_tasks(self, actor: int) -> int:
+        count = 0
+        retained_states = ("upload_failed_retained", "verification_failed_retained")
+        for states, prioritize_local in ((retained_states, True), (FAILED_STATES, False)):
+            after_id = 0
+            while page := self.db.list_states(states, sender_id=actor, limit=RETRY_BATCH_SIZE, after_id=after_id):
+                for task in page:
+                    if task.get("cancel_requested") or needs_review(task):
+                        continue
+                    complete = self._local_complete(task)
+                    if (complete and task["state"] in retained_states) != prioritize_local:
+                        continue
+                    if not complete and task.get("failure_kind") == "source_missing":
+                        continue
+                    count += self._retry_task(task)
+                after_id = int(page[-1]["id"])
+                if len(page) < RETRY_BATCH_SIZE:
+                    break
+                await asyncio.sleep(0)
+        return count
+
+    async def _command_retry_cleanup(self, event: Any, args: list[str]) -> None:
+        actor = current_user(self.settings.allowed_user_id)
+        plans = vars(self).setdefault("_retry_cleanup_plans", {})
+        if not args:
+            snapshot = self.db.missing_source_failures(actor, limit=RETRY_BATCH_SIZE)
+            plans.pop(actor, None)
+            if not snapshot:
+                await event.reply("没有可清理的缺少源附件任务。")
+                return
+            token = secrets.token_hex(3)
+            plans[actor] = (token, time.monotonic() + TASK_ACTION_TTL_SECONDS, snapshot)
+            await event.reply(
+                f"本次可结束 {len(snapshot)} 个缺少源附件且无文件记录的失败任务。"
+                f"任务历史会保留。5 分钟内发送 /retry clean {token} 确认。"
+            )
+            return
+        plan = plans.get(actor)
+        if (len(args) != 1 or not plan or plan[1] < time.monotonic()
+                or not secrets.compare_digest(plan[0].encode(), args[0].encode())):
+            await event.reply("确认码无效或已过期。请重新发送 /retry clean。")
+            return
+        plans.pop(actor, None)
+        count = self.db.retire_missing_sources(actor, plan[2])
+        await event.reply(f"已结束 {count} 个缺少源附件的失败任务，保留任务历史。")
 
     async def _offer_recovery(self, event: Any, task_id: int, *, rename: bool = False,
                               edit: bool = False, message_id: int | None = None) -> None:
