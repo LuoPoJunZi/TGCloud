@@ -1,14 +1,14 @@
-## TGCloud v0.1.7
+## TGCloud v0.1.8
 
-- 更新 Bot 运行依赖 `Telethon` 至 `1.46.0`，并同步更新 `python:3.12-slim-trixie` 基础镜像与 `cloudnas/clouddrive2` 网关镜像摘要。
-- 更新开发与校验依赖锁定文件（`certifi 2026.11.20`、`cachecontrol 0.15.0`、`cyclonedx-python-lib 11.13.0`、`charset-normalizer 3.5.3`）。
-- 更新 GitHub Actions 中的 `actions/setup-go` 至 `v7.1.0` 固定提交摘要。
+- CloudDrive2 上传中断留下半截临时文件时，使用新临时名继续重传。正式改名结果不明确的任务保留原有核对流程。
+- 失败副本占满暂存额度时，资源允许的情况下自动放行流式任务。`/retry all` 优先重试已有完整本地副本的任务。`/retry clean` 可在确认后结束没有关联文件的失效任务。
+- 本地保留件按 5、15、30 分钟自动补传，次数仅在上传启动后计入 SQLite，重启后继续。三次失败后，只有重新读取的 Telegram 原附件与本地文件一致才清理 VPS 暂存并释放额度。原附件不可读或内容不符时保留副本并通知，清理过程保留云端文件。
 
 ## 安装与升级
 
-公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.7/docs/install.md)
+公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.8/docs/install.md)
 
-独立 Docker Compose 的下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.7/docs/compose-guide.md)
+独立 Docker Compose 的下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.8/docs/compose-guide.md)
 
 ## 发布附件
 

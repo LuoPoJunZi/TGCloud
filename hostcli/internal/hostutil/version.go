@@ -1,4 +1,4 @@
 package hostutil
 
 // Version tracks src/tgcloud/version.py VERSION so tgcloud-host stays synchronized with the main release.
-var Version = "0.1.7"
+var Version = "0.1.8"
