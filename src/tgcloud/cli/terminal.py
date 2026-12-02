@@ -16,6 +16,7 @@ from tgcloud.deployment.proxy.state import (
     dns_diagnostic,
     validate_public_ipv4,
 )
+from tgcloud.deployment.resources import SMALL_DISK_STORAGE_GIB
 
 
 class Terminal:
@@ -201,16 +202,9 @@ def collect_config(
     if memory_limits is not None:
         values["memory_soft_min_mb"] = str(memory_limits[0])
         values["memory_hard_min_mb"] = str(memory_limits[1])
-    small_disk_choice = False
-    if storage is not None:
-        from tgcloud.deployment.resources import is_small_disk_storage
-
-        try:
-            small_disk_choice = is_small_disk_storage(float(storage[0]), float(storage[1]))
-        except ValueError:
-            small_disk_choice = False
-    if float(values["reserve"]) < 8 and not small_disk_choice:
-        raise ValueError("手动设置的磁盘保留空间不能低于 8GB")
+    minimum_reserve = SMALL_DISK_STORAGE_GIB[1]
+    if float(values["reserve"]) < minimum_reserve:
+        raise ValueError(f"磁盘保留空间不能低于 {minimum_reserve}GB")
     return configuration.new_config(product, values)
 
 

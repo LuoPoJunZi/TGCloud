@@ -9,12 +9,12 @@ import (
 )
 
 const (
-	GiB                  = 1024 * 1024 * 1024
-	MinimumInstallMiB    = 1024
-	SmallDiskBudgetGiB   = 2
-	SmallDiskReserveGiB  = 3
-	smallDiskHeadroomGiB = 3
-	storageTolerance     = 1e-9
+	GiB                 = 1024 * 1024 * 1024
+	MinimumInstallMiB   = 864
+	SmallDiskBudgetGiB  = 2
+	SmallDiskReserveGiB = 3
+	installHeadroomGiB  = 3
+	storageTolerance    = 1e-9
 )
 
 // Resources is the existing resource observation, shared with the Python fallback.
@@ -76,28 +76,24 @@ func Decide(operation string, request Request) (any, error) {
 		r.Total == 0 || r.Available > r.Total || r.DockerTotal == 0 || r.DockerAvailable > r.DockerTotal {
 		return nil, errors.New("VPS 资源探测结果不合理")
 	}
-	overhead := 6.0
+	dockerHeadroom := 6.0
 	if r.Installed {
-		overhead = 3
+		dockerHeadroom = 3
 	}
 	available, occupied := float64(r.Available)/GiB, float64(r.Downloads)/GiB
-	blocker := storageBlocker(r, request.RequiresFuse, overhead)
+	blocker := storageBlocker(r, request.RequiresFuse, dockerHeadroom)
 	switch operation {
 	case "recommend":
-		return recommendInstallStorage(r, overhead, available, occupied, blocker), nil
+		return recommendInstallStorage(r, available, occupied, blocker), nil
 	case "assess":
 		if !validStorageGB(request.Budget) || !validStorageGB(request.Reserve) {
 			return nil, errors.New("请输入有限的正数 GB")
 		}
-		smallDisk := IsSmallDiskStorage(request.Budget, request.Reserve)
+		overhead := float64(installHeadroomGiB)
 		minimumRequired := 8.0
-		if smallDisk {
-			if r.Installed {
-				overhead = 0
-				minimumRequired = SmallDiskBudgetGiB + SmallDiskReserveGiB
-			} else {
-				overhead = smallDiskHeadroomGiB
-			}
+		if r.Installed && IsSmallDiskStorage(request.Budget, request.Reserve) {
+			overhead = 0
+			minimumRequired = SmallDiskBudgetGiB + SmallDiskReserveGiB
 		}
 		required := max(minimumRequired, request.Reserve+overhead+max(0, request.Budget-occupied))
 		if r.Installed {
@@ -136,7 +132,7 @@ func ParseStorageGB(raw string) (float64, bool) {
 }
 
 func IsSmallDiskStorage(budget, reserve float64) bool {
-	return math.Abs(budget-SmallDiskBudgetGiB) <= storageTolerance &&
+	return validStorageGB(budget) &&
 		math.Abs(reserve-SmallDiskReserveGiB) <= storageTolerance
 }
 
@@ -157,7 +153,7 @@ func storageBlocker(r Resources, requiresFuse bool, dockerHeadroom float64) stri
 		return "当前 CPU 架构暂不支持：" + r.Architecture
 	}
 	if r.MemoryTotal < MinimumInstallMiB*1024*1024 {
-		return fmt.Sprintf("VPS 总内存不足 %d MiB 安装门槛", MinimumInstallMiB)
+		return fmt.Sprintf("VPS 总内存不足 %d MiB 安装门槛（当前 %d MiB）", MinimumInstallMiB, r.MemoryTotal/(1024*1024))
 	}
 	if requiresFuse && !r.Fuse {
 		return "VPS 未提供 /dev/fuse，无法运行受管 CloudDrive2"
@@ -195,14 +191,13 @@ func storagePerformance(r Resources) string {
 	return "保守"
 }
 
-func recommendInstallStorage(r Resources, overhead, available, occupied float64, blocker string) Advice {
+func recommendInstallStorage(r Resources, available, occupied float64, blocker string) Advice {
 	total := float64(r.Total) / GiB
-	reserve := max(8, math.Ceil(total*0.20))
-	pool := max(0, available-reserve-overhead)
-	makePlan := func(key, label string, portion float64) Plan {
-		budget := max(math.Ceil(occupied), math.Floor(pool*portion))
-		required := reserve + overhead + max(0, budget-occupied)
-		plan := Plan{Key: key, Label: label, Budget: uint64(budget), Reserve: uint64(reserve),
+	pool := max(0, available-SmallDiskReserveGiB-installHeadroomGiB)
+	makePlan := func(key, label string, rawBudget float64) Plan {
+		budget := max(math.Ceil(occupied), math.Floor(rawBudget))
+		required := SmallDiskReserveGiB + installHeadroomGiB + max(0, budget-occupied)
+		plan := Plan{Key: key, Label: label, Budget: uint64(budget), Reserve: SmallDiskReserveGiB,
 			Assessment: Assessment{Required: required}}
 		switch {
 		case blocker != "":
@@ -217,9 +212,14 @@ func recommendInstallStorage(r Resources, overhead, available, occupied float64,
 		return plan
 	}
 	result := Advice{Profile: storagePerformance(r),
-		StreamFirst: makePlan("stream_first", "流式优先", .25), Balanced: makePlan("balanced", "均衡模式", .60)}
+		StreamFirst: makePlan("stream_first", "流式优先", max(SmallDiskBudgetGiB, pool*.25)),
+		Balanced:    makePlan("balanced", "均衡模式", pool),
+	}
+	preferStream := result.StreamFirst.Budget == result.Balanced.Budget ||
+		(result.StreamFirst.Budget > SmallDiskBudgetGiB &&
+			(result.Profile == "保守" || total < 50 || available < 40 || result.Balanced.Budget < 12))
 	switch {
-	case result.StreamFirst.Safe && (result.Profile == "保守" || total < 50 || available < 40 || result.Balanced.Budget < 12):
+	case result.StreamFirst.Safe && preferStream:
 		result.Preferred = &result.StreamFirst.Key
 	case result.Balanced.Safe:
 		result.Preferred = &result.Balanced.Key

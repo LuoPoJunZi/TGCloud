@@ -178,7 +178,7 @@ func checkInstallResourceLimitsWithFloor(cpu int, memoryKiB uint64, disk diskRes
 
 func checkInstallResourceLimitsWithSpace(cpu int, memoryKiB uint64, disk diskResources, smallDiskUpgrade bool, space upgradeBackupSpace, progress io.Writer) error {
 	memoryMiB := memoryKiB / 1024
-	fmt.Fprintf(progress, "[TGCloud] 检测到 %d 核 CPU、约 %dMB 内存、安装文件系统可用约 %dMB\n", cpu, memoryMiB, disk.available/(1024*1024))
+	fmt.Fprintf(progress, "[TGCloud] 检测到 %d 核 CPU、约 %d MiB 内存、安装文件系统可用约 %dMB\n", cpu, memoryMiB, disk.available/(1024*1024))
 	if memoryMiB < storage.MinimumInstallMiB {
 		return fmt.Errorf("内存不足 %d MiB，当前约 %d MiB", storage.MinimumInstallMiB, memoryMiB)
 	}

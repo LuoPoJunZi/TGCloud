@@ -11,8 +11,9 @@ func TestInstallResourceLimitsPreserveShellThresholds(t *testing.T) {
 		name, failure      string
 		memoryKiB, freeKiB uint64
 	}{
-		{"one CPU at both minimums", "", 1024 * 1024, 8_000_000},
-		{"below minimum memory", "内存不足", 1024*1024 - 1, 8_000_000},
+		{"one CPU at both minimums", "", 864 * 1024, 8_000_000},
+		{"below minimum memory", "内存不足 864 MiB", 864*1024 - 1, 8_000_000},
+		{"nominal 1 GiB VPS", "", 924 * 1024, 8_000_000},
 		{"below minimum free disk", "可用空间不足", 1024 * 1024, 7_999_999},
 	} {
 		t.Run(test.name, func(t *testing.T) {

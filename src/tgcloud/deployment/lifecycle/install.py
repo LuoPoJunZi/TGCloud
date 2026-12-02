@@ -30,11 +30,11 @@ from tgcloud.deployment.proxy.manager import (
     validate_email,
 )
 from tgcloud.deployment.proxy.state import (
+    MISSING_PUBLIC_DNS,
     dns_diagnostic,
     nat_public_ipv4_candidate,
     public_endpoint_error,
 )
-from tgcloud.deployment.resources import is_small_disk_config
 
 if TYPE_CHECKING:
     from tgcloud.deployment.lifecycle.lan import Plan as LanPlan
@@ -151,11 +151,22 @@ def make_plan(
         plan.configure_https = True
         if ui is not None:
             # Reuse an existing route, never offer an implicit domain switch.
-            plan.domain = report.domain or ui.ask("管理页域名（A/AAAA 直指本机；Cloudflare 仅 DNS）", validate=validate_domain)
+            domain_prompt = "管理页域名（A/AAAA 直指本机；Cloudflare 仅 DNS）"
+            plan.domain = report.domain or ui.ask(domain_prompt, validate=validate_domain)
+            observed = None
+            if not instance.present and not report.domain:
+                observed = manager.probe(plan.domain)
+                while not (observed.dns_a or observed.dns_aaaa):
+                    log(f"域名 {plan.domain} 未查到 A/AAAA 记录，请核对输入和 DNS。")
+                    if not ui.confirm("重新填写管理页域名？"):
+                        raise ValueError("首次安装 HTTPS 前置检查未通过：" + MISSING_PUBLIC_DNS + "\n"
+                                         + dns_diagnostic(observed, "127.0.0.1"))
+                    plan.domain = ui.ask(domain_prompt, validate=validate_domain)
+                    observed = manager.probe(plan.domain)
             old_route = state["domains"].get(instance.product.key, {})
             plan.email = old_route.get("email", "") or ui.ask("Let's Encrypt 邮箱（可留空）", validate=validate_email)
             from tgcloud.cli.proxy import select_entry
-            select_entry(manager, ui, plan.domain, proxy_options)
+            select_entry(manager, ui, plan.domain, proxy_options, environment=observed)
             if any(item["domain"] == plan.domain for key, item in state["domains"].items() if key != instance.product.key):
                 raise ValueError("该域名已由另一个实例使用")
             if instance.present:
@@ -204,8 +215,8 @@ def apply_base(plan: Plan | LanPlan, release: releases.Release, source: Path, se
         candidate = root / "config.env"
         preflight.write_candidate_config(candidate, plan.action, plan.config)
         helper = host_cli.deployment_tool("install-transaction", source)
-        if helper is not None and (instance.present or is_small_disk_config(plan.config)) and not host_cli.supports_capability(
-            "small-disk-upgrade", executable=helper
+        if helper is not None and not host_cli.supports_capability(
+            host_cli.INSTALL_RESOURCE_CAPABILITY, executable=helper
         ):
             helper = None
         use_go = helper is not None

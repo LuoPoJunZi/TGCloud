@@ -635,8 +635,8 @@ class FreshLanInstallFlowTests(unittest.TestCase):
                         "Telegram/Downloads", "y", "y", "2", "1", "0", "0", "0"))
         ui = Mock(spec=tgdep_terminal.Terminal)
         resources = VpsResources(
-            "amd64", 1, GIB, GIB // 2, 0, "ext4", 20 * GIB, 8 * GIB, 100000, 90000,
-            False, 0, 0, 0, True, False, 20 * GIB, 8 * GIB, 100000, 90000, True,
+            "amd64", 1, 924 * 1024**2, 410 * 1024**2, 0, "ext4", 12 * GIB, 10 * GIB, 100000, 90000,
+            False, 0, 0, 0, True, False, 12 * GIB, 10 * GIB, 100000, 90000, True,
         )
 
         def ask(prompt, *, default="", secret=False, validate=str):
@@ -670,7 +670,7 @@ class FreshLanInstallFlowTests(unittest.TestCase):
                 raw = Path(candidate).read_bytes()
                 config = tgdep_install.configuration.parse_config(raw)
                 self.assertEqual(config["BOT_TOKEN_B64"], tgdep_install.configuration.encoded(token))
-                self.assertEqual(config["LOCAL_TEMP_BUDGET_GB"], "2")
+                self.assertEqual(config["LOCAL_TEMP_BUDGET_GB"], "4")
                 self.assertEqual(config["MIN_FREE_DISK_GB"], "3")
                 self.assertEqual(config["MEMORY_SOFT_MIN_MB"], "384")
                 self.assertEqual(config["MEMORY_HARD_MIN_MB"], "192")

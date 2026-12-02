@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestInstallerStorageKeepsExistingRecommendationsAndUpgradeBudget(t *testing.T) {
+func TestInstallerStorageRecommendsNewBudgetsAndPreservesExistingUpgrade(t *testing.T) {
 	r := Resources{Architecture: "x86_64", CPU: 2, MemoryTotal: 4 * GiB,
 		MemoryAvailable: 3 * GiB, Total: 39 * GiB, Available: 36 * GiB,
 		DockerTotal: 39 * GiB, DockerAvailable: 36 * GiB, DockerShared: true, Fuse: true}
@@ -15,9 +15,20 @@ func TestInstallerStorageKeepsExistingRecommendationsAndUpgradeBudget(t *testing
 		t.Fatal(err)
 	}
 	small := value.(Advice)
-	if small.Preferred == nil || *small.Preferred != "stream_first" || small.StreamFirst.Budget != 5 ||
-		small.Balanced.Budget != 13 || small.StreamFirst.Reserve != 8 {
+	if small.Preferred == nil || *small.Preferred != "stream_first" || small.StreamFirst.Budget != 7 ||
+		small.Balanced.Budget != 30 || small.StreamFirst.Reserve != 3 {
 		t.Fatalf("39GiB recommendation: %#v", small)
+	}
+
+	request.Resources.Total, request.Resources.Available = 12*GiB, 10*GiB
+	value, err = Decide("recommend", request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowDisk := value.(Advice)
+	if lowDisk.Preferred == nil || *lowDisk.Preferred != "balanced" ||
+		lowDisk.Balanced.Budget != 4 || lowDisk.Balanced.Reserve != 3 || lowDisk.Balanced.Required != 10 {
+		t.Fatalf("10 GiB free recommendation: %#v", lowDisk)
 	}
 
 	r.Total, r.Available = 200*GiB, 180*GiB
@@ -27,7 +38,7 @@ func TestInstallerStorageKeepsExistingRecommendationsAndUpgradeBudget(t *testing
 		t.Fatal(err)
 	}
 	large := value.(Advice)
-	if large.Preferred == nil || *large.Preferred != "balanced" || large.Balanced.Budget != 80 || large.Balanced.Reserve != 40 {
+	if large.Preferred == nil || *large.Preferred != "balanced" || large.Balanced.Budget != 174 || large.Balanced.Reserve != 3 {
 		t.Fatalf("200GiB recommendation: %#v", large)
 	}
 
@@ -60,8 +71,11 @@ func TestSmallDiskInstallStorage(t *testing.T) {
 		installed, safe                  bool
 		wantRequired                     float64
 	}{
-		{"at minimums", GiB, 8 * GiB, 0, 0, 2, 3, false, true, 8},
-		{"below memory minimum", GiB - 1024*1024, 8 * GiB, 0, 0, 2, 3, false, false, 8},
+		{"at minimums", 864 * 1024 * 1024, 8 * GiB, 0, 0, 2, 3, false, true, 8},
+		{"fresh balanced at 10 GiB", GiB, 10 * GiB, 0, 0, 4, 3, false, true, 10},
+		{"balanced upgrade includes remaining budget and backup", GiB, 8 * GiB, 0, GiB, 4, 3, true, true, 8},
+		{"below memory minimum", 864*1024*1024 - 1024, 8 * GiB, 0, 0, 2, 3, false, false, 8},
+		{"nominal 1 GiB VPS", 924 * 1024 * 1024, 13*GiB + GiB/2, 0, 0, 2, 3, false, true, 8},
 		{"below disk minimum", GiB, 8*GiB - 1024*1024, 0, 0, 2, 3, false, false, 8},
 		{"upgrade at 5 GiB", GiB, 5 * GiB, 0, 0, 2, 3, true, true, 5},
 		{"upgrade decimal 2.0/3.0 at 5 GiB", GiB, 5 * GiB, 0, 0, 2.0, 3.0, true, true, 5},
@@ -134,7 +148,7 @@ func TestSmallDiskInstallStorage(t *testing.T) {
 		{" 2.00 ", " 3.00 ", true},
 		{"2e0", "3e0", true},
 		{"2.0000000005", "2.9999999995", true},
-		{"2.0000000015", "3", false},
+		{"0", "3", false},
 		{"2", "3.0000000015", false},
 		{"2E0", "3E0", true},
 		{"20e-1", "30e-1", true},
@@ -142,7 +156,7 @@ func TestSmallDiskInstallStorage(t *testing.T) {
 		{".2e1", ".3e1", true},
 		{"0x1p1", "3", false},
 		{"2_0", "3", false},
-		{"2.5", "3.0", false},
+		{"4", "3.0", true},
 		{"bad", "3", false},
 	} {
 		got := IsSmallDiskConfig(map[string]string{

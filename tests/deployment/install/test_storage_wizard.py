@@ -82,12 +82,12 @@ class StorageWizardTests(unittest.TestCase):
         self.assertTrue(any("当前配置至少需要 8.0GB" in message for message in self.messages))
 
     def test_large_disk_prefers_balanced(self):
-        self.assertEqual(self.choose(resources(storage_total_bytes=200 * GIB, storage_available_bytes=180 * GIB)), ("80", "40"))
+        self.assertEqual(self.choose(resources(storage_total_bytes=200 * GIB, storage_available_bytes=180 * GIB)), ("174", "3"))
         self.assertEqual(self.ui.ask.call_args.kwargs["default"], "2")
 
     def test_recommendations_scale_with_measured_capacity_and_free_space(self):
-        cases = ((40, 35, 5, 12, 8), (100, 90, 16, 38, 20),
-                 (200, 180, 33, 80, 40), (500, 450, 86, 206, 100))
+        cases = ((12, 10, 2, 4, 3), (40, 35, 7, 29, 3),
+                 (100, 90, 21, 84, 3), (200, 180, 43, 174, 3), (500, 450, 111, 444, 3))
         for total, free, stream, balanced, reserve in cases:
             with self.subTest(total=total, free=free):
                 advice = recommend_storage(resources(storage_total_bytes=total * GIB,
@@ -98,28 +98,28 @@ class StorageWizardTests(unittest.TestCase):
                 self.assertTrue(advice.balanced.safe)
         less_free = recommend_storage(resources(storage_total_bytes=200 * GIB,
             storage_available_bytes=90 * GIB), **tgdep_preflight.storage_options(self.product))
-        self.assertEqual((less_free.stream_first.budget_gb, less_free.balanced.budget_gb), (11, 26))
+        self.assertEqual((less_free.stream_first.budget_gb, less_free.balanced.budget_gb), (21, 84))
 
     def test_cpu_or_live_memory_pressure_changes_default_to_stream_first(self):
         large = resources(storage_total_bytes=200 * GIB, storage_available_bytes=180 * GIB)
-        self.assertEqual(self.choose(large), ("80", "40"))
+        self.assertEqual(self.choose(large), ("174", "3"))
         for sample in (replace(large, cpu_cores=1), replace(large, memory_available_bytes=GIB // 2)):
             with self.subTest(sample=sample):
-                self.assertEqual(self.choose(sample), ("33", "40"))
+                self.assertEqual(self.choose(sample), ("43", "3"))
                 self.assertEqual(self.ui.ask.call_args.kwargs["default"], "1")
 
     def test_manual_entry_defaults_use_actual_recommendation(self):
         self.ui.ask.side_effect = lambda prompt, **kwargs: "3" if prompt == "存储方案" else kwargs["default"]
         self.assertEqual(self.choose(resources(storage_total_bytes=200 * GIB,
-                                              storage_available_bytes=180 * GIB)), ("80", "40"))
-        self.assertEqual([call.kwargs["default"] for call in self.ui.ask.call_args_list], ["2", "80", "40"])
+                                              storage_available_bytes=180 * GIB)), ("174", "3"))
+        self.assertEqual([call.kwargs["default"] for call in self.ui.ask.call_args_list], ["2", "174", "3"])
 
     def test_manual_valid_values_preserve_decimals(self):
         self.ui.ask.side_effect = ["3", "6.5", "8.5"]
         self.assertEqual(self.choose(resources()), ("6.5", "8.5"))
 
     def test_unsafe_manual_budget_or_reserve_can_cancel_without_config(self):
-        for budget, reserve in (("100", "8"), ("8", "7")):
+        for budget, reserve in (("100", "8"), ("8", "2.9")):
             with self.subTest(budget=budget, reserve=reserve):
                 self.ui.ask.side_effect = ["3", budget, reserve]
                 self.ui.confirm.return_value = False
@@ -130,7 +130,7 @@ class StorageWizardTests(unittest.TestCase):
     def test_invalid_manual_values_can_be_reselected(self):
         self.ui.ask.side_effect = ["3", "100", "8", "1"]
         self.ui.confirm.return_value = True
-        self.assertEqual(self.choose(resources()), ("5", "8"))
+        self.assertEqual(self.choose(resources()), ("7", "3"))
 
     def test_independent_docker_full_disk_blocks_otherwise_safe_choice(self):
         self.ui.ask.side_effect = ["1"]
@@ -139,15 +139,31 @@ class StorageWizardTests(unittest.TestCase):
             self.choose(resources(docker_same_filesystem=False, docker_storage_available_bytes=GIB))
         self.assertIn("分别校验", "\n".join(self.messages))
 
-    def test_clouddrive_still_requires_fuse_and_sufficient_memory(self):
-        for missing in ({"fuse_available": False},
-                        {"memory_total_bytes": GIB - 1024**2, "memory_available_bytes": GIB // 2}):
-            with self.subTest(missing=missing):
-                self.ui.ask.side_effect = ["1"]
-                self.ui.confirm.return_value = False
-                with self.assertRaises(ValueError):
-                    self.choose(resources(**missing))
+    def test_clouddrive_still_requires_fuse(self):
+        self.ui.ask.side_effect = ["1"]
+        self.ui.confirm.return_value = False
+        with self.assertRaises(ValueError):
+            self.choose(resources(fuse_available=False))
         self.assertEqual(set(PRODUCTS), {"clouddrive2"})
+
+    def test_vps_with_point_nine_gib_defaults_to_balanced_and_insufficient_memory_exits(self):
+        sample = resources(
+            cpu_cores=1, memory_total_bytes=924 * 1024**2, memory_available_bytes=410 * 1024**2,
+            storage_total_bytes=int(18.1 * GIB), storage_available_bytes=int(13.5 * GIB),
+        )
+        with patch.object(tgdep_preflight.host_cli, "invoke", return_value=(1, "")) as old_go, \
+                patch.object(tgdep_preflight, "native_preflight") as native:
+            self.assertEqual(self.choose(sample), ("7", "3"))
+        self.assertEqual(self.ui.ask.call_args.kwargs["default"], "2")
+        self.assertIn("内存 924 MiB；可用 410 MiB", "\n".join(self.messages))
+        self.assertTrue(all(call.args == ("--capability", "install-resource-policy") for call in old_go.call_args_list))
+        native.assert_not_called()
+
+        self.ui.reset_mock()
+        low = replace(sample, memory_total_bytes=864 * 1024**2 - 1024)
+        with self.assertRaisesRegex(ValueError, "内存不足 864 MiB.*当前 863 MiB"):
+            self.choose(low)
+        self.ui.ask.assert_not_called()
 
     def test_existing_instance_cannot_be_reconfigured_by_recommendation(self):
         self.instance.present = True
@@ -191,10 +207,10 @@ class StorageWizardTests(unittest.TestCase):
         self.assertTrue(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "2e0", "MIN_FREE_DISK_GB": "3e0"}))
         self.assertTrue(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "+20e-1", "MIN_FREE_DISK_GB": ".3e1"}))
         self.assertFalse(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "2_0", "MIN_FREE_DISK_GB": "3"}))
-        self.assertFalse(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "2.5", "MIN_FREE_DISK_GB": "3.0"}))
+        self.assertTrue(is_small_disk_config({"LOCAL_TEMP_BUDGET_GB": "4", "MIN_FREE_DISK_GB": "3.0"}))
         for budget, reserve, compact in (
             ("2.0000000005", "2.9999999995", True),
-            ("2.0000000015", "3", False),
+            ("0", "3", False),
             ("2", "3.0000000015", False),
         ):
             with self.subTest(budget=budget, reserve=reserve):

@@ -132,7 +132,7 @@ func run(args []string, out, errOut io.Writer, directory string, docker inspect.
 		return 0
 	}
 	if len(args) == 2 && args[0] == "--capability" {
-		if args[1] == "small-disk-upgrade" {
+		if args[1] == "small-disk-upgrade" || args[1] == "install-resource-policy" {
 			return supportedExit(inspect.LinuxSupported())
 		}
 		return 1

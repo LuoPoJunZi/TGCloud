@@ -85,7 +85,7 @@ class ExternalEntry:
                 if not any(binding.get("HostIp") == "::" and binding.get("HostPort") == str(port)
                            for binding in (item.get("ports") or {}).get(str(port) + "/tcp") or []):
                     raise ValueError("域名有 AAAA，但外部 Nginx 未发布 IPv6 80/443；先修复，不绕过验证。")
-        return replace(environment, port_80="OWN", port_443="OWN")
+        return replace(environment, port_80="OWN", port_443="OWN", external_nginx=self.entry["identity"]["name"])
 
     def setup_assets(self):
         canonical(self.assets)

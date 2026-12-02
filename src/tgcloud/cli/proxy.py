@@ -18,10 +18,10 @@ from tgcloud.deployment.proxy.manager import (
     DomainProxyManager,
     proxy_lock_command,
 )
-from tgcloud.deployment.proxy.state import has_routes
+from tgcloud.deployment.proxy.state import ProxyEnvironment, has_routes
 
 
-def select_entry(manager, ui, domain: str, options: dict | None = None):
+def select_entry(manager, ui, domain: str, options: dict | None = None, *, environment: ProxyEnvironment | None = None):
     """Read-only plan; final installation confirmation is still mandatory."""
     from tgcloud.cli.presentation import numbered_menu
     options = options or {}
@@ -36,7 +36,8 @@ def select_entry(manager, ui, domain: str, options: dict | None = None):
         if options.get("proxy_mode") == "external_docker":
             raise ValueError("已有独立代理不会自动切换；先使用 proxy migration-plan 核对全部域名及维护窗口。")
         return
-    environment = manager.probe(domain)
+    if environment is None:
+        environment = manager.probe(domain)
     if options.get("proxy_mode") == "managed":
         if not environment.ports_safe:
             raise ValueError("公网端口已占用，不能强行启用独立 Nginx。")

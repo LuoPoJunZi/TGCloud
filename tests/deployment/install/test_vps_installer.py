@@ -1109,6 +1109,52 @@ class InstanceTests(unittest.TestCase):
         with patch.object(tgdep_preflight, "build_probe_command", return_value="probe"), patch.object(tgdep_preflight, "parse_probe_output", return_value=Mock()), patch.object(tgdep_preflight, "storage_assessment", return_value=StorageAssessment(False, 100, "insufficient")), self.assertRaisesRegex(ValueError, "资源不足"):
             tgdep_preflight.resource_check(self.instance, self.instance.config, session, self.log)
 
+    def test_fresh_unresolved_domain_is_reentered_before_proxy_authorization(self):
+        fresh = tgdep_instances.Instance(self.product, self.directory, False)
+        manager, ui = Mock(), Mock()
+        manager.read_state.return_value = {"domains": {}}
+        manager.status.return_value = report("not_configured", "")
+        wrong_domain = "files.example.testfiles.example.test"
+        correct_domain = "files.example.test"
+        missing = ProxyEnvironment("FAILED", "OK", "FOREIGN", "FOREIGN", (), (), ("203.0.113.10",))
+        found = ProxyEnvironment("FAILED", "OK", "FOREIGN", "FOREIGN", ("203.0.113.10",), (), ("203.0.113.10",))
+        authorized = ProxyEnvironment("FAILED", "OK", "OWN", "OWN", ("203.0.113.10",), (), ("203.0.113.10",))
+        manager.probe.side_effect = [missing, found, authorized]
+        ui.ask.side_effect = [wrong_domain, correct_domain, ""]
+        ui.confirm.return_value = True
+        with (
+            patch.object(tgdep_install, "DomainProxyManager", return_value=manager),
+            patch.object(tgdep_instances, "docker_inventory", return_value=set()),
+            patch("tgcloud.cli.proxy.select_entry") as select_entry,
+            patch.object(tgdep_preflight, "choose_storage", return_value=("2", "3")),
+            patch.object(tgdep_preflight, "resource_check"),
+            patch.object(tgdep_terminal, "collect_config", return_value={}),
+        ):
+            plan = tgdep_install.make_plan(fresh, RELEASE, ROOT, None, Mock(), self.log, ui)
+        self.assertEqual(plan.domain, correct_domain)
+        self.assertEqual([call.args for call in manager.probe.call_args_list],
+                         [(wrong_domain,), (correct_domain,), (correct_domain,)])
+        ui.confirm.assert_called_once_with("重新填写管理页域名？")
+        select_entry.assert_called_once_with(manager, ui, correct_domain, None, environment=found)
+
+    def test_fresh_unresolved_domain_can_cancel_without_proxy_authorization(self):
+        fresh = tgdep_instances.Instance(self.product, self.directory, False)
+        manager, ui = Mock(), Mock()
+        manager.read_state.return_value = {"domains": {}}
+        manager.status.return_value = report("not_configured", "")
+        manager.probe.return_value = ProxyEnvironment("FAILED", "OK", "FOREIGN", "FOREIGN")
+        ui.ask.return_value = "files.example.test"
+        ui.confirm.return_value = False
+        with (
+            patch.object(tgdep_install, "DomainProxyManager", return_value=manager),
+            patch.object(tgdep_instances, "docker_inventory", return_value=set()),
+            patch("tgcloud.cli.proxy.select_entry") as select_entry,
+            self.assertRaisesRegex(ValueError, "VPS 当前没有解析到该域名"),
+        ):
+            tgdep_install.make_plan(fresh, RELEASE, ROOT, None, Mock(), self.log, ui)
+        select_entry.assert_not_called()
+        manager.configure.assert_not_called()
+
     def test_fresh_config_requires_safe_dns_ports(self):
         fresh = tgdep_instances.Instance(self.product, self.directory, False)
         manager = Mock(external_plan=None)
@@ -1131,14 +1177,14 @@ class InstanceTests(unittest.TestCase):
         manager.probe.return_value = ProxyEnvironment("FAILED", "FAILED", "FREE", "FREE", ("203.0.113.10",), (), ("203.0.113.10",))
         ui = Mock()
         ui.ask.side_effect = [
-            "files.example.test", "", "1", VALUES["api_id"], VALUES["api_hash"], VALUES["bot_token"],
+            "files.example.test", "", "2", VALUES["api_id"], VALUES["api_hash"], VALUES["bot_token"],
             VALUES["user_id"], VALUES["webdav_user"], VALUES["webdav_password"], VALUES["target"],
         ]
         session = Mock()
         session.run.return_value = (1, "")  # Docker missing on a fresh VPS
         sample = VpsResources(
-            "amd64", 1, GIB, GIB // 2, 0, "ext4", 20 * GIB, 8 * GIB, 100000, 90000,
-            False, 0, 0, 0, True, False, 20 * GIB, 8 * GIB, 100000, 90000, True,
+            "amd64", 1, 924 * 1024**2, 410 * 1024**2, 0, "ext4", 12 * GIB, 10 * GIB, 100000, 90000,
+            False, 0, 0, 0, True, False, 12 * GIB, 10 * GIB, 100000, 90000, True,
         )
         with (
             patch.object(tgdep_install, "DomainProxyManager", return_value=manager),
@@ -1147,7 +1193,7 @@ class InstanceTests(unittest.TestCase):
             patch.object(tgdep_install, "apply_base") as apply,
         ):
             plan = tgdep_install.make_plan(fresh, RELEASE, ROOT, None, session, self.log, ui)
-        self.assertEqual(plan.config["LOCAL_TEMP_BUDGET_GB"], "2")
+        self.assertEqual(plan.config["LOCAL_TEMP_BUDGET_GB"], "4")
         self.assertEqual(plan.config["MIN_FREE_DISK_GB"], "3")
         self.assertEqual(plan.config["MEMORY_SOFT_MIN_MB"], "384")
         self.assertEqual(plan.config["MEMORY_HARD_MIN_MB"], "192")
@@ -1213,7 +1259,7 @@ class InstanceTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "基础安装/升级失败"),
         ):
             tgdep_install.apply_base(plan, RELEASE, ROOT, session, self.log)
-        cap.assert_called_once_with("small-disk-upgrade", executable=Path("/opt/tgcloud-cli/bin/tgcloud-host"))
+        cap.assert_called_once_with("install-resource-policy", executable=Path("/opt/tgcloud-cli/bin/tgcloud-host"))
         command = session.run.call_args.args[0]
         self.assertIn("remote_install.sh", command)
         self.assertNotIn("install-transaction", command)

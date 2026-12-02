@@ -368,4 +368,4 @@ class CandidateTests(unittest.TestCase):
                 env_path.write_text("LOCAL_TEMP_BUDGET_GB=3\nMIN_FREE_DISK_GB=2\n", encoding="utf-8")
                 self.assertEqual(arch.main(["check-install-resources", str(root)]), 3)
                 self.assertEqual(arch.main(["check-install-host", str(root), "--config-path", str(env_path)]), 3)
-            self.assertTrue(all(c.args[:2] == ("--capability", "small-disk-upgrade") for c in invoke.call_args_list))
+            self.assertTrue(all(c.args[:2] == ("--capability", "install-resource-policy") for c in invoke.call_args_list))

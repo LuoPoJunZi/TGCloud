@@ -14,12 +14,13 @@ from tgcloud.deployment.host import LocalSession, SafeLog
 from tgcloud.deployment.profiles import ProductProfile
 from tgcloud.deployment.resources import (
     GIB,
+    SMALL_DISK_STORAGE_GIB,
     StorageAdvice,
     StorageAssessment,
     StoragePlan,
     assess_storage_choice,
     build_probe_command,
-    is_small_disk_storage,
+    install_memory_error,
     parse_probe_output,
     recommend_storage,
 )
@@ -127,9 +128,16 @@ def storage_options(product: ProductProfile) -> dict:
     }
 
 
+def _native_storage(operation: str, resources, product: ProductProfile, **values) -> dict | None:
+    if not host_cli.supports_capability(host_cli.INSTALL_RESOURCE_CAPABILITY, command="installer-preflight"):
+        return None
+    return native_preflight("storage", operation, input_data={
+        "resources": asdict(resources), "requires_fuse": product.requires_fuse, **values,
+    })
+
+
 def storage_advice(resources, product: ProductProfile) -> StorageAdvice:
-    result = native_preflight("storage", "recommend",
-                              input_data={"resources": asdict(resources), "requires_fuse": product.requires_fuse})
+    result = _native_storage("recommend", resources, product)
     if result is None:
         return recommend_storage(resources, **storage_options(product))
     try:
@@ -140,14 +148,7 @@ def storage_advice(resources, product: ProductProfile) -> StorageAdvice:
 
 
 def storage_assessment(resources, product: ProductProfile, budget: float, reserve: float) -> StorageAssessment:
-    if (resources.install_present or is_small_disk_storage(budget, reserve)) and not host_cli.supports_capability(
-        "small-disk-upgrade", command="installer-preflight"
-    ):
-        return assess_storage_choice(resources, budget_gb=budget, reserve_gb=reserve, **storage_options(product))
-    result = native_preflight("storage", "assess", input_data={
-        "resources": asdict(resources), "requires_fuse": product.requires_fuse,
-        "budget_gb": budget, "reserve_gb": reserve,
-    })
+    result = _native_storage("assess", resources, product, budget_gb=budget, reserve_gb=reserve)
     if result is None:
         return assess_storage_choice(resources, budget_gb=budget, reserve_gb=reserve, **storage_options(product))
     try:
@@ -161,9 +162,12 @@ def choose_storage(instance: instances.Instance, session: LocalSession, log: Saf
     if instance.present:
         raise ValueError("已有实例保留磁盘配置，不进入首次安装推荐")
     resources = probe_resources(instance, session)
-    advice = storage_advice(resources, instance.product)
     log(f"安装目录所在磁盘：总计 {resources.storage_total_bytes / GIB:.1f}GB；可用 {resources.storage_available_bytes / GIB:.1f}GB")
-    log(f"CPU {resources.cpu_cores} 核；内存 {resources.memory_total_bytes / GIB:.1f}GB；可用 {resources.memory_available_bytes / GIB:.1f}GB")
+    log(f"CPU {resources.cpu_cores} 核；内存 {resources.memory_total_bytes // 1024**2} MiB；可用 {resources.memory_available_bytes // 1024**2} MiB")
+    memory_error = install_memory_error(resources.memory_total_bytes)
+    if memory_error:
+        raise ValueError(memory_error + "，已停止安装，未写入配置")
+    advice = storage_advice(resources, instance.product)
     if resources.docker_root_detected and not resources.docker_same_filesystem:
         log(f"Docker 使用独立文件系统，可用 {resources.docker_storage_available_bytes / GIB:.1f}GB；与安装目录分别校验")
     log("性能档位：" + advice.performance_profile)
@@ -206,11 +210,14 @@ def choose_storage(instance: instances.Instance, session: LocalSession, log: Saf
                 continue
             budget, reserve = str(plan.budget_gb), str(plan.reserve_gb)
         assessment = storage_assessment(resources, instance.product, float(budget), float(reserve))
-        reserve_allowed = selected != "3" or float(reserve) >= 8
+        minimum_reserve = SMALL_DISK_STORAGE_GIB[1]
+        reserve_allowed = selected != "3" or float(reserve) >= minimum_reserve
         if reserve_allowed and assessment.safe:
             log(f"已选择任务预算 {budget}GB / 最少保留 {reserve}GB；执行前将重新探测并校验")
             return budget, reserve
-        log("存储配置不可用：" + (assessment.reason if reserve_allowed else "最少保留空间不能低于 8GB"))
+        log("存储配置不可用：" + (
+            assessment.reason if reserve_allowed else f"最少保留空间不能低于 {minimum_reserve}GB"
+        ))
         if not ui.confirm("是否重新选择存储方案？"):
             raise ValueError("已停止安装，未写入配置")
 

@@ -16,9 +16,9 @@ from tests.fixtures.shell import BASH, bash_path
 
 @unittest.skipUnless(BASH, "需要 Bash；Linux CI 必须运行脚本故障测试")
 class DeploymentShellTests(unittest.TestCase):
-    def test_install_resources_shell_fallback_accepts_one_gib(self):
+    def test_install_resources_shell_fallback_uses_observed_memory_floor(self):
         script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
-        start = script.index("if native_check check-install-resources")
+        start = script.index("install_disk_floor_gib() {")
         end = script.index("if CONFIG_MODE=", start)
         harness = (
             'native_check() { return 3; }\n'
@@ -31,19 +31,20 @@ class DeploymentShellTests(unittest.TestCase):
             'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n'
             'mem="$1"\n'
         )
-        for mem, expected in ((1024**2, 0), (1024**2 - 1, 1)):
+        for mem, expected in ((924 * 1024, 0), (864 * 1024, 0), (864 * 1024 - 1, 1)):
             with self.subTest(memory_kib=mem):
                 result = subprocess.run([BASH, "-c", harness + script[start:end], "fixture", str(mem)],
                                         capture_output=True, encoding="utf-8", timeout=10, check=False)
                 self.assertEqual(result.returncode, expected, result.stderr)
                 if expected:
-                    self.assertIn("内存不足 1024 MiB", result.stderr)
+                    self.assertIn("内存不足 864 MiB", result.stderr)
 
     def test_small_disk_shell_fallback_rechecks_remaining_space_after_docker(self):
         script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
         start = script.index('  INSTALL_PROBE_PATH="$(install_probe_path)"\n  INSTALL_FREE_KB=')
         end = script.index('  if [[ "$(stat -c %d', start)
-        harness = (
+        policy = script[script.index("install_disk_floor_gib() {"):script.index("if native_check check-install-resources")]
+        harness = policy + (
             'CONFIG_FILE="$1"; DEPENDENCY_MODE="$2"; free="$3"\n'
             'install_probe_path() { printf /; }\n'
             'df() { printf "header\\nfs 20971520 8388608 %s\\n" "$free"; }\n'
@@ -51,6 +52,8 @@ class DeploymentShellTests(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "candidate.env"
+            balanced = Path(temporary) / "balanced.env"
+            balanced.write_bytes(b"LOCAL_TEMP_BUDGET_GB=4\nMIN_FREE_DISK_GB=3\n")
             decimal = Path(temporary) / "decimal.env"
             scientific = Path(temporary) / "scientific.env"
             sci_alt = Path(temporary) / "sci_alt.env"
@@ -59,6 +62,8 @@ class DeploymentShellTests(unittest.TestCase):
             sci_alt.write_bytes(b"LOCAL_TEMP_BUDGET_GB=+20e-1\nMIN_FREE_DISK_GB=.3e1\n")
             config.write_bytes(b"LOCAL_TEMP_BUDGET_GB=2\nMIN_FREE_DISK_GB=3\n")
             for cfg, mode, free, error in (
+                (balanced, "install", 7 * 1024**2, ""),
+                (balanced, "install", 7 * 1024**2 - 1, "不足 7 GiB"),
                 (config, "install", 5 * 1024**2, ""),
                 (config, "install", 5 * 1024**2 - 1, "不足 5 GiB"),
                 (decimal, "install", 5 * 1024**2, ""),
@@ -89,7 +94,7 @@ class DeploymentShellTests(unittest.TestCase):
 
     def test_small_disk_upgrade_precheck_shell_fallback_uses_five_gib_plus_db(self):
         script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
-        start = script.index("if native_check check-install-resources")
+        start = script.index("install_disk_floor_gib() {")
         end = script.index("if CONFIG_MODE=", start)
         with tempfile.TemporaryDirectory() as temporary:
             install_dir = Path(temporary) / "inst"
@@ -133,16 +138,16 @@ class DeploymentShellTests(unittest.TestCase):
 
     def test_small_disk_shell_scientific_and_separate_data_and_prestop_guards(self):
         script = (SOURCE / "packaging/hooks/clouddrive2/remote_install.sh").read_text(encoding="utf-8")
-        precheck = script[
-            script.index("if native_check check-install-resources"):script.index("if CONFIG_MODE=")
-        ]
-        recheck = script[
+        policy_start = script.index("install_disk_floor_gib() {")
+        policy = script[policy_start:script.index("if native_check check-install-resources")]
+        precheck = script[policy_start:script.index("if CONFIG_MODE=")]
+        recheck = policy + script[
             script.index('  INSTALL_PROBE_PATH="$(install_probe_path)"\n  INSTALL_FREE_KB='):
             script.index('  if [[ "$(stat -c %d', script.index('  INSTALL_FREE_KB='))
         ]
-        prestop_start = script.index('if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then\n  _prestop_is_small_disk')
+        prestop_start = script.index('if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then\n  check_upgrade_space_before_stop')
         prestop_end = script.index('log "提交已预检的程序和配置"', prestop_start)
-        prestop = script[prestop_start:prestop_end]
+        prestop = policy + script[prestop_start:prestop_end]
 
         stat_df_mock = (
             'stat() {\n'
@@ -262,7 +267,7 @@ class DeploymentShellTests(unittest.TestCase):
             # At the ordinary floor, the same disk still needs space for both SQLite copies.
             for budget, reserve, free, expected in (
                 ("3", "2", 8_000_000, "8GB 及升级备份"),
-                ("2.0000000015", "3", 6 * 1024**2, "不足 8GB"),
+                ("0", "3", 6 * 1024**2, "不足 8GB"),
                 ("2", "3.0000000015", 6 * 1024**2, "不足 8GB"),
                 ("2.0000000005", "2.9999999995", 6 * 1024**2, ""),
             ):
@@ -291,7 +296,7 @@ class DeploymentShellTests(unittest.TestCase):
                 '}\n'
             )
             stop_boundary = script.index('  DATABASE_NAME=', prestop_start)
-            upgrade_until_stop = script[prestop_start:stop_boundary] + "fi\n"
+            upgrade_until_stop = policy + script[prestop_start:stop_boundary] + "fi\n"
             for free, can_stop in ((95, False), (96, True)):
                 with self.subTest(backup_kib_after_archive=free):
                     res = subprocess.run(
