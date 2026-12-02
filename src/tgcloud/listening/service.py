@@ -65,6 +65,8 @@ class ListenerRateLimited(ListenerReadError):
 
 
 class ListenerAttachmentUnavailable(ListenerReadError):
+    failure_kind = "source_missing"
+
     def __init__(self):
         super().__init__("来源消息或附件暂不可读；可能已删除或不再包含附件，请核对原消息")
 

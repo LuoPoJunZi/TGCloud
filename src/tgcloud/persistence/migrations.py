@@ -3,7 +3,7 @@ import sqlite3
 
 from tgcloud.domain.states import FAILED_STATES
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 def migrate(connection: sqlite3.Connection, columns: set[str]) -> None:
     connection.execute("BEGIN IMMEDIATE")
@@ -15,6 +15,7 @@ def migrate(connection: sqlite3.Connection, columns: set[str]) -> None:
             ("failure_kind", "TEXT"),
             ("verification_method", "TEXT"),
             ("verified_at", "REAL"),
+            ("retained_upload_attempts", "INTEGER"),
             ("original_file_name", "TEXT"),
             ("target_directory", "TEXT NOT NULL DEFAULT ''"),
             ("target_base", "TEXT"),

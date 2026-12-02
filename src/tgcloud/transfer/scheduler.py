@@ -207,16 +207,12 @@ async def _start_downloads(self) -> None:
                         if listener_active >= allowed:
                             self.db.set_wait_reason(task_id, "监听下载限速，等待并发名额恢复；手动任务继续调度", states=("queued",))
                             continue
-            if ((task.get("transfer_mode") == "stream"
-                 or task["file_size"] > self.settings.local_budget_bytes)
-                    and len(self.upload_tasks) + self._stream_count() >= self.upload_window.value):
-                self.db.set_wait_reason(task_id, "流式任务等待共享上传窗口", states=("queued",))
-                continue
             reserved, reason = self.db.reserve(
                 task_id,
                 budget_bytes=self.settings.local_budget_bytes,
                 current_free_bytes=min(self.snapshot.disk_free, shutil.disk_usage(self.settings.download_dir).free),
                 minimum_free_bytes=self.settings.min_free_disk_bytes,
+                stream_slot_available=len(self.upload_tasks) + self._stream_count() < self.upload_window.value,
             )
             if not reserved:
                 self.log.debug("任务 #%s 暂不放行：%s", task_id, reason)
@@ -234,13 +230,30 @@ async def _start_downloads(self) -> None:
             available_slots -= 1
 
 
+def _launch_upload(self, task_id: int) -> None:
+    task = asyncio.create_task(self._upload_one(task_id), name=f"upload-{task_id}")
+    self.upload_tasks[task_id] = task
+    task.add_done_callback(lambda _: self.upload_tasks.pop(task_id, None))
+    task.add_done_callback(lambda _: self._progress.pop(task_id, None))
+
+
 async def _start_uploads(self) -> None:
-    if not self.destination_healthy or not self._sample_fresh() or not self._destination_ready():
+    if not self._sample_fresh():
         return
-    available_slots = self.upload_window.value - len(self.upload_tasks) - self._stream_count()
-    if available_slots <= 0:
+    destination_ready = self.destination_healthy and self._destination_ready()
+    streams = self._stream_count()
+    available_slots = self.upload_window.value - len(self.upload_tasks) - streams if destination_ready else 0
+    can_check_source = available_slots > 0 or (not destination_ready and not self.upload_tasks and streams == 0)
+    if can_check_source and not self.db.is_paused() and self.snapshot.memory_available >= self.settings.memory_hard_min_bytes:
+        for pending in self.db.list_states(("retained_cleanup_pending",), ready_only=True, limit=len(self.upload_tasks) + 1):
+            if pending["id"] not in self.upload_tasks:
+                _launch_upload(self, pending["id"])
+                available_slots -= 1
+                break
+    if not destination_ready or available_slots <= 0:
         return
-    states = ("cleanup_pending",) if self.db.is_paused() else ("cleanup_pending", "waiting_upload", "downloaded")
+    states = (("cleanup_pending",) if self.db.is_paused()
+              else ("cleanup_pending", "waiting_upload", "downloaded", "upload_failed_retained"))
     for batch in self._queued_batches(states):
         await asyncio.sleep(0)
         if not self._sample_fresh() or not self._destination_ready():
@@ -260,12 +273,5 @@ async def _start_uploads(self) -> None:
             if admit and not admit(task_id):
                 self.db.set_wait_reason(task_id, "等待个人并发额度", states=("waiting_upload", "downloaded"))
                 continue
-            async_task = asyncio.create_task(
-                self._upload_one(task_id), name=f"upload-{task_id}"
-            )
-            self.upload_tasks[task_id] = async_task
-            async_task.add_done_callback(
-                lambda _, tid=task_id: self.upload_tasks.pop(tid, None)
-            )
-            async_task.add_done_callback(lambda _, tid=task_id: self._progress.pop(tid, None))
+            _launch_upload(self, task_id)
             available_slots -= 1

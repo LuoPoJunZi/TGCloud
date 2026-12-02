@@ -6,6 +6,7 @@ import time
 
 from tgcloud.domain.actors import task_actor
 from tgcloud.domain.errors import (
+    SourceAttachmentMissing,
     failure_kind,
     safe_failure,
 )
@@ -67,7 +68,7 @@ async def _download_one(self, task_id: int) -> None:
                     int(task["chat_id"]), ids=int(task["message_id"])
                 ))
                 if not message or not message.media:
-                    raise RuntimeError("Telegram 消息或文件已经不可访问")
+                    raise SourceAttachmentMissing()
                 self._record_progress(task_id, "download", 0, reset=True)
                 guard = DownloadGuard(self, task_id)
                 result = await guard.run(source.download_media(

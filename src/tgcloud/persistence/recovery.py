@@ -5,8 +5,13 @@ import sqlite3
 import time
 from pathlib import Path
 
-from tgcloud.domain.errors import needs_review
+from tgcloud.domain.errors import (
+    local_copy_complete,
+    needs_review,
+    unfinished_staging_path,
+)
 from tgcloud.domain.naming import safe_file_name
+from tgcloud.domain.states import RETAINED_UPLOAD_DELAYS
 
 
 def recover_tasks(conn: sqlite3.Connection, download_dir: Path, *, task_id: int | None = None) -> dict[str, int]:
@@ -30,7 +35,31 @@ def recover_tasks(conn: sqlite3.Connection, download_dir: Path, *, task_id: int 
             if row["cancel_requested"]:
                 conn.execute("DELETE FROM quota_slots WHERE task_id=?", (int(row["id"]),))
                 continue
-            if needs_review(dict(row)) or row["failure_kind"] in {"authentication", "permission", "rate_limited"}:
+            task = dict(row)
+            review = needs_review(task)
+            if row["retained_upload_attempts"] is not None:
+                if row["state"] == "upload_failed_retained":
+                    continue
+                if (not review and row["next_retry_at"] > 0
+                        and row["state"] in {"uploading", "verifying", "finalizing", "waiting_upload"}):
+                    conn.execute("UPDATE tasks SET state='upload_failed_retained' WHERE id=?", (row["id"],))
+                    recovered["waiting_upload"] += 1
+                    continue
+            if (row["state"] == "upload_failed_retained" and row["transfer_mode"] == "local"
+                    and not row["remote_final_path"] and (not review or unfinished_staging_path(task))
+                    and local_copy_complete(task, download_dir)):
+                due = max(time.time(), row["updated_at"] + RETAINED_UPLOAD_DELAYS[0])
+                conn.execute(
+                    """
+                    UPDATE tasks SET retained_upload_attempts=0, next_retry_at=?,
+                        error=?, failure_kind=?, wait_reason='本地文件保留；等待自动补传'
+                    WHERE id=?
+                    """,
+                    (due, None if review else row["error"], None if review else row["failure_kind"], row["id"]),
+                )
+                recovered["waiting_upload"] += 1
+                continue
+            if review or row["failure_kind"] in {"authentication", "permission", "rate_limited"}:
                 # A restart must not retry a MOVE whose result is unknown.
                 recovered["failed"] += 1
                 continue

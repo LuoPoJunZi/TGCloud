@@ -1,5 +1,7 @@
 """Shared persisted states, legal transitions and local-budget membership."""
 
+RETAINED_UPLOAD_DELAYS = (5 * 60, 15 * 60, 30 * 60)
+
 STATE_LABELS = {
     "queued": "在排队",
     "reserved": "已放行，准备下载",
@@ -15,6 +17,8 @@ STATE_LABELS = {
     "confirmed": "云存储官方端已由你确认",
     "download_failed": "下载失败",
     "upload_failed_retained": "上传失败，本地文件已保留",
+    "retained_cleanup_pending": "补传耗尽，正在核对原附件和本地暂存",
+    "upload_failed_released": "上传失败，VPS 暂存已释放",
     "verification_failed_retained": "校验失败，本地文件已保留",
     "cancelled": "已取消",
 }
@@ -22,7 +26,7 @@ STATE_LABELS = {
 LOCAL_STATES = (
     "reserved", "downloading", "downloaded", "waiting_upload", "uploading",
     "verifying", "finalizing", "cleanup_pending", "upload_failed_retained",
-    "verification_failed_retained",
+    "verification_failed_retained", "retained_cleanup_pending",
 )
 GROWING_STATES = ("reserved", "downloading")
 # Resource-window demand excludes terminal history, but local budget accounting
@@ -31,7 +35,7 @@ SCHEDULING_STATES = (
     "queued", "reserved", "downloading", "streaming", "downloaded",
     "waiting_upload", "cleanup_pending", "uploading", "verifying", "finalizing",
 )
-FAILED_STATES = ("download_failed", "upload_failed_retained", "verification_failed_retained")
+FAILED_STATES = ("download_failed", "upload_failed_retained", "verification_failed_retained", "upload_failed_released")
 
 # Persisted state changes must follow one of these edges. Self-transitions are
 # accepted by ``can_transition`` so a retry may refresh fields without first
@@ -48,18 +52,18 @@ LEGAL_TRANSITIONS = {
     },
     "downloaded": {"downloading", "waiting_upload", "queued", "download_failed", "cancelled"},
     "waiting_upload": {
-        "uploading", "finalizing", "cleanup_pending", "queued",
+        "uploading", "finalizing", "cleanup_pending", "retained_cleanup_pending", "queued",
         "upload_failed_retained", "verification_failed_retained", "cancelled",
     },
     "uploading": {
-        "verifying", "finalizing", "cleanup_pending", "waiting_upload", "queued",
+        "verifying", "finalizing", "cleanup_pending", "retained_cleanup_pending", "waiting_upload", "queued",
         "upload_failed_retained", "verification_failed_retained", "cancelled",
     },
     "streaming": {
         "verifying", "finalizing", "cleanup_pending", "queued", "download_failed", "cancelled",
     },
     "verifying": {
-        "uploading", "streaming", "finalizing", "cleanup_pending", "waiting_upload", "queued",
+        "uploading", "streaming", "finalizing", "cleanup_pending", "retained_cleanup_pending", "waiting_upload", "queued",
         "download_failed", "upload_failed_retained", "verification_failed_retained", "cancelled",
     },
     "finalizing": {
@@ -70,7 +74,10 @@ LEGAL_TRANSITIONS = {
         "completed", "waiting_upload", "queued", "verification_failed_retained", "cancelled",
     },
     "download_failed": {"queued", "cancelled"},
-    "upload_failed_retained": {"waiting_upload", "queued", "cancelled"},
+    "upload_failed_retained": {"waiting_upload", "queued", "cancelled", "uploading", "finalizing",
+                               "cleanup_pending", "retained_cleanup_pending", "verification_failed_retained"},
+    "retained_cleanup_pending": {"upload_failed_retained", "upload_failed_released"},
+    "upload_failed_released": {"queued", "cancelled"},
     "verification_failed_retained": {"waiting_upload", "queued", "cancelled"},
     "completed": {"confirmed"},
     "confirmed": set(),

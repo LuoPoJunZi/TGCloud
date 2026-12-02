@@ -59,7 +59,9 @@ class FakeRclone:
         self.files: dict[str, bytes] = {}
         self.removed: list[str] = []
 
-    async def upload(self, local_path: Path, remote_path: str, *, progress=None) -> None:
+    async def upload(self, local_path: Path, remote_path: str, *, progress=None, on_start=None) -> None:
+        if on_start is not None:
+            on_start()
         self.files[remote_path] = local_path.read_bytes()
         if progress:
             progress(local_path.stat().st_size, 1)

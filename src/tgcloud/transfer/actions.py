@@ -145,6 +145,7 @@ async def _cancel_task_command(
         "completed",
         "confirmed",
         "cleanup_pending",
+        "retained_cleanup_pending",
         "cancelled",
     }:
         await event.reply(
@@ -186,6 +187,7 @@ async def _cancel_task_command(
         "completed",
         "confirmed",
         "cleanup_pending",
+        "retained_cleanup_pending",
         "cancelled",
     }:
         await event.reply(

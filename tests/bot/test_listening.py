@@ -415,7 +415,7 @@ class StoreTests(unittest.TestCase):
         self.db = TaskDB(self.root / "tasks.db")
         self.addCleanup(self.db.close)
         self.assertEqual(self.db.get(task["id"])["file_name"], "retained.mp4")
-        self.assertEqual(self.db._conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(self.db._conn.execute("PRAGMA user_version").fetchone()[0], 4)
         names = {row[0] for row in self.db._conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         self.assertLessEqual(expected, names)
 
@@ -441,7 +441,7 @@ class StoreTests(unittest.TestCase):
             chat_id=1, message_id=1, sender_id=1, file_name="old.mp4", file_size=100
         )[0]
         self.assertEqual(task["read_identity"], "bot")
-        self.assertEqual(self.db._conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(self.db._conn.execute("PRAGMA user_version").fetchone()[0], 4)
         self.db.close()
         self.db = TaskDB(self.root / "tasks.db")
         self.addCleanup(self.db.close)
@@ -604,12 +604,13 @@ class StoreTests(unittest.TestCase):
         self.db._conn.execute("PRAGMA user_version=2")
         self.db._conn.execute("ALTER TABLE tasks DROP COLUMN read_identity")
         self.db._conn.execute("ALTER TABLE tasks DROP COLUMN source_id")
+        self.db._conn.execute("ALTER TABLE tasks DROP COLUMN retained_upload_attempts")
         self.db.close()
         self.db = TaskDB(self.root / "tasks.db")
         self.addCleanup(self.db.close)
         self.assertEqual(self.db.get(1)["file_name"], "历史任务.mp4")
         self.assertEqual(self.db.get(1)["read_identity"], "bot")
-        self.assertEqual(self.db._conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(self.db._conn.execute("PRAGMA user_version").fetchone()[0], 4)
 
 
 class ListenerTests(unittest.IsolatedAsyncioTestCase):

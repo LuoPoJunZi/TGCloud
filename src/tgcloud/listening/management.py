@@ -149,7 +149,7 @@ def failed_page(owner, actor, source_id, before=0):
     with owner.db._lock:
         return [dict(row) for row in repo.c.execute(
             "SELECT * FROM tasks WHERE sender_id=? AND source_id=? AND read_identity!='bot' "
-            "AND state IN ('download_failed','upload_failed_retained','verification_failed_retained') "
+            "AND state IN ('download_failed','upload_failed_retained','verification_failed_retained','upload_failed_released') "
             "AND (?=0 OR id<?) ORDER BY id DESC LIMIT 6", (actor, source_id, before, before))]
 
 

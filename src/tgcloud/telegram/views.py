@@ -89,6 +89,7 @@ class TaskViews:
             "个人配额：/quota\n"
             "进度跟踪：/watch <编号>\n"
             "失败重试：/retry <编号|all>\n"
+            "失效清理：/retry clean（需确认）\n"
             "重新转存：/restart <编号>（已取消任务，需确认）\n"
             "冲突恢复：/recover <编号>（保留原文件，换名重传，需确认）\n"
             "任务搜索：/search <文件名>；/tasks <状态> [最后编号]\n"
