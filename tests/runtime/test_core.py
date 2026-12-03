@@ -171,13 +171,13 @@ class VpsResourceRecommendationTests(unittest.TestCase):
                 "/opt/tgcloud-backups",
             )
 
-    def test_small_vps_prefers_stream_first_with_lower_disk_reserve(self) -> None:
+    def test_small_vps_prefers_balanced_with_lower_disk_reserve(self) -> None:
         advice = recommend_storage(
             sample_vps_resources(total_gb=39, available_gb=30, memory_gb=2.4),
             managed_clouddrive=True,
         )
         self.assertEqual(advice.performance_profile, "保守")
-        self.assertEqual(advice.preferred_key, "stream_first")
+        self.assertEqual(advice.preferred_key, "balanced")
         self.assertEqual(
             (advice.stream_first.budget_gb, advice.stream_first.reserve_gb),
             (6, 3),
