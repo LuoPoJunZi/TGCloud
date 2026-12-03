@@ -15,20 +15,33 @@ func TestInstallerStorageRecommendsNewBudgetsAndPreservesExistingUpgrade(t *test
 		t.Fatal(err)
 	}
 	small := value.(Advice)
-	if small.Preferred == nil || *small.Preferred != "stream_first" || small.StreamFirst.Budget != 7 ||
+	if small.Preferred == nil || *small.Preferred != "balanced" || small.StreamFirst.Budget != 7 ||
 		small.Balanced.Budget != 30 || small.StreamFirst.Reserve != 3 {
 		t.Fatalf("39GiB recommendation: %#v", small)
 	}
 
-	request.Resources.Total, request.Resources.Available = 12*GiB, 10*GiB
-	value, err = Decide("recommend", request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lowDisk := value.(Advice)
-	if lowDisk.Preferred == nil || *lowDisk.Preferred != "balanced" ||
-		lowDisk.Balanced.Budget != 4 || lowDisk.Balanced.Reserve != 3 || lowDisk.Balanced.Required != 10 {
-		t.Fatalf("10 GiB free recommendation: %#v", lowDisk)
+	for _, test := range []struct {
+		free, balanced, stream uint64
+		preferred              string
+	}{
+		{8, 2, 2, "stream_first"},
+		{10, 4, 2, "balanced"},
+		{15, 9, 2, "balanced"},
+		{18, 12, 3, "balanced"},
+	} {
+		request.Resources.CPU, request.Resources.MemoryTotal, request.Resources.MemoryAvailable = 1, GiB, GiB/2
+		request.Resources.Total, request.Resources.Available = 20*GiB, test.free*GiB
+		request.Resources.DockerTotal, request.Resources.DockerAvailable = 20*GiB, test.free*GiB
+		value, err := Decide("recommend", request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lowDisk := value.(Advice)
+		if lowDisk.Preferred == nil || *lowDisk.Preferred != test.preferred ||
+			lowDisk.Balanced.Budget != test.balanced || lowDisk.StreamFirst.Budget != test.stream ||
+			lowDisk.Balanced.Reserve != 3 || lowDisk.Balanced.Required != float64(test.free) {
+			t.Fatalf("%d GiB free recommendation: %#v", test.free, lowDisk)
+		}
 	}
 
 	r.Total, r.Available = 200*GiB, 180*GiB

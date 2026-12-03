@@ -537,11 +537,7 @@ def recommend_storage(
         balanced = replace(balanced, safe=False, reason=blocker)
         stream_first = replace(stream_first, safe=False, reason=blocker)
     profile = _performance_profile(resources)
-    prefer_stream = stream_first.budget_gb == balanced.budget_gb or (
-        stream_first.budget_gb > minimum_budget
-        and (profile == "保守" or total_gb < 50 or available_gb < 40 or balanced.budget_gb < 12)
-    )
-    if stream_first.safe and prefer_stream:
+    if stream_first.safe and stream_first.budget_gb == balanced.budget_gb:
         preferred_key = stream_first.key
     elif balanced.safe:
         preferred_key = balanced.key

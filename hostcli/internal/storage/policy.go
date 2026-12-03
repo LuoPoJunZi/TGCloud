@@ -192,7 +192,6 @@ func storagePerformance(r Resources) string {
 }
 
 func recommendInstallStorage(r Resources, available, occupied float64, blocker string) Advice {
-	total := float64(r.Total) / GiB
 	pool := max(0, available-SmallDiskReserveGiB-installHeadroomGiB)
 	makePlan := func(key, label string, rawBudget float64) Plan {
 		budget := max(math.Ceil(occupied), math.Floor(rawBudget))
@@ -215,11 +214,8 @@ func recommendInstallStorage(r Resources, available, occupied float64, blocker s
 		StreamFirst: makePlan("stream_first", "流式优先", max(SmallDiskBudgetGiB, pool*.25)),
 		Balanced:    makePlan("balanced", "均衡模式", pool),
 	}
-	preferStream := result.StreamFirst.Budget == result.Balanced.Budget ||
-		(result.StreamFirst.Budget > SmallDiskBudgetGiB &&
-			(result.Profile == "保守" || total < 50 || available < 40 || result.Balanced.Budget < 12))
 	switch {
-	case result.StreamFirst.Safe && preferStream:
+	case result.StreamFirst.Safe && result.StreamFirst.Budget == result.Balanced.Budget:
 		result.Preferred = &result.StreamFirst.Key
 	case result.Balanced.Safe:
 		result.Preferred = &result.Balanced.Key

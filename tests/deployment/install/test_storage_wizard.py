@@ -58,15 +58,16 @@ class StorageWizardTests(unittest.TestCase):
         with patch.object(tgdep_preflight, "probe_resources", return_value=sample):
             return tgdep_preflight.choose_storage(self.instance, Mock(), self.log, self.ui)
 
-    def test_small_disk_default_matches_existing_recommendation(self):
-        sample = resources()
-        for product in PRODUCTS.values():
-            with self.subTest(edition=product.key):
-                self.instance = tgdep_instances.Instance(product, Path(product.install_dir), False)
-                expected = recommend_storage(sample, **tgdep_preflight.storage_options(product)).preferred
-                self.assertEqual(self.choose(sample), (str(expected.budget_gb), str(expected.reserve_gb)))
-                self.assertEqual(self.ui.ask.call_args.kwargs["default"], "1")
-        self.assertIn("（推荐）", "\n".join(self.messages))
+    def test_low_resource_default_budget_scales_with_free_space(self):
+        for free, budget, option in ((8, 2, "1"), (10, 4, "2"), (15, 9, "2"), (18, 12, "2")):
+            with self.subTest(free=free):
+                sample = resources(
+                    cpu_cores=1, memory_total_bytes=GIB, memory_available_bytes=GIB // 2,
+                    storage_total_bytes=20 * GIB, storage_available_bytes=free * GIB,
+                    docker_storage_total_bytes=20 * GIB, docker_storage_available_bytes=free * GIB,
+                )
+                self.assertEqual(self.choose(sample), (str(budget), "3"))
+                self.assertEqual(self.ui.ask.call_args.kwargs["default"], option)
 
     def test_default_stream_first_accepts_eight_gib_and_rejects_less(self):
         sample = resources(cpu_cores=1, memory_total_bytes=GIB, memory_available_bytes=GIB // 2,
@@ -100,13 +101,13 @@ class StorageWizardTests(unittest.TestCase):
             storage_available_bytes=90 * GIB), **tgdep_preflight.storage_options(self.product))
         self.assertEqual((less_free.stream_first.budget_gb, less_free.balanced.budget_gb), (21, 84))
 
-    def test_cpu_or_live_memory_pressure_changes_default_to_stream_first(self):
+    def test_cpu_or_live_memory_pressure_keeps_balanced_default(self):
         large = resources(storage_total_bytes=200 * GIB, storage_available_bytes=180 * GIB)
         self.assertEqual(self.choose(large), ("174", "3"))
         for sample in (replace(large, cpu_cores=1), replace(large, memory_available_bytes=GIB // 2)):
             with self.subTest(sample=sample):
-                self.assertEqual(self.choose(sample), ("43", "3"))
-                self.assertEqual(self.ui.ask.call_args.kwargs["default"], "1")
+                self.assertEqual(self.choose(sample), ("174", "3"))
+                self.assertEqual(self.ui.ask.call_args.kwargs["default"], "2")
 
     def test_manual_entry_defaults_use_actual_recommendation(self):
         self.ui.ask.side_effect = lambda prompt, **kwargs: "3" if prompt == "存储方案" else kwargs["default"]
