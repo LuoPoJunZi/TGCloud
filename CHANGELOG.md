@@ -1,5 +1,11 @@
 # TGCloud 更新记录
 
+## TGCloud v0.2.0
+
+- 独立 Docker Compose 首次部署可在管理向导启动网关并配置 HTTPS。HTTPS 通过后，使用域名打开 CloudDrive2、挂载网盘并配置专用 WebDAV 账号，再回到向导确认启动 Bot。
+- 80 和 443 均由符合条件的 host 网络 Docker Nginx 持有时，可在首次部署向导确认复用。TGCloud 只添加当前域名的站点并平滑重载，保留原站点和证书。
+- HTTPS 验收失败时回滚本次站点变更，Bot 保持待启动，可从管理菜单继续首次部署。
+
 ## TGCloud v0.1.9
 
 - 公网和内网一键新装默认推荐均衡档，两档预算相同时推荐流式优先。Go 和 Python 回退采用相同规则，仍可手动选择。
