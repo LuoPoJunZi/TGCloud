@@ -409,24 +409,31 @@ class ExternalEntry:
             cert["loaded"] = self.disk_fingerprint(cert)
             cert["pending_load"] = False
 
+    def schedule_content(self) -> bytes:
+        return CRON_CONTENT.encode()
+
+    def prepare_schedule(self):
+        from tgcloud.deployment import runtime
+        with runtime.lifecycle_lock():
+            runtime.install()
+
     def schedule_healthy(self):
-        return (read(CRON) == CRON_CONTENT.encode() and any(
+        return (read(CRON) == self.schedule_content() and any(
             self.docker.command(["systemctl", "is-active", service], optional=True).strip() == "active"
             for service in ("cron", "crond")))
 
     def install_schedule(self, state):
         self._schedule_before = read(CRON)
         active = any(self.entry["certificates"][name]["owner"] == "tgcloud" for name in certificate_domains(state))
-        if CRON.exists() and read(CRON) != CRON_CONTENT.encode():
+        content = self.schedule_content()
+        if self._schedule_before not in {None, content}:
             raise ValueError("同名续期调度文件归属或内容不符，拒绝覆盖。")
         if active:
-            from tgcloud.deployment import runtime
-            with runtime.lifecycle_lock():
-                runtime.install()
+            self.prepare_schedule()
             if not any(self.docker.command(["systemctl", "is-active", service], optional=True).strip() == "active"
                        for service in ("cron", "crond")):
                 raise ValueError("未确认活动 cron/crond 服务，未建立自动续期闭环；请先启用系统调度再重试。")
-            atomic(CRON, CRON_CONTENT.encode(), mode=0o644)
+            atomic(CRON, content, mode=0o644)
         elif CRON.exists():
             CRON.unlink()
 
@@ -436,7 +443,7 @@ class ExternalEntry:
         current = read(CRON)
         if current == self._schedule_before:
             return
-        if current not in {None, CRON_CONTENT.encode()}:
+        if current not in {None, self.schedule_content()}:
             raise ValueError("续期任务被并发修改，不覆盖。")
         if self._schedule_before is None:
             CRON.unlink(missing_ok=True)

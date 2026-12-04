@@ -48,6 +48,8 @@ class ComposeManagement(Management):
         self.exit_after_upgrade = True
 
     def discover(self):
+        from tgcloud.compose.lifecycle import JOURNAL
+
         containers = self.core.validate(loopback=False, require_running=False, allow_missing=True)
         bot = containers.get(self.product.bot_container, {})
         gateway = containers.get(self.product.storage_container, {})
@@ -55,6 +57,12 @@ class ComposeManagement(Management):
                                   bool(bot.get("running")), gateway.get("image", ""), dict(self.core.config),
                                   owned_file(self.root / ".env", private=True))
         item.deployment_mode = "compose"
+        data = self.root / "data"
+        item.bot_pending_start = (
+            not item.running and (not bot or bot.get("status") == "created")
+            and not os.path.lexists(self.root / JOURNAL)
+            and data.is_dir() and not data.is_symlink() and not any(data.iterdir())
+        )
         item.container_ids = tuple(containers.get(name, {}).get("id") for name in
                                    (self.product.bot_container, self.product.storage_container))
         self.project = next(((container.get("labels") or {}).get("com.docker.compose.project")
@@ -148,8 +156,19 @@ class ComposeManagement(Management):
         from tgcloud.compose.maintenance import resources
         return resources(self, instance)
 
+    def first_https_plan(self, instance):
+        if not instance.bot_pending_start:
+            return None
+        plan = access.read_access(self.root, self.product.key)
+        return plan if plan and plan["mode"] == "managed" else None
+
     def upgrade(self, instance):
-        from tgcloud.compose.lifecycle import upgrade
+        from tgcloud.compose.lifecycle import start_initial, upgrade
+
+        plan = self.first_https_plan(instance)
+        self.exit_after_upgrade = plan is None
+        if plan is not None:
+            return start_initial(self, self.discover(), plan=plan)
         return upgrade(self, instance)
 
     def remove(self, instance):
@@ -186,6 +205,7 @@ def initialize(root, session, log, ui):
     if result.returncode:
         raise ValueError("Compose 初始化未完成；保留现有文件，请核对")
     log("初始化完成；请先在网关后台挂载存储并配置专用 WebDAV 账号。")
+    return True
 
 
 def main(argv=None, *, session=None, ui=None, log=None):
@@ -213,9 +233,13 @@ def main(argv=None, *, session=None, ui=None, log=None):
         else:
             runtime.metadata(root)
         verify_tools(root)
-        initialize(root, session, log, ui)
+        initialized = initialize(root, session, log, ui)
         manager = ComposeManagement(root, session, log, ui)
         if args.action == "manage":
+            if initialized:
+                instance = manager.discover()
+                if manager.first_https_plan(instance) is not None:
+                    manager.dispatch_action("upgrade", instance)
             return manager.run()
         instance = manager.discover()
         if args.action == "check":

@@ -1,6 +1,8 @@
 # TGCloud Docker Compose 部署
 
-按“检查环境 → 下载部署包 → 初始化配置 → 挂载云存储 → 启动 Bot → 测试转存”的顺序操作。此教程只部署 CloudDrive2，适用于首次安装的独立 Compose 实例。
+按“检查环境 → 下载部署包 → 初始化配置 → 启动网关 → 挂载云存储 → 启动 Bot → 测试转存”的顺序操作。选择自动 HTTPS 时，可在网关启动后从向导直接开通管理域名。此教程适用于首次安装的独立 Compose 实例。
+
+下文的自动 HTTPS 首次部署步骤适用于包含新向导的部署包。使用 v0.1.9 已发布的部署包时，请参阅[该版本的教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.1.9/docs/compose-guide.md)。
 
 ## 1. 准备主机与凭据
 
@@ -87,7 +89,7 @@ sudo docker compose build --pull tgcloud-clouddrive2-bot setup
 sudo docker compose run --rm --no-deps --pull never setup
 ```
 
-`setup` 会逐项询问 Telegram 凭据、WebDAV 专用用户、保存子目录、暂存预算和访问方案。WebDAV 密码可回车自动生成；在私有终端记录它，稍后在 CloudDrive2 中填写。首次建议保持管理页回环地址 `127.0.0.1`，通过 SSH 隧道访问。
+`setup` 会逐项询问 Telegram 凭据、WebDAV 专用用户、保存子目录、暂存预算和访问方案。WebDAV 密码可回车自动生成；在私有终端记录它，稍后在 CloudDrive2 中填写。要通过域名完成首次后台设置，请选择「2. 自动配置 HTTPS」，填入已指向这台服务器的域名和可选的证书邮箱。
 
 核对计划并确认后，生成 `.env`、`tgcloud-compose.json` 和访问方案。`.env` 归 root 所有、权限为 600。再次运行 `setup` 会校验并保留配置，不重新生成密码；初始化成功不代表 Telegram 登录或网盘写入已通过。
 
@@ -98,6 +100,20 @@ sudo docker compose run --rm --no-deps --pull never setup python -m tgcloud.comp
 ```
 
 ## 4. 启动并配置 CloudDrive2
+
+### 自动 HTTPS
+
+1. 确认初始化后，在「启动当前 Compose 网关并继续配置 HTTPS？」处输入 `y`。向导会启动网关，并创建保持待启动状态的 Bot 容器供实例归属校验。
+2. 向导使用刚保存的域名和邮箱核对 DNS 及 80／443 端口。端口空闲时，确认后由 TGCloud 的共享 Nginx 和 Certbot 配置 HTTPS。
+   - 若 80 和 443 均由符合条件的 Docker Nginx 持有，选择「1. 复用已有代理」，选中容器并确认。该容器需使用 host 网络、能访问宿主机回环网关，并有可写且持久化的站点目录。
+   - 向导仅为当前域名添加站点，检查配置后平滑重载。已有匹配证书可直接使用，续期仍由原工具负责。需要签发时，向导通过现有 Nginx 执行 Let's Encrypt HTTP-01 验证，并为新证书配置宿主续期任务（需运行 cron）。
+   - 使用云厂商公网 NAT 时，按向导提示核对控制台上的公网 IPv4。HTTP-01 首次签发需允许公网访问 80，使用 Cloudflare 时先设为「仅 DNS」。
+3. 看到管理网址后，在浏览器打开 `https://你的域名`。登录 CloudDrive2，挂载云盘并创建与初始化一致的专用 WebDAV 用户及密码。授予 Bot 目标目录的写入权限。
+4. 回到向导，在「已在后台完成挂载和专用账号配置，现在启动 Bot？」处输入 `y`，再按第 5 节验收。
+
+暂缓或配置失败时，回到主菜单的 **5. 实例维护备份 → 1. 实例安装升级** 继续首次部署。已核验的同域名入口会直接复用，HTTPS 通过前 Bot 保持待启动。若端口由不符合条件的服务占用，或者域名与现有站点冲突，向导会停止。桥接网络 Nginx、面板管理的代理和未能确认归属的服务可按原代理方案接入。[网络指南](network-guide.md)
+
+### 本机、可信内网或已有反向代理
 
 ```bash
 sudo docker compose up -d clouddrive2
@@ -118,13 +134,13 @@ Bot 使用容器内部地址 `http://tgcloud-clouddrive2:19798/dav`，不要将�
 
 ## 5. 启动 Bot 并测试转存
 
-CloudDrive2 挂载和 WebDAV 用户准备完成后，再执行：
+在首次部署向导中确认启动 Bot 后，可直接进入下面的验收菜单。采用分步命令部署时，待 CloudDrive2 挂载和 WebDAV 用户准备完成后，再执行：
 
 ```bash
 sudo docker compose up -d --no-build --pull never tgcloud-clouddrive2-bot
 ```
 
-然后运行 `sudo bash manage.sh`，在“4. 健康检查诊断”中执行“1. 业务就绪检查”和“2. 远端写入验收”。在自己的 Bot 私聊中发送一个小文件，用 `/queue` 或 `/tasks` 查看任务，再到云盘官方客户端核对。通过后再提交大文件或启用监听。
+回到管理菜单，在“4. 健康检查诊断”中执行“1. 业务就绪检查”和“2. 远端写入验收”。在自己的 Bot 私聊中发送一个小文件，用 `/queue` 或 `/tasks` 查看任务，再到云盘官方客户端核对。通过后再提交大文件或启用监听。
 
 `setup` 是运行后退出的配置工具，不挂载 Docker socket，也不启动 Bot；不需要让它一直运行。同一个 Bot Token 只运行一个 Bot 实例。
 

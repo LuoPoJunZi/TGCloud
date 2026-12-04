@@ -15,8 +15,8 @@ from pathlib import Path
 
 from tgcloud.cli.management import choose
 from tgcloud.cli.presentation import numbered_menu
-from tgcloud.compose import releases, runtime
-from tgcloud.compose.https import atomic_private, owned_file
+from tgcloud.compose import access, releases, runtime
+from tgcloud.compose.https import atomic_private, configure_managed, owned_file
 from tgcloud.deployment.host import edition_lock
 from tgcloud.deployment.lifecycle import backup
 from tgcloud.deployment.releases import version_tuple
@@ -87,24 +87,68 @@ def wait_for_bot(manager, version):
     raise RuntimeError("新 Bot 基础检查尚未通过；不标记升级成功")
 
 
-def start_initial(manager, instance):
-    manager.log("将先启动当前网关。请在管理页挂载存储并创建专用 WebDAV 账号，再启动 Bot。")
-    if not manager.ui.confirm("启动当前 Compose 网关？不重新初始化配置"):
+def first_start_https(manager, instance, plan):
+    with runtime.operation_lock(manager.root):
+        manager.recheck(instance)
+        if access.read_access(manager.root, manager.product.key) != plan:
+            raise ValueError("管理入口方案已变化，请重新进入首次部署")
+        proxy = manager.proxy()
+        report = proxy.inspect_status()
+        if report.state == "healthy" and report.domain == plan["domain"]:
+            manager.log("已核验现有 HTTPS 入口。")
+            return True
+        report = configure_managed(manager.core, proxy, manager.ui, plan, first_setup=True)
+        return report is not None and report.state == "healthy" and report.domain == plan["domain"]
+
+
+def start_initial(manager, instance, *, plan=None):
+    prompt = "启动当前 Compose 网关？不重新初始化配置"
+    if plan is not None:
+        if not instance.bot_pending_start:
+            raise ValueError("Bot 已完成首次启动，请返回主菜单查看状态")
+        manager.log("首次部署将启动网关并配置 https://" + plan["domain"] + "。\n"
+                    "完成云存储挂载和 WebDAV 配置后，再确认启动 Bot。")
+        prompt = "启动当前 Compose 网关并继续配置 HTTPS？"
+    else:
+        manager.log("将先启动当前网关。请在管理页挂载存储并创建专用 WebDAV 账号，再启动 Bot。")
+    if not manager.ui.confirm(prompt):
         return
-    with edition_lock(Path("/opt/tgcloud-cli-locks") / (manager.product.key + ".lock")):
+    lock_path = Path("/opt/tgcloud-cli-locks") / (manager.product.key + ".lock")
+    with edition_lock(lock_path):
         manager.recheck(instance)
         manager.checked_run(manager.compose_command("up", "-d", manager.product.key), timeout=180)
+        if plan is not None and instance.container_ids[0] is None:
+            manager.checked_run(manager.compose_command(
+                "create", "--no-build", "--pull", "never", "--no-recreate", manager.product.bot_service,
+            ), timeout=180)
     manager.log("网关已启动。管理端口：" + str(manager.product.management_port))
+    prepared = None
+    if plan is not None:
+        prepared = manager.discover()
+        if not prepared.bot_pending_start:
+            raise ValueError("Bot 状态已变化，请返回主菜单查看状态")
+        retry = "Bot 仍待启动。可从「5. 实例维护备份 → 1. 实例安装升级」继续首次部署。"
+        try:
+            ready = first_start_https(manager, prepared, plan)
+        except (ValueError, RuntimeError, OSError):
+            manager.log("HTTPS 配置未完成。" + retry)
+            raise
+        if not ready:
+            manager.log("HTTPS 配置未完成。" + retry)
+            return
+        manager.log("请打开 https://" + plan["domain"] + "，挂载云存储并配置专用 WebDAV 账号。")
     if manager.ui.confirm("已在后台完成挂载和专用账号配置，现在启动 Bot？"):
-        current = manager.discover()
-        with edition_lock(Path("/opt/tgcloud-cli-locks") / (manager.product.key + ".lock")):
-            manager.recheck(current)
+        current = prepared if prepared is not None else manager.discover()
+        with edition_lock(lock_path):
+            checked = manager.recheck(current)
+            if plan is not None and not checked.bot_pending_start:
+                raise ValueError("Bot 状态已变化，请返回主菜单查看状态")
             manager.checked_run(manager.compose_command("up", "-d", "--no-build", "--pull", "never", manager.product.bot_service), timeout=180)
         manager.log("Bot 已启动；请查看业务就绪、WebDAV 验收并实际转存一个小文件。")
 
 
 def upgrade(manager, instance):
-    if instance.container_ids[0] is None:
+    if instance.container_ids[0] is None or getattr(instance, "bot_pending_start", False):
         return start_initial(manager, instance)
     marker = manager.root / JOURNAL
     if marker.exists() or marker.is_symlink():

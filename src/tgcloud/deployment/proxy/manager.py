@@ -845,8 +845,8 @@ if path.exists() or path.is_symlink():
     def maintenance(self, action: str, *, archive: str = "") -> str:
         adapter = self.external_entry()
         if adapter:
-            if action == "renew_dry_run":
-                return adapter.maintain(dry_run=True)
+            if action in {"renew", "renew_dry_run"}:
+                return adapter.maintain(dry_run=action == "renew_dry_run")
             with self.session.hold_lock(proxy_lock_command(), sudo=self.use_sudo):
                 if action == "backup":
                     return "外部入口私密元数据／专属站点备份：" + str(adapter.backup(self.read_state())) + "；证书仍保留在原挂载中，不复制其他项目私钥。"

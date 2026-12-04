@@ -9,16 +9,22 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from tests.deployment.proxy.test_external_proxy import entry as external_nginx_entry
 from tests.fixtures import ROOT
 from tests.fixtures.compose import write_candidate
 from tests.fixtures.compose_https import ComposeHttpsFixture
-from tgcloud.compose import https, lifecycle, maintenance, management, releases
+from tgcloud.compose import access, https, lifecycle, maintenance, management, releases
 from tgcloud.compose.webdav import ComposeWebDAV
 from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.proxy import external_entry
+from tgcloud.deployment.proxy import manager as proxy_manager
+from tgcloud.deployment.proxy.docker_nginx import DockerNginx
+from tgcloud.deployment.proxy.state import ProxyEnvironment, ProxyReport
 from tgcloud.persistence.control import handle
 
 
@@ -92,6 +98,13 @@ class ManagementTests(unittest.TestCase):
         self.assertIn("--project-name test", command)
         self.assertIn("--project-directory", command)
         self.assertNotIn(" down", command)
+        self.fixture.containers[manager.product.bot_container]["status"] = "created"
+        (manager.root / "data" / "existing-state").write_text("synthetic")
+        with patch.object(lifecycle, "upgrade") as upgrade:
+            instance = manager.discover()
+            self.assertFalse(instance.bot_pending_start)
+            manager.upgrade(instance)
+        upgrade.assert_called_once_with(manager, instance)
 
     def test_control_pause_uses_authorized_endpoint_without_stopping_gateway(self):
         manager = self.manager()
@@ -105,6 +118,190 @@ class ManagementTests(unittest.TestCase):
             self.assertTrue(manager.control(found))
         self.assertEqual(request.call_args.args[2], "queue-pause")
         self.assertFalse(any("docker stop" in value for value in self.fixture.commands))
+
+    def test_managed_first_setup_resumes_after_port_conflict_and_waits_to_start_bot(self):
+        manager = self.manager()
+        manager.discover()
+        product = manager.product
+        gateway = self.fixture.containers.pop(product.storage_container)
+        bot = self.fixture.containers.pop(product.bot_container)
+        proxy = manager.proxy()
+        plan = {"format": 1, "owner": access.OWNER, "edition": product.key,
+                "mode": "managed", "domain": "panel.example.com", "email": ""}
+        blocked = ProxyEnvironment("OK", "OK", "FOREIGN", "FOREIGN",
+                                   ("192.0.2.50",), (), ("192.0.2.50",))
+        ready = ProxyReport(plan["domain"], "healthy", "HTTPS ready", ())
+        not_configured = ProxyReport("", "not_configured", "", ())
+        events = []
+
+        def docker(command, **_):
+            if command.endswith("up -d " + product.key):
+                self.fixture.containers[product.storage_container] = gateway
+                events.append("gateway")
+            elif " create " in command and command.endswith(product.bot_service):
+                bot["status"] = "created"
+                self.fixture.containers[product.bot_container] = bot
+                events.append("create_bot")
+            elif command.endswith("up -d --no-build --pull never " + product.bot_service):
+                bot.update(status="running", running=True)
+                events.append("start_bot")
+            else:
+                self.fail(command)
+
+        def confirm(prompt):
+            if "现在启动 Bot" in prompt:
+                self.assertFalse(bot["running"])
+                self.assertIn("请打开 https://panel.example.com", "\n".join(self.fixture.messages))
+                events.append("confirm_bot")
+                return events.count("confirm_bot") == 2
+            return True
+
+        def issue(domain, email):
+            self.assertEqual((domain, email), ("panel.example.com", ""))
+            self.assertEqual(bot["status"], "created")
+            events.append("issue_certificate")
+            return ready
+
+        manager.ui.confirm.side_effect = confirm
+        manager.ui.ask.return_value = "0"
+        saved_config = (manager.root / ".env").read_bytes()
+        with (
+            patch.object(management.preflight, "validate_host"),
+            patch.object(management.architecture, "check_environment"),
+            patch.object(releases, "verify_tools"),
+            patch.object(management, "initialize", return_value=True),
+            patch.object(management, "ComposeManagement", return_value=manager),
+            patch.object(access, "read_access", return_value=plan),
+            patch.object(lifecycle, "edition_lock", return_value=nullcontext()),
+            patch.object(lifecycle.runtime, "operation_lock", return_value=nullcontext()),
+            patch.object(manager, "checked_run", side_effect=docker),
+            patch.object(manager, "proxy", return_value=proxy),
+            patch.object(proxy, "inspect_status", side_effect=[not_configured, not_configured, ready]),
+            patch.object(proxy, "probe", side_effect=[blocked, replace(blocked, port_80="FREE", port_443="FREE")]),
+            patch.object(DockerNginx, "candidates", return_value=[]),
+            patch.object(proxy, "configure", side_effect=issue) as certificate,
+        ):
+            self.assertEqual(management.main(["--root", str(manager.root)], session=manager.session,
+                                             ui=manager.ui, log=manager.log), 0)
+            self.assertEqual(events, ["gateway", "create_bot"])
+            self.assertIn("端口 80/443 已被非 TGCloud 服务占用", "\n".join(self.fixture.messages))
+            self.assertTrue(manager.discover().bot_pending_start)
+            certificate.assert_not_called()
+            self.assertIsNone(manager.dispatch_action("upgrade", manager.discover()))
+            self.assertEqual(events[-3:], ["gateway", "issue_certificate", "confirm_bot"])
+            self.assertFalse(bot["running"])
+            self.assertIsNone(manager.dispatch_action("upgrade", manager.discover()))
+        self.assertEqual(events[-3:], ["gateway", "confirm_bot", "start_bot"])
+        certificate.assert_called_once_with("panel.example.com", "")
+        self.assertEqual(events.count("create_bot"), 1)
+        self.assertEqual((manager.root / ".env").read_bytes(), saved_config)
+        self.assertTrue(manager.discover().running)
+
+    def test_first_setup_reuses_existing_nginx_and_keeps_bot_stopped_until_https_passes(self):
+        manager = self.manager()
+        product = manager.product
+        bot = self.fixture.containers[product.bot_container]
+        bot.update(status="created", running=False)
+        domain = "panel.example.com"
+        plan = {"format": 1, "owner": access.OWNER, "edition": product.key,
+                "mode": "managed", "domain": domain, "email": ""}
+        state_file = self.fixture.proxy / "state/domains.json"
+        cron = self.fixture.directory / "renewal-cron"
+        sites = self.fixture.directory / "sites"
+        sites.mkdir()
+        old_site = sites / "existing.conf"
+        old_site.write_text("server { server_name existing.example.com; }", encoding="utf-8")
+        old_cert = self.fixture.directory / "existing.pem"
+        old_cert.write_bytes(b"existing certificate")
+        site = sites / "tgcloud-clouddrive2.conf"
+        config_before = (manager.root / ".env").read_bytes()
+        initialized = https.ComposeExternalEntry.__init__
+        owner = {"name": "edge", "kind": "external_docker", "network": "host", "reason": ""}
+        published = []
+        events = []
+
+        def adapter_at_fixture(adapter, *args):
+            initialized(adapter, *args)
+            adapter.directory = sites
+            adapter.assets = sites / "tgcloud-assets"
+
+        def probe(_proxy, command, **_):
+            if command.startswith("test -f "):
+                return int(not state_file.is_file()), ""
+            return 0, "\n".join("TGCLOUD_PROXY_" + marker for marker in (
+                "CORE=OK", "DOCKER=OK", "PORT_80=FOREIGN", "PORT_443=FOREIGN",
+                "DNS_A=192.0.2.50", "LOCAL_IPS=192.0.2.50"))
+
+        def commit(_proxy, state):
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+
+        def reload(_):
+            published.append(site.read_text(encoding="utf-8") if site.exists() else "")
+            self.assertTrue(old_site.exists())
+            self.assertEqual(old_cert.read_bytes(), b"existing certificate")
+
+        def route(_domain):
+            if not events:
+                events.append("unhealthy")
+                raise ValueError("TLS 自检失败")
+            events.append("healthy")
+
+        def docker(command, **_):
+            if command.endswith("up -d --no-build --pull never " + product.bot_service):
+                bot.update(status="running", running=True)
+                events.append("start_bot")
+            else:
+                self.assertTrue(command.endswith("up -d " + product.key), command)
+
+        def confirm(prompt):
+            if "现在启动 Bot" in prompt:
+                self.assertEqual(events[-1], "healthy")
+                self.assertIn("请打开 https://" + domain, "\n".join(self.fixture.messages))
+                events.append("confirm_bot")
+            return True
+
+        manager.ui.ask.return_value = "1"
+        manager.ui.confirm.side_effect = confirm
+        external_command = Mock(return_value="active")
+        certbot = Mock()
+        with (
+            patch.object(access, "read_access", return_value=plan),
+            patch.object(lifecycle, "edition_lock", return_value=nullcontext()),
+            patch.object(lifecycle.runtime, "operation_lock", return_value=nullcontext()),
+            patch.object(manager, "checked_run", side_effect=docker),
+            patch.object(proxy_manager, "PROXY_ROOT", str(self.fixture.proxy)),
+            patch.object(proxy_manager.DomainProxyManager, "_commit_state", commit),
+            patch.object(https, "atomic_private", side_effect=lambda path, value: path.write_text(json.dumps(value))),
+            patch.object(https.ComposeProxyManager, "_run", probe),
+            patch.object(https.ComposeExternalEntry, "__init__", adapter_at_fixture),
+            patch.object(external_entry, "CRON", cron),
+            patch.multiple(external_entry.ExternalEntry, setup_assets=Mock(), verify_webroot=Mock(),
+                           obtain=Mock(), certbot=certbot, certificate_valid=Mock(return_value=True),
+                           disk_fingerprint=Mock(return_value="a" * 64), check_route=Mock(side_effect=route)),
+            patch.multiple(DockerNginx, candidates=Mock(return_value=[owner]),
+                           plan=Mock(side_effect=lambda *_: external_nginx_entry()),
+                           revalidate=Mock(side_effect=lambda *_a, **_kw: ({}, external_nginx_entry())),
+                           check_ports=Mock(), config=Mock(return_value={}), syntax=Mock(), reload=Mock(side_effect=reload),
+                           command=external_command),
+        ):
+            manager.dispatch_action("upgrade", manager.discover())
+            self.assertEqual(events, ["unhealthy"], "\n".join(self.fixture.messages))
+            self.assertFalse(site.exists())
+            self.assertFalse(cron.exists())
+            self.assertFalse(bot["running"])
+            manager.dispatch_action("upgrade", manager.discover())
+            self.assertEqual(manager.proxy().inspect_status().state, "healthy")
+            https.run_action("renew-external", manager.core, manager.proxy(), manager.ui)
+            self.assertEqual(certbot.call_args.args[0][:3], ["renew", "--cert-name", domain])
+        self.assertEqual(events[:5], ["unhealthy", "healthy", "healthy", "confirm_bot", "start_bot"])
+        self.assertIn("server_name " + domain, site.read_text(encoding="utf-8"))
+        self.assertEqual(published.count(""), 1)
+        self.assertEqual(old_site.read_text(encoding="utf-8"), "server { server_name existing.example.com; }")
+        self.assertEqual(old_cert.read_bytes(), b"existing certificate")
+        self.assertIn("https.sh", cron.read_text(encoding="utf-8"))
+        self.assertIn("renew-external", cron.read_text(encoding="utf-8"))
+        self.assertEqual((manager.root / ".env").read_bytes(), config_before)
+        self.assertTrue(all(call.args[0][0] == "systemctl" for call in external_command.call_args_list))
 
     def test_addon_checks_compose_owner_and_never_redeploys_business_services(self):
         manager = self.manager()

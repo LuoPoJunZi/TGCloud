@@ -335,7 +335,8 @@ class ComposeHttpsTests(ComposeHttpsFixture):
         ui = Mock()
         ui.ask.side_effect = ["2", "panel.example.com", ""]
         ui.confirm.return_value = False
-        manager = Mock()
+        manager = Mock(external_plan=None)
+        manager.guard.return_value = empty_state()
         manager.configure.return_value = NS(message="configured")
         https.configure(instance, manager, ui)
         manager.configure.assert_not_called()

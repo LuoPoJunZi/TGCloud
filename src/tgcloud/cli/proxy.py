@@ -21,7 +21,8 @@ from tgcloud.deployment.proxy.manager import (
 from tgcloud.deployment.proxy.state import ProxyEnvironment, has_routes
 
 
-def select_entry(manager, ui, domain: str, options: dict | None = None, *, environment: ProxyEnvironment | None = None):
+def select_entry(manager, ui, domain: str, options: dict | None = None, *,
+                 environment: ProxyEnvironment | None = None, host_only: bool = False):
     """Read-only plan; final installation confirmation is still mandatory."""
     from tgcloud.cli.presentation import numbered_menu
     options = options or {}
@@ -55,8 +56,12 @@ def select_entry(manager, ui, domain: str, options: dict | None = None, *, envir
     else:
         if ui is None:
             raise ValueError("非交互环境不能静默接管已有 Nginx；请显式指定入口模式、容器和授权。")
-        valid = [item for item in candidates if item["kind"] == "external_docker"]
+        valid = [item for item in candidates
+                 if item["kind"] == "external_docker" and (not host_only or item["network"] == "host")]
         if not valid:
+            if host_only:
+                manager.log("Compose 首装可复用持有 80 和 443、能访问网关回环端口的 host 网络 Docker Nginx。")
+                manager._validate_environment(environment)
             raise ValueError("没有可安全复用的 Docker Nginx；请用 tgcloud proxy export 查看人工接入说明。")
         manager.log("推荐复用已有 Docker Nginx；端口被占用时独立代理不可用。")
         manager.log(numbered_menu(((1, "复用已有代理"), (2, "启用独立代理"),
@@ -80,6 +85,8 @@ def select_entry(manager, ui, domain: str, options: dict | None = None, *, envir
             raise ValueError("未选择有效容器；不随机选择。")
         target = valid[int(chosen) - 1]["name"]
     entry = DockerNginx(manager.session).plan(target)
+    if host_only and entry["network"]["mode"] != "host":
+        raise ValueError("Compose 首装仅复用 host 网络 Docker Nginx，以保持网关的回环绑定。")
     if manager.values.get("install_dir", manager.product.install_dir) != manager.product.install_dir:
         raise ValueError("外部复用目前仅自动管理标准实例目录；自定义目录请导出计划人工接入，不在基础安装后才猜测网络归属。")
     adapter = ExternalEntry(manager, entry)
@@ -88,7 +95,10 @@ def select_entry(manager, ui, domain: str, options: dict | None = None, *, envir
     manager.log("入口模式：复用外部 Docker Nginx；不停止、不重建原容器，不增加第二层 Nginx。")
     manager.log("目标容器：" + target + "；网络：" + entry["network"]["mode"] + " " + entry["network"]["name"])
     manager.log("专属域名：" + domain + "；站点目录：" + entry["mount"]["conf_dir"])
-    manager.log("将新增专属站点、私有证书／ACME／认证资源及单一宿主续期任务；只平滑重载原 Nginx。")
+    if host_only:
+        manager.log("仅为此域名添加站点和所需证书资源，检查配置后平滑重载 Nginx。")
+    else:
+        manager.log("将新增专属站点、私有证书／ACME／认证资源及单一宿主续期任务；只平滑重载原 Nginx。")
     manager.log("证书方式：" + ("复用外部证书，续期仍由原工具负责" if entry["certificates"][domain]["owner"] == "external" else "TGCloud Certbot Webroot 签发与续期"))
     if ui is not None and not ui.confirm("授权按上述范围修改外部 Nginx 专属站点并平滑重载？原网站配置不修改"):
         raise ValueError("未授权接入，未写入任何外部资源。")
