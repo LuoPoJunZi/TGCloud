@@ -88,14 +88,18 @@ def choose_access(ui, edition: str, current: dict | None = None) -> dict:
         if mode == "managed":
             email = ui.ask("Let's Encrypt 邮箱（可留空）", default=current["email"] if current else "", validate=validate_email)
         print(terminal_text("管理端口保持 127.0.0.1；本步只保存计划，尚未配置反代或签发证书。"))
-        print(terminal_text("自动 HTTPS 使用共享 Nginx＋Certbot；已有代理只生成接入配置，不自动修改原站点。"))
+        print(terminal_text("自动 HTTPS 由宿主向导配置；选项 3 只导出接入配置。"))
     return validate_access({"format": 1, "owner": OWNER, "edition": edition, "mode": mode,
                             "domain": domain, "email": email}, edition)
 
 
 def next_steps(plan: dict) -> None:
     print(terminal_text("管理入口方案：" + LABELS[plan["mode"]]))
-    if plan["mode"] != "local":
+    if plan["mode"] == "managed":
+        print(terminal_text("宿主首次部署向导将启动网关并配置 HTTPS。\n"
+                            "如检测到可复用的 Docker Nginx，会请你确认后接入。\n"
+                            "如果暂缓，可从「5. 实例维护备份 → 1. 实例安装升级」继续。"))
+    elif plan["mode"] == "external":
         print(terminal_text("网关启动并完成后台设置后，在宿主机部署目录运行：bash https.sh"))
         print(terminal_text("HTTPS 向导需要宿主机 Python 3.10+ 和本机 Docker；不向初始化容器挂载 Docker Socket。"))
         if plan["mode"] == "external":

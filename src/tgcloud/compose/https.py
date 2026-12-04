@@ -21,6 +21,7 @@ from tgcloud.deployment.host import LocalSession, SafeLog
 from tgcloud.deployment.lifecycle import uninstall
 from tgcloud.deployment.ownership import bind_map, require_labels
 from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.proxy.external_entry import CRON_CONTENT, ExternalEntry
 from tgcloud.deployment.proxy.maintenance import parse_compose_registry
 from tgcloud.deployment.proxy.manager import (
     PROXY_CERTBOT_CONTAINER,
@@ -40,6 +41,7 @@ from tgcloud.deployment.proxy.state import (
     DomainRoute,
     certificate_domains,
     empty_state,
+    has_routes,
     normalize_state,
     validate_domain,
     validate_email,
@@ -51,7 +53,7 @@ JOURNAL = "compose-transaction.json"
 COMPOSE = "com.docker.compose."
 OVERRIDES = ("docker-compose.override.yml", "docker-compose.override.yaml", "compose.override.yml", "compose.override.yaml")
 INSPECT = ('{"id":{{json .Id}},"name":{{json .Name}},"running":{{json .State.Running}},'
-           '"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}},'
+           '"status":{{json .State.Status}},"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}},'
            '"network":{{json .HostConfig.NetworkMode}},"image":{{json .Config.Image}},'
            '"image_id":{{json .Image}},"ports":{{json .NetworkSettings.Ports}},'
            '"bindings":{{json .HostConfig.PortBindings}}}')
@@ -248,6 +250,31 @@ class ComposeInstance:
         return containers
 
 
+class ComposeExternalEntry(ExternalEntry):
+    def check_backend(self, edition):
+        # Compose validates the actual project's loopback binding, image and
+        # mounts. ExternalEntry.check_route also verifies the HTTPS response.
+        self.manager.instance.validate()
+
+    def schedule_content(self):
+        launcher = self.manager.instance.root / "https.sh"
+        command = shlex.join(("/bin/bash", str(launcher), "renew-external")).replace("%", r"\%")
+        return CRON_CONTENT.replace("/usr/local/bin/tgcloud proxy maintain --yes --authorize-proxy", command).encode()
+
+    def prepare_schedule(self):
+        from tgcloud.compose.releases import verify_tools
+        from tgcloud.deployment.runtime import safe_path
+
+        # Cron runs the same deployment's verified host tools after upgrades.
+        root = self.manager.instance.root
+        safe_path(root / "https.sh")
+        owned_file(root / "https.sh")
+        tools = root / "https-tools"
+        safe_path(tools / "manifest.json")
+        for name in verify_tools(root, require_manager=False)["files"]:
+            safe_path(tools / name)
+
+
 class ComposeProxyManager(DomainProxyManager):
     def __init__(self, instance: ComposeInstance, ui):
         from tgcloud.cli.terminal import confirm_nat_public_ipv4
@@ -286,12 +313,26 @@ class ComposeProxyManager(DomainProxyManager):
                 raise runtime.ComposeError("共享代理有文件但缺少 domains.json；停止，不覆盖未知路由")
             else:
                 state = empty_state()
-        if state["version"] not in {1, 2}:
-            raise runtime.ComposeError("共享代理使用外部入口或未知模式；Compose HTTPS 仅管理自身 Nginx，外部入口请导出配置")
+        if state["version"] == 3:
+            registry = self.read_registry()
+            instances = registry["instances"]
+            current = instances.get(self.product.key)
+            if (state.get("entry", {}).get("network", {}).get("mode") != "host"
+                    or set(state["domains"]) != set(instances)
+                    or (current and (current["root"] != str(self.instance.root)
+                                     or current["domain"] != state["domains"][self.product.key]["domain"]))
+                    or (not current and (has_routes(state) or not (root / "state" / REGISTRY).is_file()))
+                    or os.path.lexists(root / "docker-compose.yml")):
+                raise runtime.ComposeError("共享代理的外部入口未登记给当前 Compose 部署；不会接管")
         self._entry_state = state
         return state
 
-    def validate_shared(self, state, containers):
+    def external_entry(self, state=None):
+        state = state if state is not None else self.read_state()
+        entry = state.get("entry") if state["version"] == 3 else self.external_plan
+        return ComposeExternalEntry(self, entry) if entry else None
+
+    def read_registry(self):
         root = self.proxy_root
         if (root / "state" / JOURNAL).exists() or (root / "state" / JOURNAL).is_symlink():
             raise runtime.ComposeError("上次共享状态／Compose 归属提交未确认；已停止，须人工核对 compose-transaction.json、domains.json 和 compose-instances.json")
@@ -299,6 +340,11 @@ class ComposeProxyManager(DomainProxyManager):
         registry = {"format": 1, "owner": OWNER, "project": packaging.PROJECT_ID, "instances": {}}
         if registry_path.exists() or registry_path.is_symlink():
             registry = parse_compose_registry(owned_file(registry_path, private=True), physical=True)
+        return registry
+
+    def validate_shared(self, state, containers):
+        root = self.proxy_root
+        registry = self.read_registry()
         for edition, item in registry["instances"].items():
             if item["domain"] != state["domains"].get(edition, {}).get("domain"):
                 raise runtime.ComposeError("共享路由与 Compose 归属清单不一致；停止")
@@ -356,7 +402,11 @@ class ComposeProxyManager(DomainProxyManager):
         return super().apply_shared_state_locked(target, **kwargs)
 
     def _configure_locked(self, domain, email):
-        self.guard()
+        state = self.guard()
+        if self.external_plan is not None:
+            if state["version"] == 3 or has_routes(state) or os.path.lexists(self.proxy_root / "docker-compose.yml"):
+                raise runtime.ComposeError("授权后共享代理状态发生变化；请重新检查入口")
+            self._ensure_state_file(state)
         return super()._configure_locked(domain, email)
 
     def _remove_locked(self):
@@ -480,14 +530,41 @@ def configure(instance, manager, ui):
         if export_existing(instance, ui, domain=plan["domain"]) is not None:
             atomic_private(instance.root / ACCESS_FILE, plan)
         return
-    domain, email = validate_domain(plan["domain"]), validate_email(plan["email"])
-    manager.guard()
-    environment = manager.confirm_nat(domain, manager.probe(domain))
-    manager._validate_environment(environment)
-    instance.log("将配置共享 Nginx + Certbot：" + domain + "；仅变更此实例路由，保留其他域名和证书。")
-    if ui.confirm("确认公开此管理页域名并申请 Let's Encrypt 证书"):
-        instance.log(manager.configure(domain, email).message)
+    if configure_managed(instance, manager, ui, plan) is not None:
         atomic_private(instance.root / ACCESS_FILE, plan)
+
+
+def configure_managed(instance, manager, ui, plan, *, first_setup=False):
+    domain, email = validate_domain(plan["domain"]), validate_email(plan["email"])
+    state = manager.guard()
+    environment = manager.probe(domain)
+    if first_setup and not environment.ports_safe and not has_routes(state) and state["version"] != 3:
+        from tgcloud.cli.proxy import select_entry
+
+        if os.path.lexists(manager.proxy_root / "docker-compose.yml"):
+            raise runtime.ComposeError("已有 TGCloud 共享代理配置；不会自动切换到外部 Nginx")
+        select_entry(manager, ui, domain, environment=environment, host_only=True)
+        # Reprobe with the authorized adapter so owner and NAT diagnostics use
+        # the verified Nginx rather than treating the listener as foreign.
+        environment = manager.probe(domain)
+    environment = manager.confirm_nat(domain, environment)
+    manager._validate_environment(environment)
+    if state["version"] == 3:
+        if first_setup and state["domains"].get(instance.product.key, {}).get("domain") == domain:
+            report = manager.status(state)
+            if report.state == "healthy":
+                instance.log(report.message)
+                return report
+        instance.log("将配置已登记的外部 Nginx 站点：" + domain + "。")
+        if not ui.confirm("确认仅更新此域名的站点并平滑重载 Nginx"):
+            return None
+    elif manager.external_plan is None:
+        instance.log("将配置共享 Nginx + Certbot：" + domain + "；仅变更此实例路由，保留其他域名和证书。")
+        if not ui.confirm("确认公开此管理页域名并申请 Let's Encrypt 证书"):
+            return None
+    report = manager.configure(domain, email)
+    instance.log(report.message)
+    return report
 
 
 def run_action(action, instance, manager, ui):
@@ -500,6 +577,8 @@ def run_action(action, instance, manager, ui):
             instance.log(label + "：" + result)
         if report.state not in {"healthy", "not_configured"}:
             raise runtime.ComposeError("HTTPS 运行检查未通过；请核对上述结果")
+    elif action == "renew-external":
+        instance.log(manager._maintenance("renew"))
     elif action == "renewal-dry-run":
         if ui.confirm("确认执行此实例的证书续期演练（不会替换正式证书）"):
             instance.log(manager.renewal_dry_run())
@@ -515,7 +594,7 @@ def run_action(action, instance, manager, ui):
 
 def main(argv=None, *, session=None, ui=None, log=None):
     parser = argparse.ArgumentParser(description="TGCloud Compose 可选宿主 HTTPS 向导（待发布；不接管业务容器）")
-    parser.add_argument("action", nargs="?", choices=("configure", "status", "check", "renewal-dry-run", "remove", "export-existing", "proxy-backup"))
+    parser.add_argument("action", nargs="?", choices=("configure", "status", "check", "renewal-dry-run", "remove", "export-existing", "proxy-backup", "renew-external"))
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="实际 Compose 部署目录的绝对路径")
     args = parser.parse_args(argv)
     log = log or InstallerLog(SafeLog())
@@ -526,7 +605,7 @@ def main(argv=None, *, session=None, ui=None, log=None):
         architecture.check_environment()
         physical_directory(args.root)
         session = session or LocalSession(log)
-        if ui is None and args.action not in {"status", "check"}:
+        if ui is None and args.action not in {"status", "check", "renew-external"}:
             from tgcloud.cli.terminal import Terminal
             ui = Terminal()
             ui.friendly = True
