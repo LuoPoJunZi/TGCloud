@@ -46,6 +46,8 @@ CRON_CONTENT = ("# " + OWNER + "\nSHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local
 
 
 class ExternalEntry:
+    reload_probe_retry_delay = 0
+
     def __init__(self, manager, entry: dict | None = None):
         from .manager import PROXY_ROOT
         self.manager = manager
@@ -391,7 +393,17 @@ class ExternalEntry:
         if self.served_fingerprint(domain) != self.disk_fingerprint(cert):
             raise ValueError("证书文件已更新，但当前 TLS 服务尚未加载该证书。")
 
-    def verify(self, state, *, verify_remaining=True):
+    def _probe_after_reload(self, probe, *args, **kwargs):
+        try:
+            probe(*args, **kwargs)
+        except ValueError:
+            if not self.reload_probe_retry_delay:
+                raise
+            # The reload signal can return before new workers serve the site.
+            time.sleep(self.reload_probe_retry_delay)
+            probe(*args, **kwargs)
+
+    def verify(self, state, *, verify_remaining=True, reloaded_domain=""):
         self.docker.syntax(self.context())
         if not verify_remaining:
             # Revocation must not depend on a different backend being healthy.
@@ -400,10 +412,16 @@ class ExternalEntry:
         editions = set(state["domains"]) | set(state.get("external_webdav", {}))
         for edition in editions:
             self.check_backend(edition)
+        def check_route(domain, **kwargs):
+            if domain == reloaded_domain:
+                self._probe_after_reload(self.check_route, domain, **kwargs)
+            else:
+                self.check_route(domain, **kwargs)
+
         for route in routes_from_state(state):
-            self.check_route(route.domain)
+            check_route(route.domain)
         for route in state.get("external_webdav", {}).values():
-            self.check_route(route["domain"], dav=True, enabled=route["enabled"])
+            check_route(route["domain"], dav=True, enabled=route["enabled"])
         for domain in certificate_domains(state):
             cert = self.entry["certificates"][domain]
             cert["loaded"] = self.disk_fingerprint(cert)
@@ -483,7 +501,7 @@ class ExternalEntry:
             transaction.publish()
             self.docker.reload(item)
             if domain:
-                self.verify_webroot(domain)
+                self._probe_after_reload(self.verify_webroot, domain)
                 self.obtain(domain, email)
                 final = self.files(target)
                 # The same journal must cover the *final* candidate on crash.
@@ -501,7 +519,7 @@ class ExternalEntry:
                     atomic(self.directory / name, content, mode=0o644)
                 self.docker.reload(item)
                 desired = final
-            self.verify(target, verify_remaining=verify_remaining)
+            self.verify(target, verify_remaining=verify_remaining, reloaded_domain=domain)
             if self.canaries(item) != canaries:
                 raise ValueError("原站点抽样 HTTP 状态发生变化；停止提交并回滚本站点。")
             if verify:
