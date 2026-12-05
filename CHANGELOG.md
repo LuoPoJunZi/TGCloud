@@ -1,5 +1,10 @@
 # TGCloud 更新记录
 
+## TGCloud v0.2.2
+
+- 修复 Compose 复用已有 Docker Nginx 时，平滑重载后的本机 Webroot 和新站点 HTTPS 探测可能过早失败的问题。首次失败时等待 2 秒，再按原规则复验一次。
+- 复验仍失败时沿用原回滚流程。首次部署继续在 HTTPS 通过后提示挂载网盘、配置 WebDAV，再确认启动 Bot。
+
 ## TGCloud v0.2.1
 
 - 修复 Compose 首次部署复用 Docker Nginx 时的配置读取误报。只解析配置输出，并保留接入授权和重载前的配置检查。

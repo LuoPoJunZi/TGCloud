@@ -1,14 +1,13 @@
-## TGCloud v0.2.1
+## TGCloud v0.2.2
 
-- 修复 Compose 首次部署复用 Docker Nginx 时的配置读取误报。只解析配置输出，并保留接入授权和重载前的配置检查。
-- 修复 Compose 部署包解压后，BuildKit 可能沿用尺寸相同的旧源码文件的问题。相同的构建输入仍可重复生成一致的部署包。
-- 修复 Docker 警告干扰 Bot 镜像指纹读取的问题。探测执行失败、输出无效或镜像版本与代码指纹不符时分别提示。
+- 修复 Compose 复用已有 Docker Nginx 时，平滑重载后的本机 Webroot 和新站点 HTTPS 探测可能过早失败的问题。首次失败时等待 2 秒，再按原规则复验一次。
+- 复验仍失败时沿用原回滚流程。首次部署继续在 HTTPS 通过后提示挂载网盘、配置 WebDAV，再确认启动 Bot。
 
 ## 安装与升级
 
-公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.1/docs/install.md)
+公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.2/docs/install.md)
 
-独立 Docker Compose 的下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.1/docs/compose-guide.md)
+独立 Docker Compose 的下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.2/docs/compose-guide.md)
 
 ## 发布附件
 
