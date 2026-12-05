@@ -178,7 +178,13 @@ def build_bundles(root: Path, output: Path, image: str | None = None, commit: st
         with archive.open("xb") as out, gzip.GzipFile(fileobj=out, mode="wb", filename="", mtime=0) as zipped, tarfile.open(fileobj=zipped, mode="w") as tar:
             for relative, content in sorted(files.items()):
                 info = tarfile.TarInfo(name + "/" + relative)
-                info.size, info.mtime = len(content), 0
+                info.size = len(content)
+                if relative.startswith("build-context/"):
+                    # A fixed mtime can make BuildKit skip transferring a
+                    # same-size file whose bytes changed between releases.
+                    # Keep the archive reproducible with a past timestamp
+                    # derived from the bytes of each build input.
+                    info.mtime = 1 + int.from_bytes(hashlib.sha256(content).digest()[:4], "big") % 1_000_000_000
                 info.mode = 0o755 if relative in {"https.sh", "manage.sh"} else 0o644
                 tar.addfile(info, io.BytesIO(content))
         (output / "COMPOSE-SHA256SUMS.txt").write_text(

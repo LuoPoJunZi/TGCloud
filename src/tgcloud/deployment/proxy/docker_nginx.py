@@ -28,8 +28,12 @@ class DockerNginx:
     def __init__(self, session):
         self.session = session
 
-    def command(self, args: list[str], *, timeout: int = 30, optional: bool = False) -> str:
-        code, output = self.session.run(shlex.join(args), timeout=timeout)
+    def command(self, args: list[str], *, timeout: int = 30, optional: bool = False,
+                stdout_only: bool = False) -> str:
+        command = shlex.join(args)
+        if stdout_only:
+            command += " 2>/dev/null"
+        code, output = self.session.run(command, timeout=timeout)
         if code and not optional:
             # nginx -T / Compose errors can contain credentials. Never echo them.
             raise ValueError("外部入口命令未通过：" + " ".join(args[:2]) + "；未显示可能含敏感信息的原始输出。")
@@ -47,10 +51,10 @@ class DockerNginx:
             raise ValueError("外部容器元数据无效。") from exc
         return item
 
-    def exec(self, item: dict, *arguments: str, timeout: int = 30) -> str:
+    def exec(self, item: dict, *arguments: str, timeout: int = 30, stdout_only: bool = False) -> str:
         if not item.get("running"):
             raise ValueError("所选外部 Nginx 容器已停止；不会自动启动或重建。")
-        return self.command(["docker", "exec", item["id"], *arguments], timeout=timeout)
+        return self.command(["docker", "exec", item["id"], *arguments], timeout=timeout, stdout_only=stdout_only)
 
     def nginx_args(self, item: dict) -> list[str]:
         cmd = item.get("cmd") or []
@@ -65,7 +69,8 @@ class DockerNginx:
         return config
 
     def config(self, item: dict) -> dict[str, str]:
-        return configuration_files(self.exec(item, "nginx", "-T", *self.nginx_args(item)))
+        # Docker can deliver stderr after the dump has started. Keep diagnostics out of the parsed files.
+        return configuration_files(self.exec(item, "nginx", "-T", *self.nginx_args(item), stdout_only=True))
 
     def syntax(self, item: dict) -> None:
         try:

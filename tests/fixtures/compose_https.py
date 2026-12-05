@@ -93,7 +93,9 @@ class ComposeHttpsFixture(unittest.TestCase):
                             packaging.PROJECT_LABEL: packaging.PROJECT_ID, packaging.SOURCE_LABEL: info["source_sha256"]}}})
                     return 0, json.dumps(item["image_id"])
         if command.startswith(("docker run --rm --pull never", "docker exec ")):
-            return 0, json.dumps({"version": VERSION, "fingerprint": deployed_fingerprint(self.directory / "clouddrive2/build-context/app")})
+            return 0, https.IMAGE_IDENTITY_MARKER + json.dumps({
+                "version": VERSION, "fingerprint": deployed_fingerprint(self.directory / "clouddrive2/build-context/app"),
+            })
         if command == "id -u":
             return 0, "0\n"
         return 0, ""

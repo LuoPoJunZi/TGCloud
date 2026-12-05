@@ -51,6 +51,7 @@ OWNER = "tgcloud.compose.https"
 REGISTRY = "compose-instances.json"
 JOURNAL = "compose-transaction.json"
 COMPOSE = "com.docker.compose."
+IMAGE_IDENTITY_MARKER = "TGCLOUD_IMAGE_IDENTITY="
 OVERRIDES = ("docker-compose.override.yml", "docker-compose.override.yaml", "compose.override.yml", "compose.override.yaml")
 INSPECT = ('{"id":{{json .Id}},"name":{{json .Name}},"running":{{json .State.Running}},'
            '"status":{{json .State.Status}},"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}},'
@@ -140,7 +141,8 @@ def local_image_identity(session, info: dict, root: Path, *, item: dict | None =
         raise runtime.ComposeError("本地镜像 ID 或源码标签与部署包不一致；停止") from None
     architecture.check_image(session, image_id)
     script = ("from app import __version__; from app.deployment_check import code_fingerprint; "
-              "import json; print(json.dumps({'version':__version__,'fingerprint':code_fingerprint()}))")
+              f"import json; print({IMAGE_IDENTITY_MARKER!r} + "
+              "json.dumps({'version':__version__,'fingerprint':code_fingerprint()}))")
     if item is not None and item.get("running"):
         execution = "docker exec " + shlex.quote(item["name"].removeprefix("/")) + " python -B -c " + shlex.quote(script)
     else:
@@ -148,13 +150,19 @@ def local_image_identity(session, info: dict, root: Path, *, item: dict | None =
                      "--security-opt no-new-privileges:true --pids-limit 64 --memory 256m "
                      "--user 10001:10001 --entrypoint python " + shlex.quote(image_id) + " -B -c " + shlex.quote(script))
     code, output = session.run(execution, timeout=30)
+    if code:
+        raise runtime.ComposeError(f"镜像指纹探测容器执行失败（退出码 {code}），已停止")
+    # LocalSession captures Docker's stderr alongside the Python probe output.
+    records = [line.removeprefix(IMAGE_IDENTITY_MARKER) for line in output.splitlines()
+               if line.startswith(IMAGE_IDENTITY_MARKER)]
+    if len(records) != 1:
+        raise runtime.ComposeError("镜像指纹探测未返回唯一结果，已停止")
     try:
-        actual = json.loads(output)
-        if (code or actual != {"version": info["version"],
-                              "fingerprint": deployed_fingerprint(root / "build-context/app")}):
-            raise ValueError
-    except (ValueError, TypeError):
-        raise runtime.ComposeError("本地镜像实际代码指纹与构建载荷不一致；停止") from None
+        actual = json.loads(records[0])
+    except ValueError:
+        raise runtime.ComposeError("镜像指纹探测结果格式无效，已停止") from None
+    if actual != {"version": info["version"], "fingerprint": deployed_fingerprint(root / "build-context/app")}:
+        raise runtime.ComposeError("本地镜像实际代码指纹与构建载荷不一致；停止")
     return image_id
 
 

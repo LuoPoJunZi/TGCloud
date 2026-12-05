@@ -113,6 +113,24 @@ class ConfigurationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             configuration_files("not an nginx dump")
 
+    def test_nginx_dump_excludes_diagnostics(self):
+        dump = "# configuration file /etc/nginx/nginx.conf:\nhttp {include /etc/nginx/conf.d/*.conf;}\n"
+        diagnostic = "nginx: configuration file /etc/nginx/nginx.conf test is successful\n"
+        session = Mock()
+
+        def run(command, *, timeout):
+            return 0, dump if command.endswith(" 2>/dev/null") else dump + diagnostic
+
+        session.run.side_effect = run
+        nginx = DockerNginx(session)
+        item = {"id": "a" * 64, "running": True}
+        self.assertEqual(http_includes(nginx.config(item)), ("/etc/nginx/conf.d",))
+
+        session.run.side_effect = None
+        session.run.return_value = (1, dump)
+        with self.assertRaisesRegex(ValueError, "外部入口命令未通过"):
+            nginx.config(item)
+
     def test_exact_wildcard_regex_domain_conflicts(self):
         for name in ("new.example.com", "*.example.com", ".example.com", "~^new"):
             files = {"/etc/nginx/conf.d/site.conf": "server {server_name " + name + ";}"}
