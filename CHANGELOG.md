@@ -1,5 +1,11 @@
 # TGCloud 更新记录
 
+## TGCloud v0.2.1
+
+- 修复 Compose 首次部署复用 Docker Nginx 时的配置读取误报。只解析配置输出，并保留接入授权和重载前的配置检查。
+- 修复 Compose 部署包解压后，BuildKit 可能沿用尺寸相同的旧源码文件的问题。相同的构建输入仍可重复生成一致的部署包。
+- 修复 Docker 警告干扰 Bot 镜像指纹读取的问题。探测执行失败、输出无效或镜像版本与代码指纹不符时分别提示。
+
 ## TGCloud v0.2.0
 
 - 独立 Docker Compose 首次部署可在管理向导启动网关并配置 HTTPS。HTTPS 通过后，使用域名打开 CloudDrive2、挂载网盘并配置专用 WebDAV 账号，再回到向导确认启动 Bot。
