@@ -240,8 +240,11 @@ class ManagementTests(unittest.TestCase):
             self.assertTrue(old_site.exists())
             self.assertEqual(old_cert.read_bytes(), b"existing certificate")
 
+        route_ready = iter((False, False, False, True))
+        webroot = Mock(side_effect=[None, ValueError("Webroot 尚未加载"), None])
+
         def route(_domain):
-            if not events:
+            if not next(route_ready, True):
                 events.append("unhealthy")
                 raise ValueError("TLS 自检失败")
             events.append("healthy")
@@ -275,7 +278,8 @@ class ManagementTests(unittest.TestCase):
             patch.object(https.ComposeProxyManager, "_run", probe),
             patch.object(https.ComposeExternalEntry, "__init__", adapter_at_fixture),
             patch.object(external_entry, "CRON", cron),
-            patch.multiple(external_entry.ExternalEntry, setup_assets=Mock(), verify_webroot=Mock(),
+            patch.object(external_entry.time, "sleep") as retry_wait,
+            patch.multiple(external_entry.ExternalEntry, setup_assets=Mock(), verify_webroot=webroot,
                            obtain=Mock(), certbot=certbot, certificate_valid=Mock(return_value=True),
                            disk_fingerprint=Mock(return_value="a" * 64), check_route=Mock(side_effect=route)),
             patch.multiple(DockerNginx, candidates=Mock(return_value=[owner]),
@@ -285,7 +289,7 @@ class ManagementTests(unittest.TestCase):
                            command=external_command),
         ):
             manager.dispatch_action("upgrade", manager.discover())
-            self.assertEqual(events, ["unhealthy"], "\n".join(self.fixture.messages))
+            self.assertEqual(events, ["unhealthy", "unhealthy"], "\n".join(self.fixture.messages))
             self.assertFalse(site.exists())
             self.assertFalse(cron.exists())
             self.assertFalse(bot["running"])
@@ -293,7 +297,9 @@ class ManagementTests(unittest.TestCase):
             self.assertEqual(manager.proxy().inspect_status().state, "healthy")
             https.run_action("renew-external", manager.core, manager.proxy(), manager.ui)
             self.assertEqual(certbot.call_args.args[0][:3], ["renew", "--cert-name", domain])
-        self.assertEqual(events[:5], ["unhealthy", "healthy", "healthy", "confirm_bot", "start_bot"])
+        self.assertEqual(events[:7], ["unhealthy", "unhealthy", "unhealthy", "healthy", "healthy", "confirm_bot", "start_bot"])
+        self.assertEqual(webroot.call_count, 3)
+        self.assertEqual(retry_wait.call_count, 3)
         self.assertIn("server_name " + domain, site.read_text(encoding="utf-8"))
         self.assertEqual(published.count(""), 1)
         self.assertEqual(old_site.read_text(encoding="utf-8"), "server { server_name existing.example.com; }")

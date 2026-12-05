@@ -259,6 +259,8 @@ class ComposeInstance:
 
 
 class ComposeExternalEntry(ExternalEntry):
+    reload_probe_retry_delay = 2
+
     def check_backend(self, edition):
         # Compose validates the actual project's loopback binding, image and
         # mounts. ExternalEntry.check_route also verifies the HTTPS response.
