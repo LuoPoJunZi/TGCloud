@@ -84,6 +84,15 @@ class ComposeHttpsTests(ComposeHttpsFixture):
     def test_source_label_and_fingerprint_must_match_even_with_same_tag(self):
         instance, _ = self.candidate()
         original = self.session.run.side_effect
+        def with_warning(command, **kwargs):
+            code, output = original(command, **kwargs)
+            if command.startswith("docker run --rm --pull never"):
+                output = "WARNING: No swap limit support\n" + output
+            return code, output
+
+        with patch.object(self.session, "run", side_effect=with_warning):
+            instance.validate()
+
         for bad in ("labels", "fingerprint"):
             def changed(command, *, bad=bad, **kwargs):
                 code, output = original(command, **kwargs)
@@ -92,7 +101,7 @@ class ComposeHttpsTests(ComposeHttpsFixture):
                     value["Config"]["Labels"][packaging.SOURCE_LABEL] = "f" * 64
                     return code, json.dumps(value)
                 if bad == "fingerprint" and command.startswith("docker run --rm --pull never"):
-                    return 0, json.dumps({"version": VERSION, "fingerprint": "foreign"})
+                    return 0, https.IMAGE_IDENTITY_MARKER + json.dumps({"version": VERSION, "fingerprint": "foreign"})
                 return code, output
             with self.subTest(bad=bad), patch.object(self.session, "run", side_effect=changed), self.assertRaises(ValueError):
                 instance.validate()

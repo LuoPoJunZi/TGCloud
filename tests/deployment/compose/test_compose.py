@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -56,6 +57,21 @@ class ComposeTests(ComposeFixture):
             self.assertEqual(next(m.mode for m in members if m.name.endswith("/https.sh")), 0o755)
         with self.assertRaises(FileExistsError):
             packaging.build_bundles(ROOT, self.root / "one")
+
+    def test_same_size_build_input_change_has_distinct_archive_mtime(self):
+        version_path = "build-context/app/tgcloud/version.py"
+        snapshot = NS(root=ROOT, digest="a" * 64, version="0.2.0")
+        entries = []
+        with patch.object(packaging.local_source, "snapshot", side_effect=lambda _: nullcontext(snapshot)):
+            for index, version in enumerate(("0.1.9", "0.2.0")):
+                body = ('VERSION = "' + version + '"\n').encode()
+                with patch.object(packaging, "bundle_files", return_value={version_path: body}):
+                    archive, = packaging.build_bundles(ROOT, self.root / str(index))
+                with tarfile.open(archive) as tar:
+                    entries.append(tar.getmember(archive.name.removesuffix(".tar.gz") + "/" + version_path))
+        old, new = entries
+        self.assertEqual(old.size, new.size)
+        self.assertNotEqual(old.mtime, new.mtime)
 
     def test_foreign_image_commit_edition_and_legacy_render_are_rejected(self):
         digest = "a" * 64
