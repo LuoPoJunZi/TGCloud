@@ -11,6 +11,7 @@ from tgcloud.deployment.profiles import ProductProfile
 STATE_VERSION = 1
 EXTERNAL_STATE_VERSION = 2
 DOCKER_ENTRY_STATE_VERSION = 3
+COMPOSE_DEFAULT_ROOT = "/root/TGCloud-Compose"
 
 PROJECT_ID = "tgcloud"
 SUPPORTED_EDITIONS = ("clouddrive2",)
@@ -157,7 +158,8 @@ def normalize_state(raw: str | bytes | None) -> dict[str, Any]:
                     or item["backend_port"] != EDITION_BACKEND_PORTS[edition]
                     or item["auth_file"] != f"external-auth/{edition}.htpasswd"
                     or not isinstance(item["instance_dir"], str)
-                    or not re.fullmatch(r"/opt/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*", item["instance_dir"])
+                    or (item["instance_dir"] != COMPOSE_DEFAULT_ROOT
+                        and not re.fullmatch(r"/opt/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*", item["instance_dir"]))
                     or any(part in {".", ".."} for part in item["instance_dir"].split("/"))):
                 raise ValueError("外部 WebDAV 路由归属不符。")
             domain = validate_domain(item["domain"])

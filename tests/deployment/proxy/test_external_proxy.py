@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import nullcontext
@@ -11,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tgcloud.cli.proxy import main, parser, select_entry
+from tgcloud.compose.https import ComposeExternalEntry, ComposeProxyManager
 from tgcloud.deployment.profiles import CLOUDDRIVE2_PRODUCT
 from tgcloud.deployment.proxy.docker_nginx import DockerNginx
 from tgcloud.deployment.proxy.external_config import (
@@ -321,6 +324,28 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse((self.adapter.directory / "tgcloud-clouddrive2.conf").exists())
         self.assertFalse(self.adapter.docker.command.called)
 
+    def test_reuse_requires_matching_hostname_even_with_valid_expiry(self):
+        chain, key = self.root / "cert.pem", self.root / "key.pem"
+        env = dict(os.environ, OPENSSL_CONF=os.devnull, SSL_CERT_FILE=str(chain))
+
+        def command(args):
+            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15, check=False)
+            if result.returncode:
+                raise ValueError(result.stderr)
+            return result.stdout
+
+        command(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
+                 "-subj", "/CN=cd.example.com", "-addext", "subjectAltName=DNS:cd.example.com",
+                 "-keyout", str(key), "-out", str(chain)])
+        key.chmod(0o600)
+        adapter = ExternalEntry(self.manager, entry())
+        adapter.context = Mock(return_value={})
+        adapter.cert_path = lambda path: self.root / Path(path).name
+        adapter.docker.config = Mock(return_value={"site": "ssl_certificate /cert/cert.pem; ssl_certificate_key /cert/key.pem;"})
+        adapter.docker.command = command
+        self.assertEqual(adapter.certificate_record("cd.example.com")["owner"], "external")
+        self.assertEqual(adapter.certificate_record("other.example.com")["owner"], "tgcloud")
+
     def test_certificate_reuse_does_not_call_certbot(self):
         self.adapter.entry["certificates"]["cd.example.com"] = ExternalEntry.new_certificate("cd.example.com", "external", "/cert/chain.pem", "/cert/key.pem")
         self.adapter.certbot = Mock()
@@ -376,6 +401,48 @@ class LifecycleTests(unittest.TestCase):
         with patch("tgcloud.deployment.proxy.external_transaction.os.chown", create=True), self.assertRaisesRegex(ValueError, "drift"):
             self.adapter.revoke_auth("clouddrive2")
         self.assertEqual(read(target), b"disabled:!\n")
+
+    def test_compose_renewal_rechecks_loaded_certificate_without_renewing_twice(self):
+        domain = "cd.example.com"
+        self.current = self.target()
+        adapter = ComposeExternalEntry(self.manager, entry())
+        adapter.preflight = Mock()
+        adapter.context = Mock(return_value={})
+        adapter.check_backend = Mock()
+        adapter.docker = Mock()
+        adapter.certbot = Mock()
+        cert = adapter.new_certificate(domain, "tgcloud", "/cert/chain.pem", "/cert/key.pem")
+        cert["loaded"] = "d" * 64
+        adapter.entry["certificates"][domain] = cert
+        adapter.disk_fingerprint = Mock(side_effect=["d" * 64, "e" * 64, "e" * 64])
+        adapter.check_route = Mock(side_effect=[ValueError("old certificate"), None])
+        with patch("tgcloud.deployment.proxy.external_entry.time.sleep"):
+            adapter.maintain()
+        adapter.certbot.assert_called_once()
+        adapter.docker.reload.assert_called_once()
+        self.assertEqual(adapter.check_route.call_count, 2)
+        saved = self.current["entry"]["certificates"][domain]
+        self.assertFalse(saved["pending_load"])
+        self.assertEqual(saved["loaded"], "e" * 64)
+
+    def test_compose_nat_inspection_checks_tls_without_authorizing_writes(self):
+        current = self.target()
+        domain = "cd.example.com"
+        current["entry"]["certificates"][domain] = ExternalEntry.new_certificate(domain, "tgcloud", "/cert/chain.pem", "/cert/key.pem")
+        manager = ComposeProxyManager(self.manager, Mock())
+        manager.guard = Mock(return_value=current)
+        manager.probe = Mock(return_value=ProxyEnvironment("OK", "OK", "OWN", "OWN", ("8.8.8.8",), (), ("10.0.0.80",)))
+        adapter = manager.external_entry(current)
+        manager.external_entry = Mock(return_value=adapter)
+        adapter.preflight = Mock()
+        adapter.schedule_healthy = Mock(return_value=True)
+        adapter.verify = Mock()
+        self.assertEqual(manager.inspect_status().state, "nat_unconfirmed")
+        adapter.verify.assert_called_once_with(current)
+        with self.assertRaisesRegex(RuntimeError, "NAT"):
+            manager._validate_environment(manager.probe(domain))
+        adapter.verify.side_effect = ValueError("TLS failed")
+        self.assertEqual(manager.inspect_status().state, "running_error")
 
     def test_renewed_but_reload_failed_stays_pending(self):
         domain = "cd.example.com"

@@ -32,6 +32,7 @@ from .external_transaction import SiteTransaction, atomic, canonical, read
 from .state import (
     ProxyReport,
     certificate_domains,
+    nat_public_ipv4_candidate,
     normalize_state,
     routes_from_state,
     state_with_route,
@@ -143,8 +144,8 @@ class ExternalEntry:
             chain, key = self.cert_path(cert["chain"]), self.cert_path(cert["key"])
             if os.name == "posix" and key.stat().st_mode & 0o077:
                 return False
-            for args in (["openssl", "x509", "-in", str(chain), "-noout", "-checkhost", domain, "-checkend", "604800"],
-                         ["openssl", "verify", "-untrusted", str(chain), str(chain)]):
+            for args in (["openssl", "x509", "-in", str(chain), "-noout", "-checkend", "604800"],
+                         ["openssl", "verify", "-verify_hostname", domain, "-untrusted", str(chain), str(chain)]):
                 self.docker.command(args)
             public = self.docker.command(["openssl", "x509", "-in", str(chain), "-pubkey", "-noout"])
             private_public = self.docker.command(["openssl", "pkey", "-in", str(key), "-pubout"])
@@ -403,7 +404,7 @@ class ExternalEntry:
             time.sleep(self.reload_probe_retry_delay)
             probe(*args, **kwargs)
 
-    def verify(self, state, *, verify_remaining=True, reloaded_domain=""):
+    def verify(self, state, *, verify_remaining=True, reloaded_domains=()):
         self.docker.syntax(self.context())
         if not verify_remaining:
             # Revocation must not depend on a different backend being healthy.
@@ -413,7 +414,7 @@ class ExternalEntry:
         for edition in editions:
             self.check_backend(edition)
         def check_route(domain, **kwargs):
-            if domain == reloaded_domain:
+            if domain in reloaded_domains:
                 self._probe_after_reload(self.check_route, domain, **kwargs)
             else:
                 self.check_route(domain, **kwargs)
@@ -519,7 +520,7 @@ class ExternalEntry:
                     atomic(self.directory / name, content, mode=0o644)
                 self.docker.reload(item)
                 desired = final
-            self.verify(target, verify_remaining=verify_remaining, reloaded_domain=domain)
+            self.verify(target, verify_remaining=verify_remaining, reloaded_domains=(domain,))
             if self.canaries(item) != canaries:
                 raise ValueError("原站点抽样 HTTP 状态发生变化；停止提交并回滚本站点。")
             if verify:
@@ -565,14 +566,21 @@ class ExternalEntry:
             self.transaction(target, domain=domain, email=email)
         return self.status(self.manager.read_state())
 
-    def status(self, state):
+    def status(self, state, *, inspect_only=False):
         route = state["domains"].get(self.product.key)
         if not route:
             return ProxyReport("", "not_configured", "当前实例尚未配置域名访问。", ())
         domain = route["domain"]
         try:
             self.preflight()
-            self.manager._validate_environment(self.manager.probe(domain))
+            environment = self.manager.probe(domain)
+            # NAT confirmation is ephemeral. Read-only checks can still verify
+            # local TLS, but must never authorize setup or report public success.
+            pending_nat = (inspect_only and environment.core == environment.docker == "OK"
+                           and environment.ports_safe and not environment.confirmed_public_ipv4
+                           and nat_public_ipv4_candidate(environment))
+            if not pending_nat:
+                self.manager._validate_environment(environment)
             self.verify(state)
             if any(self.entry["certificates"][name]["owner"] == "tgcloud" for name in certificate_domains(state)) and not self.schedule_healthy():
                 raise ValueError("证书续期调度缺失或 cron 服务未运行；请修复后重试。")
@@ -585,7 +593,12 @@ class ExternalEntry:
             if record["owner"] == "tgcloud" and (record["last_attempt"] > record["last_success"] or
                     (record["last_attempt"] and time.time() - record["last_attempt"] > 26 * 3600)):
                 warnings += ("证书 " + name + " 最近续期失败或超过 26 小时没有检查；当前 TLS 通过不代表调度正常。",)
-        return ProxyReport(domain, "healthy", "外部 Docker Nginx 单层入口的本机 TLS、后端、跳转、证书加载与访问限制检查通过；公网仍需独立验收。",
+        message = "外部 Docker Nginx 单层入口的本机 TLS、后端、跳转、证书加载与访问限制检查通过。"
+        if pending_nat:
+            message += f"公网 NAT 映射待核对，请确认 {pending_nat} 指向本机。"
+        else:
+            message += "公网仍需独立验收。"
+        return ProxyReport(domain, "nat_unconfirmed" if pending_nat else "healthy", message,
                            (("外部容器／配置／网络身份", "通过"), ("HTTPS 与实际加载证书", "通过"),
                             ("管理域名 WebDAV 阻断", "通过")), warnings=warnings)
 
@@ -688,9 +701,10 @@ class ExternalEntry:
             # Persist a pending-load state before reload, including on failure.
             state["entry"] = self.entry
             self.manager._commit_state(state)
-            if any(self.entry["certificates"][name]["pending_load"] for name in certificate_domains(state)):
+            pending = {name for name in certificate_domains(state) if self.entry["certificates"][name]["pending_load"]}
+            if pending:
                 self.docker.reload(item)
-            self.verify(state)
+            self.verify(state, reloaded_domains=pending)
             self.manager._commit_state(state)
             if failures:
                 raise ValueError("部分证书续期失败；有效证书未删除，请检查证书日志。")

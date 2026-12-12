@@ -467,6 +467,42 @@ class LifecycleTests(unittest.TestCase):
                          [unittest.mock.call(self.instance)] * 3)
         self.assertFalse(any("queue-resume" in call.args[0] for call in self.manager.checked_run.call_args_list))
 
+    def test_stopped_bot_recreated_without_start_and_restored_on_compose_failure(self):
+        self.instance.running = False
+        self.instance.raw_config = b"TEST=1"
+        patch.object(lifecycle, "owned_file", return_value=self.instance.raw_config).start()
+        product = self.manager.product
+        containers = self.manager.core.validate.return_value
+        containers[product.storage_container]["id"] = self.instance.container_ids[1]
+        bot = containers[product.bot_container]
+        lifecycle.backup.container.side_effect = lambda session, name: {
+            "id": containers[name]["id"], "running": containers[name]["running"]}
+        for fail in (False, True):
+            bot.update(id=self.instance.container_ids[0], running=False, status="exited", image_id="old")
+
+            def run(command, *, fail=fail, **kwargs):
+                if not command.endswith(" " + product.bot_service):
+                    return
+                self.assertIn("--no-start", command)
+                self.assertIn("--no-deps", command)
+                restoring = bot["status"] == "created"
+                bot.update(id=("e" if restoring else "d") * 64, status="created",
+                           image_id="old" if restoring else "sha256:" + "c" * 64)
+                if fail and not restoring:
+                    raise RuntimeError("Compose failed after creation")
+
+            self.manager.checked_run.side_effect = run
+            with self.subTest(fail=fail), patch.object(lifecycle, "wait_for_bot") as wait:
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "after creation"):
+                        lifecycle.upgrade(self.manager, self.instance)
+                else:
+                    lifecycle.upgrade(self.manager, self.instance)
+                wait.assert_not_called()
+                self.assertEqual(self.journals[-1]["phase"], "rolled-back" if fail else "completed")
+                self.assertEqual(bot["image_id"], "old" if fail else "sha256:" + "c" * 64)
+                self.assertFalse(bot["running"])
+
     def test_active_work_refuses_upgrade_before_backup_or_service_stop(self):
         with patch.object(lifecycle, "scheduler_state", return_value=(True, 1)), self.assertRaises(ValueError):
             lifecycle.upgrade(self.manager, self.instance)
