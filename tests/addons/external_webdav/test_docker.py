@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import http.server
 import os
 import shutil
@@ -16,6 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tgcloud.addons.external_webdav import config, verification
+from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.proxy.manager import NGINX_IMAGE, render_config_set
 from tgcloud.deployment.proxy.state import empty_state
 
@@ -45,6 +47,53 @@ class ExternalNginxTests(unittest.TestCase):
         result = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=180, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
+
+    def wait_for_nginx(self, name, request):
+        deadline = time.monotonic() + 15
+        state, last = "unknown", "no response"
+        # Inspect only this fixture's lifecycle fields, never the container environment.
+        fields = "{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}"
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                result = subprocess.run(
+                    ["docker", "inspect", "--format", fields, name], capture_output=True,
+                    text=True, timeout=min(2, remaining), check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                state = f"inspect failed ({type(exc).__name__})"
+                break
+            if result.returncode:
+                state = f"inspect failed (exit={result.returncode})"
+                break
+            state = result.stdout.strip()
+            remaining = deadline - time.monotonic()
+            if not state.startswith("running ") or remaining <= 0:
+                break
+            try:
+                status = request("GET", "/", timeout=min(1, remaining))[0]
+                if status == 404 and time.monotonic() <= deadline:
+                    return
+                last = f"HTTP {status}"
+            except (ssl.SSLCertVerificationError, http.client.HTTPException) as exc:
+                last = type(exc).__name__
+                break
+            except OSError as exc:
+                last = type(exc).__name__
+            time.sleep(max(0, min(0.25, deadline - time.monotonic())))
+
+        reason = "timed out after 15s" if time.monotonic() >= deadline else "startup failed"
+        # Collect bounded diagnostics before the caller removes the container.
+        try:
+            result = subprocess.run(
+                ["docker", "logs", "--tail", "20", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", timeout=2, check=False,
+            )
+            logs = result.stdout if not result.returncode else "docker logs unavailable"
+        except (OSError, subprocess.TimeoutExpired):
+            logs = "docker logs unavailable"
+        log = SafeLog()
+        log.register({"PASSWORD": SECRET})
+        self.fail(f"Nginx fixture {reason} on 127.0.0.1:443 ({state}, last probe: {last})\n{log.clean(logs)[-2048:]}")
 
     def exercise(self, edition):
         target = route(edition)
@@ -145,8 +194,8 @@ class ExternalNginxTests(unittest.TestCase):
                 self.docker("run", "--rm", *flags, NGINX_IMAGE, "nginx", "-t")
                 context = ssl.create_default_context(cafile=str(certs / "fullchain.pem"))
 
-                def request(method, path, username=user, password=SECRET, headers=None):
-                    client = verification.LoopbackTLS(domain, 443, context=context, timeout=10)
+                def request(method, path, username=user, password=SECRET, headers=None, *, timeout=10):
+                    client = verification.LoopbackTLS(domain, 443, context=context, timeout=timeout)
                     try:
                         fields = {"Authorization": "Basic " + base64.b64encode((username + ":" + password).encode()).decode()}
                         fields.update(headers or {})
@@ -158,14 +207,7 @@ class ExternalNginxTests(unittest.TestCase):
 
                 try:
                     self.docker("run", "-d", *flags, NGINX_IMAGE, "nginx", "-g", "daemon off;")
-                    for attempt in range(30):
-                        try:
-                            if request("GET", "/")[0] == 404:
-                                break
-                        except OSError:
-                            if attempt == 29:
-                                raise
-                        time.sleep(0.1)
+                    self.wait_for_nginx(name, request)
                     for bad_user, bad_secret in ((user, SECRET + "-bad"), ("bot-user", SECRET), ("admin", SECRET)):
                         self.assertEqual(request("PROPFIND", "/dav/", bad_user, bad_secret)[0], 401)
                     before = len(observed)
