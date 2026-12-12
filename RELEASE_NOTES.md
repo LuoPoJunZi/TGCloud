@@ -1,13 +1,17 @@
-## TGCloud v0.2.2
+## TGCloud v0.2.3
 
-- 修复 Compose 复用已有 Docker Nginx 时，平滑重载后的本机 Webroot 和新站点 HTTPS 探测可能过早失败的问题。首次失败时等待 2 秒，再按原规则复验一次。
-- 复验仍失败时沿用原回滚流程。首次部署继续在 HTTPS 通过后提示挂载网盘、配置 WebDAV，再确认启动 Bot。
+- 升级前已停止的 Compose Bot 会随新镜像重建并保持停止。重建报错后，先核验容器归属、镜像和启动状态，再尝试恢复旧版。
+- 外部只读 WebDAV 支持 Compose 默认目录 `/root/TGCloud-Compose`，并核对路由所属的部署目录。
+- 复用 Docker Nginx 证书时分别校验域名和有效期，避免选中其他站点的证书。
+- Compose 证书续期并平滑重载后，如果首次探测失败，等待 2 秒再复验一次。仍未通过时保留待加载标记。
+- NAT 主机重新打开 Compose 菜单时，可单独查看本机 HTTPS 检查结果。公网映射待核对时会明确提示，配置入口仍需确认公网地址。
+- 将开发依赖 `filelock` 更新至 4.3.0，Bot 运行依赖保持不变。
 
 ## 安装与升级
 
-公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.2/docs/install.md)
+公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.3/docs/install.md)
 
-独立 Docker Compose 的下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.2/docs/compose-guide.md)
+独立 Docker Compose 的下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.3/docs/compose-guide.md)
 
 ## 发布附件
 
