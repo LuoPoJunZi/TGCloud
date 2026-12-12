@@ -11,6 +11,7 @@ import stat
 import tempfile
 import time
 from contextlib import closing
+from copy import copy
 from pathlib import Path
 
 from tgcloud.cli.management import choose
@@ -147,6 +148,15 @@ def start_initial(manager, instance, *, plan=None):
         manager.log("Bot 已启动；请查看业务就绪、WebDAV 验收并实际转存一个小文件。")
 
 
+def recreate_stopped_bot(manager, instance, expected_id):
+    if (owned_file(manager.root / ".env", private=True) != instance.raw_config
+            or backup.container(manager.session, manager.product.bot_container) != {"id": expected_id, "running": False}):
+        raise ValueError("Bot 身份、运行状态或配置已变化；停止重建")
+    manager.checked_run(manager.compose_command(
+        "up", "--no-start", "--no-deps", "--no-build", "--pull", "never", "--force-recreate", manager.product.bot_service,
+    ), timeout=180)
+
+
 def upgrade(manager, instance):
     if instance.container_ids[0] is None or getattr(instance, "bot_pending_start", False):
         return start_initial(manager, instance)
@@ -179,13 +189,14 @@ def upgrade(manager, instance):
             # stopping the old Bot. A failed build leaves the running instance alone.
             manager.checked_run(manager.compose_command("build", "--pull", manager.product.bot_service, "setup", root=candidate), timeout=1800)
             from tgcloud.compose.https import local_image_identity
-            local_image_identity(manager.session, info, candidate)
+            candidate_id = local_image_identity(manager.session, info, candidate)
             manager.recheck(instance)
             states = {name: backup.container(manager.session, name) for name in
                       (manager.product.bot_container, manager.product.storage_container)}
             if tuple(states[name]["id"] for name in (manager.product.bot_container, manager.product.storage_container)) != current.container_ids:
                 raise ValueError("升级前容器已被替换；停止")
             started_new_bot = False
+            recreating_stopped = False
             promoted = False
             receipt = {"format": 1, "owner": OWNER, "edition": manager.product.key, "root": str(manager.root),
                        "project": info["project"], "from": current.version, "target": info["version"],
@@ -212,17 +223,45 @@ def upgrade(manager, instance):
                     started_new_bot = True
                     manager.checked_run(manager.compose_command("up", "-d", "--no-build", "--pull", "never", manager.product.bot_service), timeout=180)
                     wait_for_bot(manager, info["version"])
-                manager.core.validate(loopback=False, require_running=states[manager.product.storage_container]["running"])
+                else:
+                    recreating_stopped = True
+                    recreate_stopped_bot(manager, instance, instance.container_ids[0])
+                containers = manager.core.validate(loopback=False, require_running=states[manager.product.storage_container]["running"])
+                if recreating_stopped:
+                    bot = containers[manager.product.bot_container]
+                    if bot["running"] or bot["status"] != "created" or bot["image_id"] != candidate_id:
+                        raise ValueError("新版 Bot 镜像或未启动状态未通过核验")
                 receipt["phase"] = "completed"
                 atomic_private(marker, receipt)
             except BaseException:
                 if not started_new_bot:
                     try:
+                        replacement = None
+                        if recreating_stopped:
+                            # Compose can replace the container before reporting a failure.
+                            # Only undo a verified, never-started candidate from this project.
+                            observed = backup.container(manager.session, manager.product.bot_container)
+                            if observed != states[manager.product.bot_container]:
+                                containers = manager.core.validate(loopback=False, require_running=False)
+                                bot = containers[manager.product.bot_container]
+                                if (bot["running"] or bot["status"] != "created" or bot["image_id"] != candidate_id
+                                        or bot["id"] != observed["id"]
+                                        or containers[manager.product.storage_container]["id"] != instance.container_ids[1]):
+                                    raise ValueError("新版 Bot 或网关身份无法核实；停止自动恢复")
+                                replacement = bot["id"]
                         if promoted:
                             switch_public(manager.root, target, previous)
                         # Do not restart through changed credentials, labels,
                         # mounts or containers, even on the rollback path.
-                        manager.recheck(instance)
+                        expected = instance
+                        if replacement:
+                            recreate_stopped_bot(manager, instance, replacement)
+                            restored_bot = backup.container(manager.session, manager.product.bot_container)
+                            if restored_bot["running"]:
+                                raise ValueError("原 Bot 未保持停止状态")
+                            expected = copy(instance)
+                            expected.container_ids = (restored_bot["id"], instance.container_ids[1])
+                        manager.recheck(expected)
                         for service, name in ((manager.product.key, manager.product.storage_container),
                                               (manager.product.bot_service, manager.product.bot_container)):
                             if states[name]["running"]:

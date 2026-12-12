@@ -155,8 +155,11 @@ def validate_record(item: dict) -> dict:
             or not re.fullmatch(r"[0-9a-f]{64}", item["binding"])):
         raise ValueError("附加功能状态不受支持或归属不符。")
     from tgcloud.deployment.configuration import checked_directory
-    from tgcloud.deployment.proxy.state import validate_domain
-    checked_directory(item["instance_dir"])
+    from tgcloud.deployment.proxy.state import COMPOSE_DEFAULT_ROOT, validate_domain
+    if item["instance_dir"] == COMPOSE_DEFAULT_ROOT:
+        canonical(Path(item["instance_dir"]))
+    else:
+        checked_directory(item["instance_dir"])
     validate_domain(item["domain"])
     username(item["username"])
     logical_path(item["bot_root"], allow_root=True)

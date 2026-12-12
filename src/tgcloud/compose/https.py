@@ -359,6 +359,9 @@ class ComposeProxyManager(DomainProxyManager):
             if item["domain"] != state["domains"].get(edition, {}).get("domain"):
                 raise runtime.ComposeError("共享路由与 Compose 归属清单不一致；停止")
         current = registry["instances"].get(self.product.key)
+        route = state.get("external_webdav", {}).get(self.product.key)
+        if route and route["instance_dir"] != str(self.instance.root):
+            raise runtime.ComposeError("外部 WebDAV 路由不属于当前 Compose 目录")
         if current and current["root"] != str(self.instance.root):
             raise runtime.ComposeError("该实例的共享路由属于另一 Compose 部署目录；不会接管")
         if self.product.key in state["domains"] and not current:
@@ -473,6 +476,8 @@ class ComposeProxyManager(DomainProxyManager):
     def inspect_status(self):
         # A read does not acquire the creating shared lock or initialize state.
         state = self.guard(require_running=False, allow_missing=True)
+        if state["version"] == 3:
+            return self.external_entry(state).status(state, inspect_only=True)
         return super().status(state)
 
     def _maintenance(self, action):
@@ -585,7 +590,7 @@ def run_action(action, instance, manager, ui):
         instance.log(report.message)
         for label, result in report.statuses:
             instance.log(label + "：" + result)
-        if report.state not in {"healthy", "not_configured"}:
+        if report.state not in {"healthy", "not_configured", "nat_unconfirmed"}:
             raise runtime.ComposeError("HTTPS 运行检查未通过；请核对上述结果")
     elif action == "renew-external":
         instance.log(manager._maintenance("renew"))

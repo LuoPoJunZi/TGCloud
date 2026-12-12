@@ -213,7 +213,8 @@ class Management:
                  + "\n网关状态：" + states["gateway"][0])
 
     def show_proxy_report(self, report):
-        values = {"healthy": "本机通过", "not_configured": "未配置", "running_error": "未通过", "certificate_error": "证书检查未通过"}
+        values = {"healthy": "本机通过", "nat_unconfirmed": "本机通过，公网 NAT 映射待核对",
+                  "not_configured": "未配置", "running_error": "未通过", "certificate_error": "证书检查未通过"}
         self.log("访问模式：HTTPS\n管理地址：" + ("https://" + report.domain if isinstance(report.domain, str) and report.domain else "未配置")
                  + "\n入口检查：" + values.get(report.state, "未核实"))
         markers = dict(report.markers) if isinstance(report.markers, (tuple, list)) else {}

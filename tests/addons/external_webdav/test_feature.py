@@ -330,6 +330,23 @@ class LifecycleTests(unittest.TestCase):
         address.start()
         self.addCleanup(address.stop)
 
+    def test_default_compose_root_in_record_and_shared_route(self):
+        root = "/root/TGCloud-Compose"
+        item = dict(self.item, instance_dir=root)
+        state = shared()
+        route_item = state["external_webdav"]["clouddrive2"]
+        route_item["instance_dir"] = root
+        with patch.object(config, "canonical") as guard:
+            self.assertEqual(config.validate_record(item)["instance_dir"], root)
+            guard.assert_called_once_with(Path(root))
+        self.assertEqual(normalize_state(json.dumps(state)), state)
+        for path in ("/root/other", root + "/../other"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                config.validate_record(dict(item, instance_dir=path))
+            route_item["instance_dir"] = path
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                normalize_state(json.dumps(state))
+
     def test_status_does_not_download_probe_or_ask(self):
         self.service.maintain("status")
         self.service.preflight.assert_not_called()
