@@ -495,11 +495,11 @@ fi
             raise RuntimeError("无法确认共享代理状态文件是否存在。")
         self._commit_state(state)
 
-    def status(self, state: dict[str, Any] | None = None) -> ProxyReport:
+    def status(self, state: dict[str, Any] | None = None, *, inspect_only: bool = False) -> ProxyReport:
         current = state or self.read_state()
         adapter = self.external_entry(current)
         if adapter:
-            return adapter.status(current)
+            return adapter.status(current, inspect_only=inspect_only)
         item = current["domains"].get(self.product.key)
         if not item:
             return ProxyReport("", "not_configured", "当前实例尚未配置域名访问。", ())

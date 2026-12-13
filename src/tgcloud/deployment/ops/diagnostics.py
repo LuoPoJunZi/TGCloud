@@ -108,7 +108,11 @@ def inspect_entry(instance, session) -> tuple[str, str]:
             if plan["mode"] == "external":
                 return "已有反向代理入口", "待外部代理独立验收"
             report = ComposeProxyManager(core, None).inspect_status()
-            return "HTTPS 管理入口", {"healthy": "本机检查通过", "not_configured": "未配置"}.get(report.state, "未通过")
+            return "HTTPS 管理入口", {
+                "healthy": "本机检查通过",
+                "nat_unconfirmed": "本机检查通过，公网 NAT 映射待核对",
+                "not_configured": "未配置",
+            }.get(report.state, "未通过")
         saved = lan.load_state(instance.product)
         if saved:
             if instance.directory != Path(saved["install_dir"]):
@@ -121,9 +125,11 @@ def inspect_entry(instance, session) -> tuple[str, str]:
             return "内网管理入口", "本机检查通过"
         manager = DomainProxyManager(session, instance.product, {"vps_host": "127.0.0.1"}, lambda _: None)
         manager.prepare()
-        report = manager.status()
+        report = manager.status(inspect_only=True)
         if report.state == "healthy":
             return "HTTPS 管理入口", "本机检查通过；有维护提醒" if report.warnings else "本机检查通过"
+        if report.state == "nat_unconfirmed":
+            return "HTTPS 管理入口", "本机检查通过，公网 NAT 映射待核对"
         if report.state == "not_configured":
             return "HTTPS 管理入口", "未配置"
         if report.state in {"running_error", "certificate_error"}:

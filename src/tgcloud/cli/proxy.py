@@ -139,11 +139,11 @@ def main(argv=None):
         state = manager.read_state()
         adapter = manager.external_entry(state)
         if args.action == "check":
-            report = manager.status(state)
+            report = manager.status(state, inspect_only=True)
             log(report.message)
             for warning in report.warnings:
                 log("提醒：" + warning)
-            return 0 if report.state == "healthy" else 1
+            return 0 if report.state in {"healthy", "nat_unconfirmed"} else 1
         if args.action in {"export", "migration-plan"}:
             return export_plan(args, manager, state, log)
         if not args.yes or not args.authorize_proxy:

@@ -503,6 +503,121 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(bot["image_id"], "old" if fail else "sha256:" + "c" * 64)
                 self.assertFalse(bot["running"])
 
+    def test_stopped_bot_removed_before_compose_failure_restores_files_and_recreates_old_bot(self):
+        self.instance.running = False
+        self.instance.raw_config = b"TEST=1"
+        patch.object(lifecycle, "owned_file", return_value=self.instance.raw_config).start()
+        product = self.manager.product
+        containers = self.manager.core.validate.return_value
+        containers[product.storage_container]["id"] = self.instance.container_ids[1]
+        bot = containers[product.bot_container]
+        bot.update(id=self.instance.container_ids[0], running=False, status="exited", image_id="old")
+        state_holder = {"bot_present": True}
+
+        def container_lookup(session, name):
+            if name == product.storage_container:
+                return {"id": containers[name]["id"], "running": containers[name]["running"]}
+            if not state_holder["bot_present"]:
+                return None
+            return {"id": bot["id"], "running": bot["running"]}
+
+        lifecycle.backup.container.side_effect = container_lookup
+
+        def validate(*, loopback=True, require_running=True, allow_missing=False):
+            if not state_holder["bot_present"]:
+                if not allow_missing:
+                    raise RuntimeError("missing bot")
+                return {product.storage_container: containers[product.storage_container]}
+            return containers
+
+        self.manager.core.validate.side_effect = validate
+
+        def run(command, **kwargs):
+            if not command.endswith(" " + product.bot_service):
+                return
+            self.assertIn("--no-start", command)
+            self.assertIn("--no-deps", command)
+            if state_holder["bot_present"]:
+                state_holder["bot_present"] = False
+                raise RuntimeError("Compose removed stopped container before failure")
+            state_holder["bot_present"] = True
+            bot.update(id="f" * 64, running=False, status="created", image_id="old")
+
+        self.manager.checked_run.side_effect = run
+        with self.assertRaisesRegex(RuntimeError, "removed stopped container"):
+            lifecycle.upgrade(self.manager, self.instance)
+        self.assertEqual(self.switch.call_count, 2)
+        self.assertEqual(self.journals[-1]["phase"], "rolled-back")
+        self.assertEqual(bot["image_id"], "old")
+        self.assertFalse(bot["running"])
+
+    def test_stopped_bot_failure_after_storage_recreation_still_rolls_back(self):
+        self.instance.running = False
+        self.instance.raw_config = b"TEST=1"
+        patch.object(lifecycle, "owned_file", return_value=self.instance.raw_config).start()
+        product = self.manager.product
+        containers = self.manager.core.validate.return_value
+        storage = containers[product.storage_container]
+        storage["id"] = self.instance.container_ids[1]
+        bot = containers[product.bot_container]
+        bot.update(id=self.instance.container_ids[0], running=False, status="exited", image_id="old")
+        lifecycle.backup.container.side_effect = lambda session, name: {
+            "id": containers[name]["id"], "running": containers[name]["running"]}
+        recreated_storage_id = "e" * 64
+
+        def recheck(expected):
+            return expected
+
+        self.manager.recheck.side_effect = recheck
+
+        def run(command, **kwargs):
+            if command.endswith(" " + product.key):
+                storage["id"] = self.instance.container_ids[1] if self.switch.call_count == 2 else recreated_storage_id
+                return
+            if command.endswith(" " + product.bot_service):
+                restoring = bot["status"] == "created"
+                bot.update(id=("f" if restoring else "d") * 64, status="created",
+                           image_id="old" if restoring else "sha256:" + "c" * 64)
+                if not restoring:
+                    raise RuntimeError("Compose failed after storage recreation")
+
+        self.manager.checked_run.side_effect = run
+        with self.assertRaisesRegex(RuntimeError, "after storage recreation"):
+            lifecycle.upgrade(self.manager, self.instance)
+        self.assertEqual(self.switch.call_count, 2)
+        self.assertEqual(self.journals[-1]["phase"], "rolled-back")
+        self.assertEqual(bot["image_id"], "old")
+        self.assertEqual(storage["id"], self.instance.container_ids[1])
+        self.assertFalse(bot["running"])
+
+    def test_stopped_bot_unknown_image_or_running_candidate_blocks_auto_rollback(self):
+        self.instance.running = False
+        self.instance.raw_config = b"TEST=1"
+        patch.object(lifecycle, "owned_file", return_value=self.instance.raw_config).start()
+        product = self.manager.product
+        containers = self.manager.core.validate.return_value
+        containers[product.storage_container]["id"] = self.instance.container_ids[1]
+        bot = containers[product.bot_container]
+        lifecycle.backup.container.side_effect = lambda session, name: {
+            "id": containers[name]["id"], "running": containers[name]["running"]}
+        for bad_state in (
+            {"id": "d" * 64, "running": True, "status": "running", "image_id": "sha256:" + "c" * 64},
+            {"id": "d" * 64, "running": False, "status": "created", "image_id": "sha256:" + "9" * 64},
+        ):
+            self.journals.clear()
+            self.switch.reset_mock()
+            bot.update(id=self.instance.container_ids[0], running=False, status="exited", image_id="old")
+
+            def run(command, *, bad=bad_state, **kwargs):
+                if command.endswith(" " + product.bot_service):
+                    bot.update(bad)
+
+            self.manager.checked_run.side_effect = run
+            with self.subTest(bad_state=bad_state), self.assertRaisesRegex(ValueError, "未通过核验"):
+                lifecycle.upgrade(self.manager, self.instance)
+            self.assertNotEqual(self.journals[-1]["phase"], "rolled-back")
+            self.switch.assert_called_once()
+
     def test_active_work_refuses_upgrade_before_backup_or_service_stop(self):
         with patch.object(lifecycle, "scheduler_state", return_value=(True, 1)), self.assertRaises(ValueError):
             lifecycle.upgrade(self.manager, self.instance)

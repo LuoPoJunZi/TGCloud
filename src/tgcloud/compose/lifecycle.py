@@ -148,13 +148,54 @@ def start_initial(manager, instance, *, plan=None):
         manager.log("Bot 已启动；请查看业务就绪、WebDAV 验收并实际转存一个小文件。")
 
 
+def _create_stopped_bot(manager) -> None:
+    manager.checked_run(manager.compose_command(
+        "up", "--no-start", "--no-deps", "--no-build", "--pull", "never", "--force-recreate", manager.product.bot_service,
+    ), timeout=180)
+
+
 def recreate_stopped_bot(manager, instance, expected_id):
     if (owned_file(manager.root / ".env", private=True) != instance.raw_config
             or backup.container(manager.session, manager.product.bot_container) != {"id": expected_id, "running": False}):
         raise ValueError("Bot 身份、运行状态或配置已变化；停止重建")
-    manager.checked_run(manager.compose_command(
-        "up", "--no-start", "--no-deps", "--no-build", "--pull", "never", "--force-recreate", manager.product.bot_service,
-    ), timeout=180)
+    _create_stopped_bot(manager)
+
+
+def _observed_storage_rollback_id(manager, instance, expected_storage_id, storage_restarted):
+    """Track storage container ID changes when candidate Compose already ran."""
+    if not storage_restarted or expected_storage_id != instance.container_ids[1]:
+        return expected_storage_id
+    observed = backup.container(manager.session, manager.product.storage_container)
+    observed_id = observed["id"] if observed else None
+    if observed_id == expected_storage_id:
+        return expected_storage_id
+    if observed is not None:
+        containers = manager.core.validate(loopback=False, require_running=False, allow_missing=True)
+        if containers.get(manager.product.storage_container, {}).get("id") != observed_id:
+            raise ValueError("新版网关身份无法核实；停止自动恢复")
+    return observed_id
+
+
+def _stopped_bot_rollback_target(manager, instance, expected_storage_id, candidate_id, states):
+    """Verify whether a stopped Bot upgrade left a safe candidate or empty slot."""
+    observed = backup.container(manager.session, manager.product.bot_container)
+    if observed is None:
+        if owned_file(manager.root / ".env", private=True) != instance.raw_config:
+            raise ValueError("Bot 身份、运行状态或配置已变化；停止重建")
+        containers = manager.core.validate(loopback=False, require_running=False, allow_missing=True)
+        if (manager.product.bot_container in containers
+                or containers.get(manager.product.storage_container, {}).get("id") != expected_storage_id):
+            raise ValueError("新版 Bot 或网关身份无法核实；停止自动恢复")
+        return None, True
+    if observed != states[manager.product.bot_container]:
+        containers = manager.core.validate(loopback=False, require_running=False, allow_missing=expected_storage_id is None)
+        bot = containers[manager.product.bot_container]
+        if (bot["running"] or bot["status"] != "created" or bot["image_id"] != candidate_id
+                or bot["id"] != observed["id"]
+                or containers.get(manager.product.storage_container, {}).get("id") != expected_storage_id):
+            raise ValueError("新版 Bot 或网关身份无法核实；停止自动恢复")
+        return bot["id"], False
+    return None, False
 
 
 def upgrade(manager, instance):
@@ -198,6 +239,8 @@ def upgrade(manager, instance):
             started_new_bot = False
             recreating_stopped = False
             promoted = False
+            active_storage_id = instance.container_ids[1]
+            storage_restarted = False
             receipt = {"format": 1, "owner": OWNER, "edition": manager.product.key, "root": str(manager.root),
                        "project": info["project"], "from": current.version, "target": info["version"],
                        "source_sha256": info["source_sha256"], "phase": "prepared"}
@@ -216,7 +259,10 @@ def upgrade(manager, instance):
                 receipt["phase"] = "activated-files"
                 atomic_private(marker, receipt)
                 if states[manager.product.storage_container]["running"]:
+                    storage_restarted = True
                     manager.checked_run(manager.compose_command("up", "-d", manager.product.key), timeout=180)
+                    restarted_storage = backup.container(manager.session, manager.product.storage_container)
+                    active_storage_id = restarted_storage["id"] if restarted_storage else None
                 if states[manager.product.bot_container]["running"]:
                     # Once new code can migrate/write SQLite, never restore an
                     # old DB automatically or start old code against new schema.
@@ -236,31 +282,34 @@ def upgrade(manager, instance):
             except BaseException:
                 if not started_new_bot:
                     try:
-                        replacement = None
-                        if recreating_stopped:
-                            # Compose can replace the container before reporting a failure.
-                            # Only undo a verified, never-started candidate from this project.
-                            observed = backup.container(manager.session, manager.product.bot_container)
-                            if observed != states[manager.product.bot_container]:
-                                containers = manager.core.validate(loopback=False, require_running=False)
-                                bot = containers[manager.product.bot_container]
-                                if (bot["running"] or bot["status"] != "created" or bot["image_id"] != candidate_id
-                                        or bot["id"] != observed["id"]
-                                        or containers[manager.product.storage_container]["id"] != instance.container_ids[1]):
-                                    raise ValueError("新版 Bot 或网关身份无法核实；停止自动恢复")
-                                replacement = bot["id"]
+                        expected_storage_id = _observed_storage_rollback_id(
+                            manager, instance, active_storage_id, storage_restarted,
+                        )
+                        replacement, missing_bot = (
+                            _stopped_bot_rollback_target(manager, instance, expected_storage_id, candidate_id, states)
+                            if recreating_stopped else (None, False)
+                        )
                         if promoted:
                             switch_public(manager.root, target, previous)
                         # Do not restart through changed credentials, labels,
                         # mounts or containers, even on the rollback path.
                         expected = instance
-                        if replacement:
-                            recreate_stopped_bot(manager, instance, replacement)
+                        if replacement or missing_bot:
+                            if replacement:
+                                recreate_stopped_bot(manager, instance, replacement)
+                            else:
+                                if (owned_file(manager.root / ".env", private=True) != instance.raw_config
+                                        or backup.container(manager.session, manager.product.bot_container) is not None):
+                                    raise ValueError("Bot 身份、运行状态或配置已变化；停止重建")
+                                _create_stopped_bot(manager)
                             restored_bot = backup.container(manager.session, manager.product.bot_container)
-                            if restored_bot["running"]:
+                            if not restored_bot or restored_bot["running"]:
                                 raise ValueError("原 Bot 未保持停止状态")
                             expected = copy(instance)
-                            expected.container_ids = (restored_bot["id"], instance.container_ids[1])
+                            expected.container_ids = (restored_bot["id"], expected_storage_id)
+                        elif expected_storage_id != instance.container_ids[1]:
+                            expected = copy(instance)
+                            expected.container_ids = (instance.container_ids[0], expected_storage_id)
                         manager.recheck(expected)
                         for service, name in ((manager.product.key, manager.product.storage_container),
                                               (manager.product.bot_service, manager.product.bot_container)):

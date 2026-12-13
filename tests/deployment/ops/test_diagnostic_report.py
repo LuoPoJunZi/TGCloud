@@ -140,7 +140,25 @@ class ReportTests(unittest.TestCase):
             manager.status.side_effect = None
             manager.status.return_value = SimpleNamespace(state="not_configured")
             self.assertEqual(host.inspect_entry(instance, session), ("HTTPS 管理入口", "未配置"))
+            manager.status.return_value = SimpleNamespace(state="nat_unconfirmed", warnings=())
+            self.assertEqual(host.inspect_entry(instance, session), ("HTTPS 管理入口", "本机检查通过，公网 NAT 映射待核对"))
+            manager.status.assert_called_with(inspect_only=True)
             manager.configure.assert_not_called()
+
+    def test_compose_nat_unconfirmed_entry_status_and_advice(self):
+        _, instance, session = self.report_fixture()
+        instance.deployment_mode = "compose"
+        instance.validate = Mock()
+        with patch("tgcloud.compose.access.read_access", return_value={"mode": "managed", "domain": "cd.example.com"}), \
+                patch("tgcloud.compose.https.ComposeInstance", return_value=instance), \
+                patch("tgcloud.compose.https.ComposeProxyManager") as proxy_factory:
+            proxy_factory.return_value.inspect_status.return_value = SimpleNamespace(state="nat_unconfirmed")
+            status = host.inspect_entry(instance, session)
+        self.assertEqual(status, ("HTTPS 管理入口", "本机检查通过，公网 NAT 映射待核对"))
+        with patch.object(host, "inspect_entry", return_value=status):
+            report = host.collect(instance, session)
+        self.assertIn("本机检查通过，公网 NAT 映射待核对", report)
+        self.assertIn("HTTPS 与管理", report)
 
     def test_lan_identity_and_checks_are_required_without_proxy_mutations(self):
         _, instance, session = self.report_fixture()

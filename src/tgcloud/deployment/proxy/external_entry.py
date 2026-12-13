@@ -47,7 +47,7 @@ CRON_CONTENT = ("# " + OWNER + "\nSHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local
 
 
 class ExternalEntry:
-    reload_probe_retry_delay = 0
+    reload_probe_retry_delay = 2
 
     def __init__(self, manager, entry: dict | None = None):
         from .manager import PROXY_ROOT

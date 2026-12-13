@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -61,6 +62,24 @@ def state():
 
 def content(text):
     return ("# " + OWNER + "\n" + text + "\n").encode()
+
+
+def _find_openssl() -> str | None:
+    executable = shutil.which("openssl")
+    if executable:
+        return executable
+    candidates: list[Path] = []
+    git = shutil.which("git")
+    if git:
+        candidates.append(Path(git).resolve().parents[1] / "usr/bin/openssl.exe")
+    candidates.extend((
+        Path("C:/Program Files/Git/usr/bin/openssl.exe"),
+        Path("F:/Program Files/Git/usr/bin/openssl.exe"),
+    ))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -325,11 +344,16 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(self.adapter.docker.command.called)
 
     def test_reuse_requires_matching_hostname_even_with_valid_expiry(self):
-        chain, key = self.root / "cert.pem", self.root / "key.pem"
-        env = dict(os.environ, OPENSSL_CONF=os.devnull, SSL_CERT_FILE=str(chain))
+        executable = _find_openssl()
+        if executable is None:
+            self.skipTest("OpenSSL is unavailable in this environment")
+        chain, key, conf = self.root / "cert.pem", self.root / "key.pem", self.root / "openssl.cnf"
+        conf.write_text("", encoding="utf-8")
+        env = dict(os.environ, OPENSSL_CONF=str(conf), SSL_CERT_FILE=str(chain))
 
         def command(args):
-            result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=15, check=False)
+            resolved = [executable, *args[1:]] if args and args[0] == "openssl" else args
+            result = subprocess.run(resolved, env=env, capture_output=True, text=True, timeout=15, check=False)
             if result.returncode:
                 raise ValueError(result.stderr)
             return result.stdout
@@ -424,6 +448,75 @@ class LifecycleTests(unittest.TestCase):
         saved = self.current["entry"]["certificates"][domain]
         self.assertFalse(saved["pending_load"])
         self.assertEqual(saved["loaded"], "e" * 64)
+
+    def test_external_entry_renewal_retries_loaded_certificate_on_base_adapter(self):
+        domain = "cd.example.com"
+        self.current = self.target()
+        adapter = ExternalEntry(self.manager, entry())
+        adapter.preflight = Mock()
+        adapter.context = Mock(return_value={})
+        adapter.check_backend = Mock()
+        adapter.docker = Mock()
+        adapter.certbot = Mock()
+        cert = adapter.new_certificate(domain, "tgcloud", "/cert/chain.pem", "/cert/key.pem")
+        cert["loaded"] = "d" * 64
+        adapter.entry["certificates"][domain] = cert
+        adapter.disk_fingerprint = Mock(side_effect=["d" * 64, "e" * 64, "e" * 64])
+        adapter.check_route = Mock(side_effect=[ValueError("old certificate"), None])
+        with patch("tgcloud.deployment.proxy.external_entry.time.sleep") as sleep:
+            adapter.maintain()
+        sleep.assert_called_once_with(2)
+        adapter.certbot.assert_called_once()
+        adapter.docker.reload.assert_called_once()
+        self.assertEqual(adapter.check_route.call_count, 2)
+        saved = self.current["entry"]["certificates"][domain]
+        self.assertFalse(saved["pending_load"])
+        self.assertEqual(saved["loaded"], "e" * 64)
+
+    def test_manager_inspect_only_and_proxy_check_report_nat_unconfirmed(self):
+        from tgcloud.cli.management import Management
+        from tgcloud.deployment.proxy.manager import DomainProxyManager
+
+        current = self.target()
+        domain = "cd.example.com"
+        current["entry"]["certificates"][domain] = ExternalEntry.new_certificate(domain, "tgcloud", "/cert/chain.pem", "/cert/key.pem")
+        manager = DomainProxyManager(SimpleNamespace(hold_lock=lambda *_: nullcontext()), CLOUDDRIVE2_PRODUCT, {"vps_host": "127.0.0.1"}, Mock())
+        manager.read_state = Mock(return_value=current)
+        manager.probe = Mock(return_value=ProxyEnvironment("OK", "OK", "OWN", "OWN", ("8.8.8.8",), (), ("10.0.0.80",)))
+        adapter = ExternalEntry(manager, current["entry"])
+        adapter.preflight = Mock()
+        adapter.verify = Mock()
+        adapter.schedule_healthy = Mock(return_value=True)
+        manager.external_entry = Mock(return_value=adapter)
+
+        self.assertEqual(manager.status(current).state, "running_error")
+        self.assertEqual(manager.status(current, inspect_only=True).state, "nat_unconfirmed")
+
+        fake_cli_manager = SimpleNamespace(
+            prepare=Mock(), read_state=Mock(return_value=current),
+            external_entry=Mock(return_value=adapter),
+            status=Mock(side_effect=manager.status),
+        )
+        logged = []
+        with patch("tgcloud.cli.proxy.preflight.validate_host"), \
+                patch("tgcloud.cli.proxy.LocalSession"), \
+                patch("tgcloud.deployment.architecture.check_docker"), \
+                patch("tgcloud.cli.proxy.SafeLog", return_value=logged.append), \
+                patch("tgcloud.cli.proxy.DomainProxyManager", return_value=fake_cli_manager):
+            self.assertEqual(main(["check"]), 0)
+        fake_cli_manager.status.assert_called_once_with(current, inspect_only=True)
+
+        proxy = Mock()
+        proxy.status.return_value = SimpleNamespace(
+            domain=domain, state="nat_unconfirmed", statuses=(), warnings=(), markers=(),
+        )
+        mgmt = Management(CLOUDDRIVE2_PRODUCT, Mock(), logged.append, SimpleNamespace(ask=Mock()), "/opt/tgcloud")
+        mgmt.heading = Mock()
+        mgmt.show_containers = Mock()
+        mgmt.mode = Mock(return_value=None)
+        mgmt.proxy = Mock(return_value=proxy)
+        mgmt.status(SimpleNamespace(directory=Path("/opt/tgcloud")))
+        proxy.status.assert_called_once_with(inspect_only=True)
 
     def test_compose_nat_inspection_checks_tls_without_authorizing_writes(self):
         current = self.target()

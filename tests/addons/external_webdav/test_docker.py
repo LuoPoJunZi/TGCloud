@@ -41,6 +41,56 @@ class ExternalNginxFixtureTests(unittest.TestCase):
         self.assertIn(target["auth_file"], "\n".join(files.values()))
 
 
+class WaitForNginxTests(unittest.TestCase):
+    def setUp(self):
+        self.case = ExternalNginxTests("test_both_editions_readonly_gate_range_encoding_and_rotation")
+
+    def _run_wait(self, request, *, times):
+        tick = iter(times)
+
+        def monotonic():
+            return next(tick)
+
+        running = subprocess.CompletedProcess(["docker", "inspect"], 0, stdout="running exit=0 oom=false\n", stderr="")
+        logs = subprocess.CompletedProcess(["docker", "logs"], 0, stdout="", stderr="")
+        with patch("tests.addons.external_webdav.test_docker.time.monotonic", side_effect=monotonic), \
+                patch("tests.addons.external_webdav.test_docker.time.sleep"), \
+                patch("tests.addons.external_webdav.test_docker.subprocess.run", side_effect=lambda args, **_: logs if args[1] == "logs" else running):
+            self.case.wait_for_nginx("fixture-nginx", request)
+
+    def test_retries_transient_remote_disconnect_and_accepts_deadline_404(self):
+        attempts = 0
+
+        def request(method, path, timeout=1):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise http.client.RemoteDisconnected("closed during worker startup")
+            if attempts == 2:
+                raise ConnectionRefusedError("starting")
+            return (404, b"", {})
+
+        self._run_wait(request, times=[0.0, 0.1, 0.2, 0.3, 1.0, 1.1, 1.2, 14.9, 14.95])
+        self.assertEqual(attempts, 3)
+
+    def test_ssl_and_protocol_errors_fail_immediately(self):
+        for exc_factory, expected_name in (
+            (lambda: ssl.SSLCertVerificationError("bad cert"), "SSLCertVerificationError"),
+            (lambda: http.client.BadStatusLine("bad status"), "BadStatusLine"),
+        ):
+            with self.subTest(expected=expected_name):
+                attempts = 0
+
+                def request(method, path, timeout=1, make_exc=exc_factory):
+                    nonlocal attempts
+                    attempts += 1
+                    raise make_exc()
+
+                with self.assertRaisesRegex(AssertionError, expected_name):
+                    self._run_wait(request, times=[0.0, 0.1, 0.2, 0.3])
+                self.assertEqual(attempts, 1)
+
+
 @unittest.skipUnless(ENABLED, "Requires explicit disposable Linux Docker integration environment")
 class ExternalNginxTests(unittest.TestCase):
     def docker(self, *args):
@@ -71,14 +121,17 @@ class ExternalNginxTests(unittest.TestCase):
                 break
             try:
                 status = request("GET", "/", timeout=min(1, remaining))[0]
-                if status == 404 and time.monotonic() <= deadline:
+                if status == 404:
                     return
                 last = f"HTTP {status}"
-            except (ssl.SSLCertVerificationError, http.client.HTTPException) as exc:
+            except ssl.SSLCertVerificationError as exc:
                 last = type(exc).__name__
                 break
-            except OSError as exc:
+            except (http.client.RemoteDisconnected, OSError) as exc:
                 last = type(exc).__name__
+            except http.client.HTTPException as exc:
+                last = type(exc).__name__
+                break
             time.sleep(max(0, min(0.25, deadline - time.monotonic())))
 
         reason = "timed out after 15s" if time.monotonic() >= deadline else "startup failed"

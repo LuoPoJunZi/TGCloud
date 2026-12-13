@@ -254,7 +254,7 @@ class Management:
             self.log(f"访问模式：内网 HTTP\n管理地址：http://{saved['bind_ip']}:{self.product.management_port}\n入口检查：本机通过")
             self.log("证书：不适用；局域网访问仍需另一设备验证。")
         else:
-            self.show_proxy_report(self.proxy().status())
+            self.show_proxy_report(self.proxy().status(inspect_only=True))
 
     def logs(self, instance):
         self.heading("查看运行日志", instance)
@@ -381,7 +381,7 @@ class Management:
             return False
         if action == "1":
             self.log("正在检查 HTTPS，请稍候……")
-            self.show_proxy_report(self.proxy().status())
+            self.show_proxy_report(self.proxy().status(inspect_only=True))
         elif action == "2":
             manager = self.proxy()
             state = manager.read_state()

@@ -140,7 +140,7 @@ def read_record(path: Path) -> dict | None:
 
 
 def validate_record(item: dict) -> dict:
-    """Versioned metadata contract, separate from private filesystem checks."""
+    """Versioned metadata contract, with canonical path checks on instance_dir."""
     required = {"schema", "owner", "edition", "instance_dir", "domain", "username", "bot_root", "target_dir",
                 "binding", "phase", "scope_verification", "backend_image", "revision"}
     schema = item.get("schema") if isinstance(item, dict) else None
