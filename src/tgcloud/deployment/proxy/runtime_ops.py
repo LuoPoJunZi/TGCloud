@@ -101,7 +101,10 @@ class _ProxyRuntimeMixin:
         files["docker-compose.yml"] = render_compose(active_domains, external_auth=external_auth)
         remote = self._upload_files(files)
         try:
-            code, _ = self._run(install_config_command(remote, external_auth=external_auth), timeout=180)
+            code, _ = self._run(
+                install_config_command(remote, external_auth=external_auth, proxy_root=self._proxy_root()),
+                timeout=180,
+            )
             if code != 0:
                 raise RuntimeError("无法安装共享代理配置。")
             self._expected_compose_sha256 = hashlib.sha256(files["docker-compose.yml"].encode("utf-8")).hexdigest()

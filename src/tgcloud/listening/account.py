@@ -15,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from tgcloud.config import Settings
-from tgcloud.listening.transport import ListeningClient
 from tgcloud.persistence.paths import database_path
 from tgcloud.persistence.sqlite import TaskDB
 from tgcloud.version import VERSION
@@ -100,7 +99,9 @@ def session_lock(settings: Settings) -> Iterator[Path]:
         os.close(fd)
 
 
-def client(settings: Settings, path: Path | str) -> ListeningClient:
+def client(settings: Settings, path: Path | str) -> Any:
+    from tgcloud.listening.transport import ListeningClient
+
     return ListeningClient(
         str(path),
         settings.api_id,

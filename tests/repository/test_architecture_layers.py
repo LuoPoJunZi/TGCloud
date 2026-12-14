@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import ast
 import collections
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -442,6 +445,8 @@ class LocalImportHygieneTests(unittest.TestCase):
     EXEMPT_TOP_LEVEL_MODULES = frozenset({"fcntl", "termios", "psutil", "telethon"})
     EXEMPT_LOCAL_IMPORTS = frozenset({
         ("compose/runtime.py", "tgcloud.domain.classification"),
+        ("listening/account.py", "tgcloud.listening.transport"),
+        ("transfer/recovery.py", "tgcloud.listening.service"),
     })
 
     def test_non_exempt_modules_have_no_legacy_function_local_imports(self):
@@ -473,6 +478,36 @@ class LocalImportHygieneTests(unittest.TestCase):
             tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
             visit(tree, in_func=False, rel=rel)
         self.assertEqual(violations, [])
+
+    def test_offline_cli_modules_import_without_telethon(self):
+        script = """
+import importlib
+import sys
+
+class BlockTelethon:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "telethon" or fullname.startswith("telethon."):
+            raise ModuleNotFoundError("No module named 'telethon'", name="telethon")
+        return None
+
+sys.meta_path.insert(0, BlockTelethon())
+for mod in ("tgcloud.listening.account", "tgcloud.transfer.recovery", "tgcloud.transfer.scheduler", "tgcloud.transfer.upload"):
+    importlib.import_module(mod)
+print("NO_TELETHON_IMPORTS_OK")
+"""
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(ROOT / "src")
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("NO_TELETHON_IMPORTS_OK", result.stdout)
 
 
 class TypeAnnotationCoverageTests(unittest.TestCase):

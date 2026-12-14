@@ -157,9 +157,10 @@ printf 'TGCLOUD_PROXY_DNS_A=%s\\nTGCLOUD_PROXY_DNS_AAAA=%s\\nTGCLOUD_PROXY_LOCAL
     )
 
 
-def _certbot_mount_check_command() -> str:
+def _certbot_mount_check_command(*, proxy_root: str | None = None) -> str:
     # This standard-library reader never prints Docker input or private paths.
     # Use the same contract as Compose and strict resource ownership checks.
+    root_dir = PROXY_ROOT if proxy_root is None else proxy_root
     program = f"""import json, sys
 try:
     actual = {{}}
@@ -170,7 +171,7 @@ try:
         if mount.get('Type') != 'bind' or destination in actual:
             sys.exit(1)
         actual[destination] = mount.get('Source')
-    sys.exit(0 if actual == {certbot_bindings(PROXY_ROOT)!r} else 1)
+    sys.exit(0 if actual == {certbot_bindings(root_dir)!r} else 1)
 except Exception:
     sys.exit(1)
 """
@@ -178,8 +179,9 @@ except Exception:
             + " " + PROXY_CERTBOT_CONTAINER + " | python3 -c " + shlex.quote(program))
 
 
-def status_command(product: ProductProfile, domain: str) -> str:
+def status_command(product: ProductProfile, domain: str, *, proxy_root: str | None = None) -> str:
     domain = validate_domain(domain)
+    root_dir = PROXY_ROOT if proxy_root is None else proxy_root
     certificate_path = f"/etc/letsencrypt/live/{domain}/fullchain.pem"
     certificate_check = (
         f"docker exec {PROXY_CERTBOT_CONTAINER} python -c "
@@ -189,7 +191,7 @@ def status_command(product: ProductProfile, domain: str) -> str:
     return "bash -c " + shlex.quote(
         f"""
 set +u
-root={shlex.quote(PROXY_ROOT)}
+root={shlex.quote(root_dir)}
 core=FAILED
 ports=FAILED
 nginx=FAILED
@@ -206,7 +208,7 @@ if docker inspect {shlex.quote(product.storage_container)} >/dev/null 2>&1 \
   && curl -fsS --max-time 5 http://127.0.0.1:{product.management_port}/ >/dev/null 2>&1; then core=OK; else core=FAILED; fi
 if [[ "$(docker inspect --format '{{{{.State.Running}}}}' {PROXY_NGINX_CONTAINER} 2>/dev/null || true)" == true ]]; then nginx=OK; else nginx=FAILED; fi
 if [[ "$(docker inspect --format '{{{{.State.Running}}}}' {PROXY_CERTBOT_CONTAINER} 2>/dev/null || true)" == true ]] \
-  && ({_certbot_mount_check_command()}) >/dev/null 2>&1; then certbot=OK; else certbot=FAILED; fi
+  && ({_certbot_mount_check_command(proxy_root=root_dir)}) >/dev/null 2>&1; then certbot=OK; else certbot=FAILED; fi
 if [[ -s "$root/certbot/letsencrypt/renewal/{domain}.conf" ]]; then renewal=OK; else renewal=FAILED; fi
 managed_pids=" $(docker top {PROXY_NGINX_CONTAINER} -eo pid 2>/dev/null | awk 'NR > 1 {{print $1}}' | paste -sd' ' -) "
 owns_port() {{
@@ -273,17 +275,20 @@ def verification_statuses(markers: dict[str, str]) -> tuple[tuple[str, str], ...
     return tuple((title, "通过" if markers.get(key) == "OK" else "失败") for title, key in mapping)
 
 
-def install_config_command(remote: str, *, external_auth: bool = False) -> str:
+def install_config_command(
+    remote: str, *, external_auth: bool = False, proxy_root: str | None = None
+) -> str:
     """Render the privileged, syntax-checkable config installation transaction."""
     # The remote path is random, privately created with mode 0700, and never user supplied.
     if not re.fullmatch(
         r"/tmp/tgcloud-proxy-[0-9a-f]{32}", remote  # nosec B108
     ):
         raise ValueError("共享代理临时目录格式不正确。")
+    root_dir = PROXY_ROOT if proxy_root is None else proxy_root
     auth_mount = '-v "$root/external-auth:/etc/nginx/external-auth:ro"' if external_auth else ""
     script = f"""
 set -e
-root={shlex.quote(PROXY_ROOT)}
+root={shlex.quote(root_dir)}
 install -d -m 700 "$root" "$root/state" "$root/nginx" "$root/nginx/conf.d" "$root/certbot" "$root/certbot/letsencrypt" "$root/certbot/lib" "$root/certbot/log" "$root/certbot/status"
 # Nginx workers run without root. Only the public ACME challenge webroot is
 # traversable; account data, private keys and Certbot state remain mode 0700.
@@ -315,14 +320,15 @@ mv "$root/docker-compose.yml.next" "$root/docker-compose.yml"
     return "bash -c " + shlex.quote(script)
 
 
-def proxy_lock_command() -> str:
+def proxy_lock_command(*, proxy_root: str | None = None) -> str:
     """Hold one VPS-wide flock until the owning SSH channel is released."""
+    root_dir = PROXY_ROOT if proxy_root is None else proxy_root
     return "bash -c " + shlex.quote(f"""
 set -eu
 umask 077
 command -v flock >/dev/null 2>&1 || {{ printf 'TGCLOUD_REMOTE_LOCK=UNAVAILABLE\\n'; exit 69; }}
-install -d -m 700 {PROXY_ROOT}
-exec 9>{PROXY_ROOT}/transaction.lock
+install -d -m 700 {shlex.quote(root_dir)}
+exec 9>{shlex.quote(root_dir + "/transaction.lock")}
 flock -n 9 || {{ printf 'TGCLOUD_REMOTE_LOCK=BUSY\\n'; exit 75; }}
 trap 'exit 0' HUP INT TERM
 printf 'TGCLOUD_REMOTE_LOCK=ACQUIRED\\n'

@@ -15,7 +15,6 @@ from tgcloud.domain.errors import (
     unfinished_staging_path,
 )
 from tgcloud.domain.states import FAILED_STATES
-from tgcloud.listening import service as listening_service
 from tgcloud.monitoring.watchdog import DownloadGuard
 
 
@@ -94,7 +93,9 @@ async def _release_retained_copy(self: Any, task: dict[str, Any]) -> None:
             if not local_copy_complete(task, self.settings.download_dir):
                 raise ValueError("暂存文件无法核验")
             guard = DownloadGuard(self, task_id)
-            source = listening_service.task_source(self, task)
+            from tgcloud.listening.service import task_source
+
+            source = task_source(self, task)
             message = await guard.run(source.get_messages(task["chat_id"], ids=task["message_id"]))
             if not message or not message.media:
                 raise ValueError("Telegram 原附件不可读")

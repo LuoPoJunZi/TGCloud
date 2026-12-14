@@ -78,7 +78,7 @@ class _ProxyMaintenanceMixin:
     def manage_backups(self, action: str, *, keep: int = 5, plan: str = "") -> dict:
         if action not in {"list", "prune-preview", "prune"}:
             raise ValueError("未知备份管理操作。")
-        with self.session.hold_lock(proxy_lock_command(), sudo=self.use_sudo):
+        with self.session.hold_lock(proxy_lock_command(proxy_root=self._proxy_root()), sudo=self.use_sudo):
             markers = self._backup_helper(action, keep=keep, plan=plan)
             try:
                 if action == "list":
@@ -103,7 +103,7 @@ class _ProxyMaintenanceMixin:
         if adapter:
             if action in {"renew", "renew_dry_run"}:
                 return adapter.maintain(dry_run=action == "renew_dry_run")
-            with self.session.hold_lock(proxy_lock_command(), sudo=self.use_sudo):
+            with self.session.hold_lock(proxy_lock_command(proxy_root=self._proxy_root()), sudo=self.use_sudo):
                 if action == "backup":
                     return "外部入口私密元数据／专属站点备份：" + str(adapter.backup(self.read_state())) + "；证书仍保留在原挂载中，不复制其他项目私钥。"
                 if action in {"check", "drill"}:
@@ -112,7 +112,7 @@ class _ProxyMaintenanceMixin:
         # Explicit local-only maintenance; never restore over running services.
         if action not in {"backup", "check", "drill", "renew_dry_run"}:
             raise ValueError("未知的共享代理维护操作。")
-        with self.session.hold_lock(proxy_lock_command(), sudo=self.use_sudo):
+        with self.session.hold_lock(proxy_lock_command(proxy_root=self._proxy_root()), sudo=self.use_sudo):
             state = self.read_state()
             if action == "renew_dry_run":
                 item = state["domains"].get(self.product.key)

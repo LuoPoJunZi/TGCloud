@@ -80,17 +80,53 @@ from .rendering import (
 )
 from .runtime_ops import _ProxyRuntimeMixin
 from .scripts import (
-    _certbot_mount_check_command,  # noqa: F401 - re-exported for compatibility
+    _certbot_mount_check_command as _scripts_certbot_mount_check_command,
+)
+from .scripts import (
     command_failure_summary,
     defer_interruptions,
     environment_probe_command,
-    install_config_command,
-    proxy_lock_command,
     raise_missing_host_tools,
-    status_command,
     verification_statuses,
 )
+from .scripts import (
+    install_config_command as _scripts_install_config_command,
+)
+from .scripts import (
+    proxy_lock_command as _scripts_proxy_lock_command,
+)
+from .scripts import (
+    status_command as _scripts_status_command,
+)
 from .webdav_probe import check_public_denials
+
+
+def _certbot_mount_check_command(*, proxy_root: str | None = None) -> str:
+    return _scripts_certbot_mount_check_command(
+        proxy_root=PROXY_ROOT if proxy_root is None else proxy_root
+    )
+
+
+def status_command(product: ProductProfile, domain: str, *, proxy_root: str | None = None) -> str:
+    return _scripts_status_command(
+        product, domain, proxy_root=PROXY_ROOT if proxy_root is None else proxy_root
+    )
+
+
+def install_config_command(
+    remote: str, *, external_auth: bool = False, proxy_root: str | None = None
+) -> str:
+    return _scripts_install_config_command(
+        remote,
+        external_auth=external_auth,
+        proxy_root=PROXY_ROOT if proxy_root is None else proxy_root,
+    )
+
+
+def proxy_lock_command(*, proxy_root: str | None = None) -> str:
+    return _scripts_proxy_lock_command(
+        proxy_root=PROXY_ROOT if proxy_root is None else proxy_root
+    )
 
 
 class RemoteLike(Protocol):
@@ -305,7 +341,10 @@ fi
         if native is not None:
             code, output, markers = native
         else:
-            code, output = self._run(status_command(self.product, domain), timeout=90)
+            code, output = self._run(
+                status_command(self.product, domain, proxy_root=self._proxy_root()),
+                timeout=90,
+            )
             markers = parse_markers(output)
         if code != 0 or markers.get("PROXY_STATUS") != "OK":
             self.log(

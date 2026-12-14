@@ -25,8 +25,10 @@ from tgcloud.deployment.proxy.manager import (
     DomainProxyManager,
     ProxyReport,
     empty_state,
+    install_config_command,
     proxy_lock_command,
     state_with_route,
+    status_command,
 )
 from tgcloud.domain.ports import DestinationProbe
 from tgcloud.storage.rclone import RcloneClient
@@ -118,6 +120,18 @@ class RemoteLockTests(unittest.TestCase):
                 holder.stderr.close()
                 if not holder.stdin.closed:
                     holder.stdin.close()
+
+    def test_proxy_script_commands_honor_patched_manager_proxy_root(self):
+        with patch("tgcloud.deployment.proxy.manager.PROXY_ROOT", "/tmp/custom-proxy-root"):
+            commands = (
+                proxy_lock_command(),
+                status_command(CLOUDDRIVE2_PRODUCT, "files.example.test"),
+                install_config_command("/tmp/tgcloud-proxy-" + "a" * 32),
+            )
+        for command in commands:
+            with self.subTest(command=command[:48]):
+                self.assertIn("/tmp/custom-proxy-root", command)
+                self.assertNotIn("/opt/tgcloud-proxy", command)
 
 
 class ProxyReviewTests(unittest.TestCase):

@@ -18,7 +18,7 @@ from unittest.mock import Mock, patch
 from tests.fixtures import ROOT
 from tests.fixtures.local_project import host_source
 from tests.fixtures.local_project import source as project_source
-from tgcloud.addons.external_webdav import entry, releases
+from tgcloud.addons.external_webdav import entry, releases, runtime_bundle
 from tgcloud.deployment import configuration, runtime
 from tgcloud.deployment.instances import Instance
 from tgcloud.deployment.profiles import PRODUCTS
@@ -41,7 +41,7 @@ class EntryTests(unittest.TestCase):
         # CI fixtures belong to the test user, not root. Simulate only that
         # ownership; preserve all real mode/path checks. Test the root policy
         # separately below rather than relaxing production validation.
-        original = entry._check_ownership
+        original = runtime_bundle._check_ownership
 
         def fixture_owner(info, **options):
             if os.name == "posix" and info.st_uid == os.getuid():
@@ -50,6 +50,7 @@ class EntryTests(unittest.TestCase):
 
         self.addCleanup(patch.stopall)
         patch.object(entry.config, "ROOT", self.root).start()
+        patch.object(runtime_bundle, "_check_ownership", side_effect=fixture_owner).start()
         patch.object(entry, "_check_ownership", side_effect=fixture_owner).start()
         patch.object(entry.os, "geteuid", return_value=0, create=True).start()
         checked = configuration.checked_directory
@@ -555,6 +556,19 @@ class OwnershipPolicyTests(unittest.TestCase):
                     entry._check_ownership(SimpleNamespace(st_uid=uid, st_mode=mode), private=private)
             entry._check_ownership(SimpleNamespace(st_uid=0, st_mode=0o600), private=True)
             entry._check_ownership(SimpleNamespace(st_uid=0, st_mode=0o755))
+
+    def test_safe_path_invokes_runtime_bundle_ownership_check_when_patched(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            path = root / "private.json"
+            path.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(runtime_bundle.os, "name", "posix"),
+                patch.object(runtime_bundle, "_check_ownership") as check,
+            ):
+                runtime_bundle._safe_path(path, private=True)
+        self.assertGreaterEqual(check.call_count, 1)
+        self.assertTrue(any(call.kwargs.get("private") is True for call in check.call_args_list))
 
 
 if __name__ == "__main__":
