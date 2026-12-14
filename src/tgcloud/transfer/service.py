@@ -6,6 +6,7 @@ from collections import deque
 from typing import Any
 
 from tgcloud.config import Settings
+from tgcloud.domain.ports import Destination, MediaSource, TaskRepository
 from tgcloud.monitoring.progress import _record_progress, _stage_rate
 from tgcloud.monitoring.resources import (
     AdaptiveWindow,
@@ -21,7 +22,6 @@ from tgcloud.transfer.actions import (
 )
 from tgcloud.transfer.destination import _destination_loop, _probe_destination_once
 from tgcloud.transfer.download import _download_one
-from tgcloud.transfer.ports import Destination, MediaSource, TaskRepository
 from tgcloud.transfer.recovery import _local_complete, _resume_remote, _retry_task
 from tgcloud.transfer.scheduler import (
     _destination_ready,
@@ -59,7 +59,7 @@ class TaskService:
     def __init__(
         self, settings: Settings, *, source: MediaSource | None = None,
         destination: Destination, client: MediaSource, repository: TaskRepository, monitor: ResourceMonitor,
-    ):
+    ) -> None:
         self.settings = settings
         self.log = logging.getLogger("tgcloud")
         self.db = repository

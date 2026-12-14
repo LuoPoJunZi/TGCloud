@@ -7,37 +7,44 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any, Protocol
 
-from tgcloud.cli import host_cli, terminal
-from tgcloud.cli.presentation import InstallerLog, OperationReport
 from tgcloud.deployment import (
     architecture,
     configuration,
+    host_cli,
     instances,
     local_source,
-    payload,
     preflight,
     releases,
     runtime,
+    runtime_installer,
 )
 from tgcloud.deployment.host import LocalSession, SafeLog, edition_lock
 from tgcloud.deployment.lifecycle import upgrade
 from tgcloud.deployment.ops import diagnostics, readiness
+from tgcloud.deployment.proxy import external_entry, selection
 from tgcloud.deployment.proxy.manager import (
     DomainProxyManager,
     validate_domain,
     validate_email,
 )
+from tgcloud.deployment.proxy.selection import confirm_nat_public_ipv4
 from tgcloud.deployment.proxy.state import (
     MISSING_PUBLIC_DNS,
     dns_diagnostic,
     nat_public_ipv4_candidate,
     public_endpoint_error,
 )
+from tgcloud.deployment.ui import terminal
+from tgcloud.deployment.ui.presentation import InstallerLog, OperationReport
 
-if TYPE_CHECKING:
-    from tgcloud.deployment.lifecycle.lan import Plan as LanPlan
+
+class _InstallPlan(Protocol):
+    instance: instances.Instance
+    action: str
+    config: dict[str, str]
+    feedback: OperationReport | None
 
 
 @dataclass
@@ -81,7 +88,7 @@ def native_summary(feedback: OperationReport, directory: Path) -> bool:
 
 
 @contextmanager
-def execution_feedback(plan, release, session, log, *, mode, source: Path | None = None):
+def execution_feedback(plan: Any, release: Any, session: Any, log: Any, *, mode: str, source: Path | None = None) -> Any:
     instance = plan.instance
     target = release.version if plan.action in {"install", "upgrade"} else instance.version
     feedback = OperationReport(instance.product.key, "TGCloud", instance.version, target, plan.action, mode)
@@ -133,7 +140,7 @@ def make_plan(
     action = upgrade.prepare_plan(instance, release, source, old_source, session)
     manager = DomainProxyManager(
         session, instance.product, {"vps_host": "127.0.0.1", "install_dir": str(instance.directory)}, log,
-        confirm_public_ipv4=(lambda domain, environment: terminal.confirm_nat_public_ipv4(ui, domain, environment, log))
+        confirm_public_ipv4=(lambda domain, environment: confirm_nat_public_ipv4(ui, domain, environment, log))
         if ui is not None else None,
     )
     manager.installer_source = source
@@ -165,8 +172,7 @@ def make_plan(
                     observed = manager.probe(plan.domain)
             old_route = state["domains"].get(instance.product.key, {})
             plan.email = old_route.get("email", "") or ui.ask("Let's Encrypt 邮箱（可留空）", validate=validate_email)
-            from tgcloud.cli.proxy import select_entry
-            select_entry(manager, ui, plan.domain, proxy_options, environment=observed)
+            selection.select_entry(manager, ui, plan.domain, proxy_options, environment=observed)
             if any(item["domain"] == plan.domain for key, item in state["domains"].items() if key != instance.product.key):
                 raise ValueError("该域名已由另一个实例使用")
             if instance.present:
@@ -196,7 +202,7 @@ def make_plan(
     return plan
 
 
-def apply_base(plan: Plan | LanPlan, release: releases.Release, source: Path, session: LocalSession, log: SafeLog) -> None:
+def apply_base(plan: Plan | _InstallPlan, release: releases.Release, source: Path, session: LocalSession, log: SafeLog) -> None:
     instance = plan.instance
     if plan.action not in {"install", "upgrade"}:
         return
@@ -204,11 +210,10 @@ def apply_base(plan: Plan | LanPlan, release: releases.Release, source: Path, se
     with tempfile.TemporaryDirectory(prefix="tgcloud-cli-payload-") as private:
         root = Path(private).resolve()
         payload_dir = root / "payload"
-        native_payload = payload.build_install_payload(source, instance.product, payload_dir, release.digest)
+        native_payload = local_source.build_install_payload(source, instance.product, payload_dir, release.digest)
         if isinstance(plan, Plan):
             # Only VPS plans can attach their payload to an existing HTTPS proxy.
-            from tgcloud.deployment.proxy.external_entry import apply_payload_network
-            apply_payload_network(plan.manager, payload_dir / "docker-compose.yml")
+            external_entry.apply_payload_network(plan.manager, payload_dir / "docker-compose.yml")
         marked = native_payload and local_source.native_source("mark", str(payload_dir), release.version, release.digest)
         if not marked:
             local_source.write_marker(payload_dir, local_source.marker_for(payload_dir, release))
@@ -255,7 +260,7 @@ def apply_base(plan: Plan | LanPlan, release: releases.Release, source: Path, se
     upgrade.record_release(instance.directory, release)
 
 
-def verify_destination(plan: Plan | LanPlan, session: LocalSession, log: SafeLog, ui: terminal.Terminal) -> bool:
+def verify_destination(plan: Plan | _InstallPlan, session: LocalSession, log: SafeLog, ui: terminal.Terminal) -> bool:
     if not ui.confirm("运行 WebDAV 写入验收？会创建并清理随机测试文件；请先完成云挂载/专用 WebDAV 用户配置"):
         log("TGCLOUD_CLI_WEBDAV=NOT_RUN；未把基础健康状态当作转存验收通过")
         return False
@@ -304,7 +309,7 @@ def execute_plan(
         if plan.action in {"install", "upgrade"}:
             preflight.resource_check(instance, plan.config, session, log)
         if install_manager:
-            log.cli = runtime.install_release(source, release, log, sync_addons=False, instance_dir=instance.directory)
+            log.cli = runtime_installer.install_release(source, release, log, sync_addons=False, instance_dir=instance.directory)
             feedback.acceptance_tool = host_cli.deployment_tool("install-acceptance", source)
         feedback.stage = "基础安装与升级"
         apply_base(plan, release, source, session, log)

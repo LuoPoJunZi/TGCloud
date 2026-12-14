@@ -18,6 +18,8 @@ def helper_files(root: Path) -> list[str]:
             "domain/__init__.py", "domain/naming.py"))
     if (root / "src/tgcloud/persistence/paths.py").is_file():
         paths.append("src/tgcloud/persistence/paths.py")
+    if (root / "src/tgcloud/domain/readiness_schema.py").is_file():
+        paths.append("src/tgcloud/domain/readiness_schema.py")
     for directory in ("cli", "deployment", "addons"):
         for path in (root / "src/tgcloud" / directory).rglob("*.py"):
             if path.is_symlink() or path.absolute() != path.resolve():

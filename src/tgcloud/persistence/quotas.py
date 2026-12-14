@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from datetime import time as day_time
+from typing import Any
 from zoneinfo import ZoneInfo
 
 ACTIVE = ("reserved", "downloading", "streaming", "uploading", "verifying", "finalizing")
@@ -19,12 +20,12 @@ def day_bounds(now: float, zone_name: str) -> tuple[float, float]:
             datetime.combine(day + timedelta(days=1), day_time(), zone).timestamp())
 
 
-def limits(connection, user_id: int) -> dict:
+def limits(connection: Any, user_id: int) -> dict[str, int]:
     row = connection.execute("SELECT daily_bytes,max_queued,max_active FROM member_quotas WHERE user_id=?", (user_id,)).fetchone()
     return dict(zip(("daily_bytes", "max_queued", "max_active"), row)) if row else {"daily_bytes": 0, "max_queued": 0, "max_active": 0}
 
 
-def usage(connection, user_id: int, now: float, zone_name: str) -> dict:
+def usage(connection: Any, user_id: int, now: float, zone_name: str) -> dict[str, Any]:
     result = limits(connection, user_id)
     # Unlimited legacy users must not require tzdata just to submit a task.
     start, end = day_bounds(now, zone_name)
@@ -43,7 +44,7 @@ def usage(connection, user_id: int, now: float, zone_name: str) -> dict:
     return result
 
 
-def admit(connection, user_id: int, size: int, now: float, zone_name: str, *, task_id: int | None = None) -> None:
+def admit(connection: Any, user_id: int, size: int, now: float, zone_name: str, *, task_id: int | None = None) -> None:
     limit = limits(connection, user_id)
     if not any(limit.values()):
         return
@@ -56,7 +57,7 @@ def admit(connection, user_id: int, size: int, now: float, zone_name: str, *, ta
         raise QuotaExceeded("个人排队数量达到上限；请等待任务处理或取消自己的排队任务")
 
 
-def slot_available(connection, user_id: int, task_id: int) -> bool:
+def slot_available(connection: Any, user_id: int, task_id: int) -> bool:
     limit = limits(connection, user_id)["max_active"]
     if not limit:
         return True
@@ -69,7 +70,7 @@ def slot_available(connection, user_id: int, task_id: int) -> bool:
     return count < limit
 
 
-def configure(connection, user_id: int, values: dict) -> None:
+def configure(connection: Any, user_id: int, values: dict[str, Any]) -> None:
     if not isinstance(values, dict) or set(values) != {"daily_bytes", "max_queued", "max_active"}:
         raise ValueError("配额配置字段无效")
     if any(type(value) is not int or value < 0 for value in values.values()) or values["daily_bytes"] > 2**60 or max(values["max_queued"], values["max_active"]) > 100000:

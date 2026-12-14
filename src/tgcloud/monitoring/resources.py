@@ -25,7 +25,7 @@ class ResourceSnapshot:
 
 
 class ResourceMonitor:
-    def __init__(self, download_dir: Path, **directories: Path):
+    def __init__(self, download_dir: Path, **directories: Path) -> None:
         self.download_dir = download_dir
         self.directories = {"暂存": download_dir, **directories}
         self._cpu_samples: deque[float] = deque(maxlen=5)
@@ -73,7 +73,7 @@ class ResourceMonitor:
 class AdaptiveWindow:
     """Feedback-based task window with no user-defined fixed task count."""
 
-    def __init__(self, settings: Settings, name: str):
+    def __init__(self, settings: Settings, name: str) -> None:
         self.settings = settings
         self.name = name
         self.value = 1

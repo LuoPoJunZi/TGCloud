@@ -11,9 +11,12 @@ import os
 import stat
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from tgcloud.addons.external_webdav import config
 from tgcloud.deployment.profiles import require_product
+from tgcloud.deployment.proxy import lan
+from tgcloud.deployment.proxy.state import validate_domain
 
 LIMIT = 1024 * 1024
 
@@ -25,7 +28,7 @@ class Root:
     reason: str = ""
 
 
-def unique_object(pairs):
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = {}
     for name, value in pairs:
         if name in result:
@@ -34,7 +37,7 @@ def unique_object(pairs):
     return result
 
 
-def clouddrive2_root(instance) -> str:
+def clouddrive2_root(instance: Any) -> str:
     directory = Path(instance.directory) / "clouddrive/config"
     path = directory / "webdav_config.json"
     if path.resolve() != path or not path.is_file():
@@ -65,7 +68,7 @@ def clouddrive2_root(instance) -> str:
 
 
 
-def resolve(instance, product, previous=None) -> Root:
+def resolve(instance: Any, product: Any, previous: dict[str, Any] | None = None) -> Root:
     require_product(product)
     try:
         root = clouddrive2_root(instance)
@@ -80,13 +83,11 @@ def resolve(instance, product, previous=None) -> Root:
         return Root(reason="未能自动核实 Bot 账号根目录，请在管理页核对后首次补充一次。")
 
 
-def management_address(instance, product, state) -> str:
+def management_address(instance: Any, product: Any, state: dict[str, Any]) -> str:
     require_product(product)
-    from tgcloud.deployment.proxy.state import validate_domain
     route = state.get("domains", {}).get(product.key)
     if route:
         return "https://" + validate_domain(route["domain"])
-    from tgcloud.deployment.proxy import lan
     saved = lan.load_state(product)
     if saved and saved["install_dir"] == str(instance.directory):
         return f"http://{lan.validate_ip(saved['bind_ip'])}:{product.management_port}"

@@ -7,9 +7,11 @@ import os
 import re
 import stat
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from tgcloud.compose import packaging
 from tgcloud.deployment import local_source
+from tgcloud.version import VERSION
 
 PUBLIC_DIRS = {"build-context", "https-tools", "local-source"}
 # Optional names also recognize recorded files in existing TGCloud deployment roots.
@@ -21,13 +23,46 @@ RESOURCES = {"packaging/compose/docker-compose.clouddrive2.yml", "packaging/comp
              "packaging/external-webdav.json"}
 
 
-def unique_pairs(pairs):
+def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = {}
     for key, value in pairs:
         if key in result:
             raise ValueError("duplicate Compose metadata field")
         result[key] = value
     return result
+
+
+class ComposeError(ValueError):
+    """Fixed operator-facing messages, never configuration values."""
+
+
+def regular(root: Path, name: str) -> Path:
+    path = root / name
+    if path.is_symlink() or path.resolve() != path.absolute() or not path.is_file():
+        raise ComposeError("必要文件缺失或经过链接；停止")
+    return path
+
+
+def metadata(root: Path, *, expected_version: str | None = VERSION) -> dict:
+    regular(root, "docker-compose.yml")
+    path = regular(root, "compose-bundle.json")
+    if path.stat().st_size > 512 * 1024:
+        raise ComposeError("部署包元数据过大")
+    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+    fields = {"format", "https_tools", "mode", "edition", "version", "image", "source_sha256", "project", "files"}
+    if (not isinstance(value, dict) or set(value) != fields
+            or type(value.get("format")) is not int or value["format"] != 4
+            or type(value.get("https_tools")) is not int or value["https_tools"] != 1
+            or value.get("mode") != "compose" or value.get("edition") != "clouddrive2"
+            or value.get("project") != packaging.PROJECT_ID
+            or not isinstance(value.get("version"), str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value["version"])
+            or expected_version is not None and value["version"] != expected_version
+            or not isinstance(value.get("source_sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", value["source_sha256"])
+            or value.get("image") != packaging.image_name(value["source_sha256"])
+            or not isinstance(value.get("files"), dict)):
+        raise ComposeError("需要完整的 TGCloud CloudDrive2 本地源码 Compose format4 部署包")
+    verify_contents(root, value)
+    return value
 
 
 def tree_files(root: Path) -> dict[str, bytes]:
@@ -130,19 +165,18 @@ def verify_contents(root: Path, info: dict) -> dict[str, bytes]:
 
 def candidate(source_path: Path, destination: Path) -> Path:
     """Copy validated bytes, never import or execute candidate Python source."""
-    from tgcloud.compose import runtime
     if source_path.is_symlink() or not source_path.is_absolute() or source_path.resolve() != source_path or not source_path.is_dir():
         raise ValueError("需要不经过链接的本地完整源码或 Compose 包绝对目录")
     if (source_path / "compose-bundle.json").exists():
-        info = runtime.metadata(source_path, expected_version=None)
+        info = metadata(source_path, expected_version=None)
         files = verify_contents(source_path, info)
     else:
         with local_source.snapshot(source_path) as source:
             files = packaging.bundle_files(source.root, source_digest=source.digest, version=source.version)
     packaging.write_bundle(destination, files)
-    runtime.metadata(destination, expected_version=None)
+    metadata(destination, expected_version=None)
     return destination
 
 
-def download(*args, **kwargs):
+def download(*args: Any, **kwargs: Any) -> Any:
     raise ValueError("仅支持本地完整源码或 Compose 包；不下载官方 Release 或镜像")

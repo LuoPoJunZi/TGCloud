@@ -5,115 +5,28 @@ Python or shell code. Ambiguous include contexts are rejected, not guessed.
 """
 from __future__ import annotations
 
-import copy
 import fnmatch
-import hashlib
-import ipaddress
 import json
 import re
 import shlex
-from pathlib import PurePosixPath
+from collections.abc import Iterator
+from typing import Any
 
-from .state import EDITION_BACKEND_PORTS, validate_domain
+from tgcloud.deployment.proxy import webdav_nginx
 
-NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
-HEX = re.compile(r"[0-9a-f]{64}")
-OWNER = "tgcloud.external_docker.v1"
-PREFIX = "tgcloud-"
-
-
-def identifier(value: str) -> str:
-    if not isinstance(value, str) or not NAME.fullmatch(value):
-        raise ValueError("Docker 名称或网络名格式不安全。")
-    return value
-
-
-def absolute_path(value: str) -> str:
-    if (not isinstance(value, str) or not value.startswith("/") or value == "/"
-            or not re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
-            or any(part in {"", ".", ".."} for part in value.split("/")[1:])):
-        raise ValueError("外部入口路径必须为不含链接、空格或特殊字符的绝对路径。")
-    return value
-
-
-def checksum(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def validate_entry(value: dict) -> dict:
-    required = {"mode", "owner", "identity", "mount", "network", "files", "certificates", "revision"}
-    if not isinstance(value, dict) or set(value) != required or value.get("mode") != "external_docker" or value.get("owner") != OWNER:
-        raise ValueError("外部 Docker Nginx 状态归属或字段不受支持。")
-    result = copy.deepcopy(value)
-    identity = result["identity"]
-    fields = {"name", "container_id", "image", "image_id", "project", "service", "working_dir", "config_files", "config_digest"}
-    if not isinstance(identity, dict) or set(identity) != fields:
-        raise ValueError("外部容器身份记录不完整。")
-    identifier(identity["name"])
-    if identity["name"] in {"tgcloud-proxy-nginx", "tgcloud-proxy-certbot"}:
-        raise ValueError("TGCloud 自带代理不能冒充外部代理。")
-    if not HEX.fullmatch(identity["container_id"]) or not HEX.fullmatch(identity["config_digest"]):
-        raise ValueError("外部容器身份／配置摘要无效。")
-    if not isinstance(identity["image_id"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", identity["image_id"]):
-        raise ValueError("外部镜像不可变身份无效。")
-    if not isinstance(identity["image"], str) or not re.fullmatch(r"[A-Za-z0-9_./:@-]{1,512}", identity["image"]):
-        raise ValueError("外部镜像引用无效。")
-    if identity["project"]:
-        identifier(identity["project"])
-        identifier(identity["service"])
-        absolute_path(identity["working_dir"])
-    if not isinstance(identity["config_files"], list) or len(identity["config_files"]) > 8:
-        raise ValueError("外部 Compose 清单不受支持。")
-    for path in identity["config_files"]:
-        absolute_path(path)
-    mount = result["mount"]
-    if not isinstance(mount, dict) or set(mount) != {"source", "destination", "type", "name", "conf_dir", "host_dir", "worker_gid"}:
-        raise ValueError("外部持久化挂载记录不完整。")
-    for key in ("source", "destination", "conf_dir", "host_dir"):
-        absolute_path(mount[key])
-    if mount["type"] not in {"bind", "volume"} or type(mount["worker_gid"]) is not int or not 0 <= mount["worker_gid"] < 65536:
-        raise ValueError("外部持久化挂载／worker 组不受支持。")
-    if mount["type"] == "volume":
-        identifier(mount["name"])
-    relative = PurePosixPath(mount["conf_dir"]).relative_to(mount["destination"])
-    if str(PurePosixPath(mount["source"]) / relative) != mount["host_dir"]:
-        raise ValueError("容器目录与宿主目录映射不一致。")
-    network = result["network"]
-    if not isinstance(network, dict) or set(network) != {"mode", "name", "id", "listen_address"}:
-        raise ValueError("外部网络记录不完整。")
-    if network["mode"] not in {"host", "bridge"}:
-        raise ValueError("只支持 host 或自定义 bridge 网络。")
-    if network["mode"] == "bridge":
-        identifier(network["name"])
-        if network["name"] == "bridge" or not HEX.fullmatch(network["id"]):
-            raise ValueError("默认 bridge 或未知网络不支持持久化接入。")
-    address = ipaddress.ip_address(network["listen_address"])
-    if address.is_unspecified or address.is_multicast:
-        raise ValueError("本机验收地址无效。")
-    if not isinstance(result["files"], dict) or len(result["files"]) > 20:
-        raise ValueError("受管文件清单无效。")
-    for name, digest in result["files"].items():
-        if not re.fullmatch(r"tgcloud-(?:clouddrive2|webdav-clouddrive2)\.conf", name) or not HEX.fullmatch(digest):
-            raise ValueError("受管配置名称或摘要无效。")
-    if not isinstance(result["certificates"], dict) or len(result["certificates"]) > 4:
-        raise ValueError("证书记录无效。")
-    for domain, cert in result["certificates"].items():
-        validate_domain(domain)
-        fields = {"owner", "chain", "key", "name", "loaded", "pending_load", "last_attempt", "last_success", "last_change"}
-        if not isinstance(cert, dict) or set(cert) != fields or cert["owner"] not in {"tgcloud", "external"}:
-            raise ValueError("证书归属记录无效。")
-        absolute_path(cert["chain"])
-        absolute_path(cert["key"])
-        if cert["name"] != domain or type(cert["pending_load"]) is not bool:
-            raise ValueError("证书名称或加载记录无效。")
-        if cert["loaded"] and not HEX.fullmatch(cert["loaded"]):
-            raise ValueError("服务证书摘要无效。")
-        for key in ("last_attempt", "last_success", "last_change"):
-            if type(cert[key]) is not int or cert[key] < 0:
-                raise ValueError("证书检查时间无效。")
-    if not re.fullmatch(r"[0-9a-f]{32}", result["revision"]):
-        raise ValueError("外部入口修订无效。")
-    return result
+from .rendering import render_bootstrap_conf, render_route_conf
+from .validation import (
+    EDITION_BACKEND_PORTS,
+    HEX,  # noqa: F401 - re-exported for callers importing from external_config
+    NAME,  # noqa: F401 - re-exported for callers importing from external_config
+    OWNER,
+    PREFIX,  # noqa: F401 - re-exported for callers importing from external_config
+    absolute_path,
+    checksum,
+    identifier,
+    validate_domain,
+    validate_entry,  # noqa: F401 - re-exported for callers importing from external_config
+)
 
 
 def configuration_files(dump: str) -> dict[str, str]:
@@ -135,7 +48,7 @@ def configuration_files(dump: str) -> dict[str, str]:
     return result
 
 
-def directives(text: str):
+def directives(text: str) -> Iterator[tuple[tuple[str, ...], tuple[str, ...]]]:
     """Yield (context, statement); fail closed on unsupported/ambiguous syntax."""
     lexer = shlex.shlex(text, posix=True, punctuation_chars="{};")
     lexer.whitespace_split = True
@@ -220,9 +133,8 @@ def compose_network(text: str, edition: str, network: str) -> str:
     )
 
 
-def render_route(route, entry: dict, *, bootstrap: bool = False) -> str:
+def render_route(route: Any, entry: dict[str, Any], *, bootstrap: bool = False) -> str:
     """Reuse existing DAV policy; replace only owned endpoint/resource values."""
-    from .manager import render_bootstrap_conf, render_route_conf
     domain = route.domain if hasattr(route, "domain") else route["domain"]
     port = route.backend_port if hasattr(route, "backend_port") else route["backend_port"]
     domain = validate_domain(domain)
@@ -230,8 +142,7 @@ def render_route(route, entry: dict, *, bootstrap: bool = False) -> str:
     if bootstrap:
         return "# " + OWNER + "\n" + render_bootstrap_conf(domain).replace("/var/www/certbot", asset + "/webroot")
     if isinstance(route, dict):
-        from tgcloud.addons.external_webdav.nginx import render_route as dav_route
-        text = dav_route(route).replace("/etc/nginx/external-auth", asset + "/auth")
+        text = webdav_nginx.render_route(route).replace("/etc/nginx/external-auth", asset + "/auth")
         edition = route["edition"]
     else:
         text, edition = render_route_conf(route), route.edition

@@ -1,8 +1,12 @@
 """A member sees only their own accounting, never other members or system data."""
+from __future__ import annotations
+
+from typing import Any
+
 from tgcloud.telegram.views import format_bytes
 
 
-def format_quota(value: dict) -> str:
+def format_quota(value: dict[str, Any]) -> str:
     def limit(key):
         return str(value[key]) if value[key] else "不限"
     return ("👤 个人配额\n\n📦 每日额度：" + (format_bytes(value["daily_bytes"]) if value["daily_bytes"] else "不限")

@@ -13,11 +13,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tests.fixtures import ROOT
-from tgcloud.cli import management, terminal, vps
-from tgcloud.cli.presentation import InstallerLog, OperationReport
+from tgcloud.cli import management, vps
 from tgcloud.deployment import configuration, instances
 from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.ui import terminal
+from tgcloud.deployment.ui.presentation import InstallerLog, OperationReport
 from tgcloud.storage import verify_destination as verifier
 from tgcloud.version import VERSION
 

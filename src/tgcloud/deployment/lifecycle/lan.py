@@ -5,20 +5,30 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli import host_cli, terminal
-from tgcloud.cli.presentation import InstallerLog, OperationReport
-from tgcloud.deployment import architecture, instances, local_source, preflight, runtime
+from tgcloud.deployment import (
+    architecture,
+    host_cli,
+    instances,
+    local_source,
+    preflight,
+    runtime,
+    runtime_installer,
+)
 from tgcloud.deployment.host import LocalSession, SafeLog, edition_lock
 from tgcloud.deployment.lifecycle import install, upgrade
 from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.deployment.proxy import lan
+from tgcloud.deployment.ui import terminal
+from tgcloud.deployment.ui.presentation import InstallerLog, OperationReport
 
 
-def validate_environment(session: LocalSession, *, log=None) -> None:
+def validate_environment(session: LocalSession, *, log: Any = None) -> None:
     if not preflight.validate_install_host(log=log, lan=True):
         # Preserve the original host and iproute2 checks for older tools.
         architecture.check_environment()
@@ -40,7 +50,7 @@ class Plan:
     feedback: OperationReport | None = field(default=None, repr=False)
 
 
-def native_entry(operation: str, product, *args: str, source: Path | None = None) -> dict | None:
+def native_entry(operation: str, product: Any, *args: str, source: Path | None = None) -> dict[str, Any] | None:
     if source is not None:
         executable = host_cli.deployment_tool("lan-entry", source)
         if executable is None:
@@ -56,7 +66,7 @@ def native_entry(operation: str, product, *args: str, source: Path | None = None
     return result
 
 
-def entry_state(product) -> dict | None:
+def entry_state(product: Any) -> dict[str, Any] | None:
     result = native_entry("state", product)
     if result is not None:
         return result["saved"]
@@ -64,7 +74,7 @@ def entry_state(product) -> dict | None:
     return lan.load_state(product)
 
 
-def observe_python_entry(instance, address, session, log, *, planning=False, saved=None) -> tuple[bool, bool]:
+def observe_python_entry(instance: instances.Instance, address: str, session: LocalSession, log: Any, *, planning: bool = False, saved: dict[str, Any] | None = None) -> tuple[bool, bool]:
     product = instance.product
     address = lan.validate_local_ip(address, session)
     inventory = instances.docker_inventory(session)
@@ -89,7 +99,7 @@ def observe_python_entry(instance, address, session, log, *, planning=False, sav
     return running, False
 
 
-def make_plan(instance, release, source, baseline, session, log, ui=None, *, address="") -> Plan:
+def make_plan(instance: instances.Instance, release: Any, source: Path, baseline: Path | None, session: LocalSession, log: Any, ui: Any = None, *, address: str = "") -> Plan:
     product = instance.product
     saved = entry_state(product)
     if instance.present and saved is None:
@@ -137,7 +147,7 @@ def preview(plan: Plan, release: local_source.LocalSource, log: SafeLog) -> None
     log("已有 .env、Session、SQLite、下载和网关数据保留；不改另一实例，不接管第三方服务。")
 
 
-def execute(plan: Plan, release, source, baseline, session, log, ui, *, verify=False, install_manager=False) -> None:
+def execute(plan: Plan, release: Any, source: Path, baseline: Path | None, session: LocalSession, log: Any, ui: Any, *, verify: bool = False, install_manager: bool = False) -> None:
     instance = plan.instance
     product = instance.product
     with edition_lock(Path("/opt/tgcloud-cli-locks") / (product.key + ".lock")), install.execution_feedback(
@@ -160,7 +170,7 @@ def execute(plan: Plan, release, source, baseline, session, log, ui, *, verify=F
         else:
             instances.check_foreign_gateway(product, session)
         if install_manager:
-            log.cli = runtime.install_release(source, release, log, sync_addons=False, instance_dir=instance.directory)
+            log.cli = runtime_installer.install_release(source, release, log, sync_addons=False, instance_dir=instance.directory)
             feedback.acceptance_tool = host_cli.deployment_tool("install-acceptance", source)
         # Persist the explicit intent before base installation. If base succeeds
         # but Nginx fails, rerunning resumes the LAN entry, not a fresh reinstall.
@@ -194,7 +204,7 @@ def execute(plan: Plan, release, source, baseline, session, log, ui, *, verify=F
             feedback.checks["webdav"] = "ok" if verified is True else "not_run"
 
 
-def activate_python_entry(instance, address, was_running, session, log) -> None:
+def activate_python_entry(instance: instances.Instance, address: str, was_running: bool, session: LocalSession, log: Any) -> None:
     product = instance.product
     lan.check_backend(instance, session, log)
     entry_healthy = False
@@ -229,7 +239,7 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
-def main(argv=None, *, friendly=None) -> int:
+def main(argv: Sequence[str] | None = None, *, friendly: bool | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(arguments)
     friendly = not arguments if friendly is None else friendly
@@ -271,14 +281,14 @@ def main(argv=None, *, friendly=None) -> int:
             manage_runtime = friendly or runtime.COMMAND.exists()
             if plan.action == "newer" or (plan.action == "current" and plan.entry_healthy and not args.verify):
                 if friendly:
-                    runtime.check_install_destination()
+                    runtime_installer.check_install_destination()
                     if ui.confirm("实例无需安装/升级；是否仅安装本地管理命令 tgcloud？不重启容器"):
                         with runtime.lifecycle_lock():
                             upgrade.verify_confirmed_source(release, args.source_dir)
                             upgrade.recheck_plan(instance, plan.action, release, source, baseline, session, log,
                                                  install_dir=product.install_dir)
                             can_sync = plan.action == "current" and instance.present and instance.source_digest == release.digest
-                            log.cli = runtime.install_release(source, release, log, sync_addons=False, instance_dir=instance.directory)
+                            log.cli = runtime_installer.install_release(source, release, log, sync_addons=False, instance_dir=instance.directory)
                             if can_sync and isinstance(log.cli, dict) and log.cli.get("commands") == {"version": "ok", "listen": "ok"}:
                                 try:
                                     runtime.sync_installed_addons(source, release, log, instance_dir=instance.directory)
@@ -288,7 +298,7 @@ def main(argv=None, *, friendly=None) -> int:
                 log("TGCLOUD_LAN_RESULT=NO_CHANGE；不重建、不降级")
                 return 0
             if manage_runtime:
-                runtime.check_install_destination()
+                runtime_installer.check_install_destination()
             if friendly:
                 log("将安装本地管理命令 tgcloud；仅用于可信局域网，不自动切换为公网 HTTPS。")
             if not ui.confirm("确认上述内网 HTTP 计划？仅用于可信局域网，禁止公网转发；所选 Bot 可能短暂停止"):

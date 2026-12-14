@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 from tgcloud.version import VERSION as RELEASE_VERSION
 
+ALIASES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+
 SHARED_PAYLOAD_FILES = (
     "packaging/hooks/clouddrive2/backup_retention.sh",
     "packaging/hooks/clouddrive2/preserve_runtime_config.sh",

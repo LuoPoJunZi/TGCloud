@@ -9,14 +9,21 @@ import json
 import os
 import re
 import stat
-from contextlib import contextmanager
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import Any
 
 from tgcloud.config import Settings
+from tgcloud.listening.transport import ListeningClient
+from tgcloud.persistence.paths import database_path
+from tgcloud.persistence.sqlite import TaskDB
+from tgcloud.version import VERSION
 
 KEY = "listener_account"
 
 
-def state(db):
+def state(db: TaskDB) -> dict[str, Any]:
     with db._lock:
         row = db._conn.execute(
             "SELECT value FROM service_meta WHERE key=?", (KEY,)
@@ -28,7 +35,7 @@ def state(db):
         )
 
 
-def write_state(db, *, expected=None, **changes):
+def write_state(db: TaskDB, *, expected: dict[str, Any] | None = None, **changes: Any) -> dict[str, Any] | None:
     with db._lock:
         db._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -49,7 +56,7 @@ def write_state(db, *, expected=None, **changes):
 
 
 @contextmanager
-def session_lock(settings):
+def session_lock(settings: Settings) -> Iterator[Path]:
     # The selected Bot's existing /data bind is UID 10001-owned. Never touch bot.session.
     import fcntl
 
@@ -93,9 +100,7 @@ def session_lock(settings):
         os.close(fd)
 
 
-def client(settings, path):
-    from tgcloud.listening.transport import ListeningClient
-
+def client(settings: Settings, path: Path | str) -> ListeningClient:
     return ListeningClient(
         str(path),
         settings.api_id,
@@ -111,13 +116,11 @@ def client(settings, path):
     )
 
 
-async def login(settings, db):
+async def login(settings: Settings, db: TaskDB) -> None:
     if not os.isatty(0) or not os.isatty(1):
         raise ValueError("监听登录必须在交互终端执行；不要把验证码发送给 Bot")
     write_state(db, enabled=False, status="已停用，等待终端授权")
     # Give the Bot's optional component time to disconnect/release its Session lock.
-    from contextlib import ExitStack
-
     with ExitStack() as stack:
         for attempt in range(15):
             try:
@@ -163,15 +166,12 @@ async def login(settings, db):
                 os.umask(old_umask)
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="个人监听账号：仅在当前实例的交互终端授权"
     )
     parser.add_argument("action", choices=("login", "status", "disable"))
     args = parser.parse_args(argv)
-    from tgcloud.persistence.paths import database_path
-    from tgcloud.persistence.sqlite import TaskDB
-
     settings = Settings.from_env()
     db = TaskDB(database_path(settings.data_dir))
     try:
@@ -181,8 +181,6 @@ def main(argv=None):
             write_state(db, enabled=False, status="已停用")
             print("监听已停用；来源、任务和 Session 保留。")
         else:
-            from tgcloud.version import VERSION
-
             print(f"监听账号：{state(db)['status']}（版本：v{VERSION}）")
         return 0
     except Exception:  # noqa: BLE001 - private boundary must not expose credentials

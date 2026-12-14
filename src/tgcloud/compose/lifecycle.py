@@ -6,41 +6,38 @@ import os
 import re
 import secrets
 import shlex
-import sqlite3
 import stat
 import tempfile
 import time
-from contextlib import closing
 from copy import copy
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli.management import choose
-from tgcloud.cli.presentation import numbered_menu
-from tgcloud.compose import access, releases, runtime
-from tgcloud.compose.https import atomic_private, configure_managed, owned_file
+from tgcloud.addons.external_webdav import config as webdav_config
+from tgcloud.compose import access, https, releases, runtime
+from tgcloud.compose.fs import (
+    owned_file,
+    scheduler_state,
+)
+from tgcloud.compose.https import atomic_private, configure_managed
 from tgcloud.deployment.host import edition_lock
 from tgcloud.deployment.lifecycle import backup
 from tgcloud.deployment.releases import version_tuple
-from tgcloud.persistence.paths import database_path
+from tgcloud.deployment.ui import choose
+from tgcloud.deployment.ui.presentation import numbered_menu
 
 JOURNAL = ".compose-upgrade.json"
 OWNER = "tgcloud.compose.upgrade"
 
 
-def scheduler_state(root):
-    path = database_path(root / "data", require_existing=True)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as connection:
-        row = connection.execute("SELECT value FROM service_meta WHERE key='paused'").fetchone()
-    return bool(row and row[0] == "1"), backup.active_tasks(root)
-
-
-def public_files(root):
+def public_files(root: Path) -> dict[str, bytes]:
     """Validate the exact public set without traversing private runtime data."""
     runtime.metadata(root, expected_version=None)
     return releases.public_files(root)
 
 
-def write_public(root, values):
+def write_public(root: Path, values: dict[str, bytes]) -> None:
     for name, body in values.items():
         target = root / name
         if target.resolve() != target or target.is_symlink():
@@ -57,7 +54,7 @@ def write_public(root, values):
             staged.unlink(missing_ok=True)
 
 
-def switch_public(root, previous, candidate):
+def switch_public(root: Path, previous: dict[str, bytes], candidate: dict[str, bytes]) -> None:
     write_public(root, candidate)
     for name in previous.keys() - candidate.keys():
         target = root / name
@@ -71,7 +68,7 @@ def switch_public(root, previous, candidate):
             parent.rmdir()
 
 
-def wait_for_bot(manager, version):
+def wait_for_bot(manager: Any, version: str) -> dict[str, Any]:
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         code, output = manager.session.run("docker exec " + manager.product.bot_container
@@ -88,7 +85,7 @@ def wait_for_bot(manager, version):
     raise RuntimeError("新 Bot 基础检查尚未通过；不标记升级成功")
 
 
-def first_start_https(manager, instance, plan):
+def first_start_https(manager: Any, instance: Any, plan: dict[str, Any]) -> bool:
     with runtime.operation_lock(manager.root):
         manager.recheck(instance)
         if access.read_access(manager.root, manager.product.key) != plan:
@@ -102,7 +99,7 @@ def first_start_https(manager, instance, plan):
         return report is not None and report.state == "healthy" and report.domain == plan["domain"]
 
 
-def start_initial(manager, instance, *, plan=None):
+def start_initial(manager: Any, instance: Any, *, plan: dict[str, Any] | None = None) -> None:
     prompt = "启动当前 Compose 网关？不重新初始化配置"
     if plan is not None:
         if not instance.bot_pending_start:
@@ -148,20 +145,20 @@ def start_initial(manager, instance, *, plan=None):
         manager.log("Bot 已启动；请查看业务就绪、WebDAV 验收并实际转存一个小文件。")
 
 
-def _create_stopped_bot(manager) -> None:
+def _create_stopped_bot(manager: Any) -> None:
     manager.checked_run(manager.compose_command(
         "up", "--no-start", "--no-deps", "--no-build", "--pull", "never", "--force-recreate", manager.product.bot_service,
     ), timeout=180)
 
 
-def recreate_stopped_bot(manager, instance, expected_id):
+def recreate_stopped_bot(manager: Any, instance: Any, expected_id: str) -> None:
     if (owned_file(manager.root / ".env", private=True) != instance.raw_config
             or backup.container(manager.session, manager.product.bot_container) != {"id": expected_id, "running": False}):
         raise ValueError("Bot 身份、运行状态或配置已变化；停止重建")
     _create_stopped_bot(manager)
 
 
-def _observed_storage_rollback_id(manager, instance, expected_storage_id, storage_restarted):
+def _observed_storage_rollback_id(manager: Any, instance: Any, expected_storage_id: str | None, storage_restarted: bool) -> str | None:
     """Track storage container ID changes when candidate Compose already ran."""
     if not storage_restarted or expected_storage_id != instance.container_ids[1]:
         return expected_storage_id
@@ -176,7 +173,7 @@ def _observed_storage_rollback_id(manager, instance, expected_storage_id, storag
     return observed_id
 
 
-def _stopped_bot_rollback_target(manager, instance, expected_storage_id, candidate_id, states):
+def _stopped_bot_rollback_target(manager: Any, instance: Any, expected_storage_id: str | None, candidate_id: str | None, states: dict[str, Any]) -> Any:
     """Verify whether a stopped Bot upgrade left a safe candidate or empty slot."""
     observed = backup.container(manager.session, manager.product.bot_container)
     if observed is None:
@@ -198,14 +195,141 @@ def _stopped_bot_rollback_target(manager, instance, expected_storage_id, candida
     return None, False
 
 
-def upgrade(manager, instance):
-    if instance.container_ids[0] is None or getattr(instance, "bot_pending_start", False):
-        return start_initial(manager, instance)
-    marker = manager.root / JOURNAL
+@dataclass
+class _UpgradeProgress:
+    active_storage_id: str | None
+    started_new_bot: bool = False
+    recreating_stopped: bool = False
+    promoted: bool = False
+    storage_restarted: bool = False
+
+
+def _check_upgrade_journal(marker: Path) -> None:
     if marker.exists() or marker.is_symlink():
         record = json.loads(owned_file(marker, private=True))
         if record.get("owner") != OWNER or record.get("phase") not in {"completed", "rolled-back"}:
             raise ValueError("上次升级尚未核实；保留快照与升级记录，先人工核对")
+
+
+def _activate_upgrade_release(
+    manager: Any,
+    current: Any,
+    states: dict[str, Any],
+    previous: dict[str, Any],
+    target: dict[str, Any],
+    candidate_id: str,
+    info: dict[str, Any],
+    parent: Path,
+    marker: Path,
+    receipt: dict[str, Any],
+    progress: _UpgradeProgress,
+) -> None:
+    if states[manager.product.bot_container]["running"]:
+        manager.checked_run("docker stop -t 45 " + shlex.quote(states[manager.product.bot_container]["id"]), timeout=90)
+    archive = backup.create(current, manager.session, parent)
+    receipt.update(phase="backed-up", backup=str(archive))
+    atomic_private(marker, receipt)
+    manager.recheck(current)
+    if states[manager.product.storage_container]["running"]:
+        manager.checked_run("docker stop -t 45 " + shlex.quote(states[manager.product.storage_container]["id"]), timeout=90)
+    progress.promoted = True
+    switch_public(manager.root, previous, target)
+    receipt["phase"] = "activated-files"
+    atomic_private(marker, receipt)
+    if states[manager.product.storage_container]["running"]:
+        progress.storage_restarted = True
+        manager.checked_run(manager.compose_command("up", "-d", manager.product.key), timeout=180)
+        restarted_storage = backup.container(manager.session, manager.product.storage_container)
+        progress.active_storage_id = restarted_storage["id"] if restarted_storage else None
+    if states[manager.product.bot_container]["running"]:
+        # Once new code can migrate/write SQLite, never restore an
+        # old DB automatically or start old code against new schema.
+        progress.started_new_bot = True
+        manager.checked_run(manager.compose_command("up", "-d", "--no-build", "--pull", "never", manager.product.bot_service), timeout=180)
+        wait_for_bot(manager, info["version"])
+    else:
+        progress.recreating_stopped = True
+        recreate_stopped_bot(manager, current, current.container_ids[0])
+    containers = manager.core.validate(loopback=False, require_running=states[manager.product.storage_container]["running"])
+    if progress.recreating_stopped:
+        bot = containers[manager.product.bot_container]
+        if bot["running"] or bot["status"] != "created" or bot["image_id"] != candidate_id:
+            raise ValueError("新版 Bot 镜像或未启动状态未通过核验")
+    receipt["phase"] = "completed"
+    atomic_private(marker, receipt)
+
+
+def _rollback_pre_start_upgrade(
+    manager: Any,
+    instance: Any,
+    states: dict[str, Any],
+    previous: dict[str, Any],
+    target: dict[str, Any],
+    candidate_id: str,
+    marker: Path,
+    receipt: dict[str, Any],
+    progress: _UpgradeProgress,
+) -> None:
+    try:
+        expected_storage_id = _observed_storage_rollback_id(
+            manager, instance, progress.active_storage_id, progress.storage_restarted,
+        )
+        replacement, missing_bot = (
+            _stopped_bot_rollback_target(manager, instance, expected_storage_id, candidate_id, states)
+            if progress.recreating_stopped else (None, False)
+        )
+        if progress.promoted:
+            switch_public(manager.root, target, previous)
+        # Do not restart through changed credentials, labels,
+        # mounts or containers, even on the rollback path.
+        expected = instance
+        if replacement or missing_bot:
+            if replacement:
+                recreate_stopped_bot(manager, instance, replacement)
+            else:
+                if (owned_file(manager.root / ".env", private=True) != instance.raw_config
+                        or backup.container(manager.session, manager.product.bot_container) is not None):
+                    raise ValueError("Bot 身份、运行状态或配置已变化；停止重建")
+                _create_stopped_bot(manager)
+            restored_bot = backup.container(manager.session, manager.product.bot_container)
+            if not restored_bot or restored_bot["running"]:
+                raise ValueError("原 Bot 未保持停止状态")
+            expected = copy(instance)
+            expected.container_ids = (restored_bot["id"], expected_storage_id)
+        elif expected_storage_id != instance.container_ids[1]:
+            expected = copy(instance)
+            expected.container_ids = (instance.container_ids[0], expected_storage_id)
+        manager.recheck(expected)
+        for service, name in ((manager.product.key, manager.product.storage_container),
+                              (manager.product.bot_service, manager.product.bot_container)):
+            if states[name]["running"]:
+                manager.checked_run(manager.compose_command("up", "-d", service), timeout=180)
+        restored = manager.core.validate(loopback=False, require_running=False)
+        if any(restored.get(name, {}).get("running") != state["running"] for name, state in states.items()):
+            raise ValueError("原服务运行状态尚未恢复")
+        receipt["phase"] = "rolled-back"
+        atomic_private(marker, receipt)
+        manager.log("新 Bot 启动前失败，原部署文件与服务已恢复；数据库未被替换。")
+    except (Exception, KeyboardInterrupt):  # noqa: BLE001 - report uncertain rollback without replay
+        manager.log("原服务恢复尚未确认；保留升级记录和快照，不自动重复操作。")
+
+
+def _handle_post_start_upgrade_failure(manager: Any, marker: Path, receipt: dict[str, Any]) -> None:
+    receipt["phase"] = "needs-review"
+    atomic_private(marker, receipt)
+    try:
+        manager.core.validate(loopback=False, require_running=False)
+        manager.checked_run(manager.compose_command("stop", manager.product.bot_service), timeout=90)
+    except (Exception, KeyboardInterrupt):  # noqa: BLE001 - leave the journal for manual inspection
+        manager.log("新 Bot 停止状态未确认，请立即核对容器状态。")
+    manager.log("新 Bot 已启动过，保留新数据库和快照；不自动覆盖数据或启动旧程序，请按回退文档处理。")
+
+
+def upgrade(manager: Any, instance: Any) -> None:
+    if instance.container_ids[0] is None or getattr(instance, "bot_pending_start", False):
+        return start_initial(manager, instance)
+    marker = manager.root / JOURNAL
+    _check_upgrade_journal(marker)
     manager.log("只更新当前 Compose 实例；先备份，保留 .env、Session、数据库、下载和网关数据。")
     source_path = Path(manager.ui.ask("本地完整源码或 Compose 包绝对目录（不会联网下载）"))
     with tempfile.TemporaryDirectory(prefix="tgcloud-compose-local-") as directory:
@@ -229,115 +353,34 @@ def upgrade(manager, instance):
             # Candidate image must exist and pass source-label / code checks before
             # stopping the old Bot. A failed build leaves the running instance alone.
             manager.checked_run(manager.compose_command("build", "--pull", manager.product.bot_service, "setup", root=candidate), timeout=1800)
-            from tgcloud.compose.https import local_image_identity
-            candidate_id = local_image_identity(manager.session, info, candidate)
+            candidate_id = https.local_image_identity(manager.session, info, candidate)
             manager.recheck(instance)
             states = {name: backup.container(manager.session, name) for name in
                       (manager.product.bot_container, manager.product.storage_container)}
             if tuple(states[name]["id"] for name in (manager.product.bot_container, manager.product.storage_container)) != current.container_ids:
                 raise ValueError("升级前容器已被替换；停止")
-            started_new_bot = False
-            recreating_stopped = False
-            promoted = False
-            active_storage_id = instance.container_ids[1]
-            storage_restarted = False
+            progress = _UpgradeProgress(active_storage_id=instance.container_ids[1])
             receipt = {"format": 1, "owner": OWNER, "edition": manager.product.key, "root": str(manager.root),
                        "project": info["project"], "from": current.version, "target": info["version"],
                        "source_sha256": info["source_sha256"], "phase": "prepared"}
             atomic_private(marker, receipt)
             try:
-                if states[manager.product.bot_container]["running"]:
-                    manager.checked_run("docker stop -t 45 " + shlex.quote(states[manager.product.bot_container]["id"]), timeout=90)
-                archive = backup.create(current, manager.session, parent)
-                receipt.update(phase="backed-up", backup=str(archive))
-                atomic_private(marker, receipt)
-                manager.recheck(instance)
-                if states[manager.product.storage_container]["running"]:
-                    manager.checked_run("docker stop -t 45 " + shlex.quote(states[manager.product.storage_container]["id"]), timeout=90)
-                promoted = True
-                switch_public(manager.root, previous, target)
-                receipt["phase"] = "activated-files"
-                atomic_private(marker, receipt)
-                if states[manager.product.storage_container]["running"]:
-                    storage_restarted = True
-                    manager.checked_run(manager.compose_command("up", "-d", manager.product.key), timeout=180)
-                    restarted_storage = backup.container(manager.session, manager.product.storage_container)
-                    active_storage_id = restarted_storage["id"] if restarted_storage else None
-                if states[manager.product.bot_container]["running"]:
-                    # Once new code can migrate/write SQLite, never restore an
-                    # old DB automatically or start old code against new schema.
-                    started_new_bot = True
-                    manager.checked_run(manager.compose_command("up", "-d", "--no-build", "--pull", "never", manager.product.bot_service), timeout=180)
-                    wait_for_bot(manager, info["version"])
-                else:
-                    recreating_stopped = True
-                    recreate_stopped_bot(manager, instance, instance.container_ids[0])
-                containers = manager.core.validate(loopback=False, require_running=states[manager.product.storage_container]["running"])
-                if recreating_stopped:
-                    bot = containers[manager.product.bot_container]
-                    if bot["running"] or bot["status"] != "created" or bot["image_id"] != candidate_id:
-                        raise ValueError("新版 Bot 镜像或未启动状态未通过核验")
-                receipt["phase"] = "completed"
-                atomic_private(marker, receipt)
+                _activate_upgrade_release(
+                    manager, current, states, previous, target, candidate_id, info, parent, marker, receipt, progress,
+                )
             except BaseException:
-                if not started_new_bot:
-                    try:
-                        expected_storage_id = _observed_storage_rollback_id(
-                            manager, instance, active_storage_id, storage_restarted,
-                        )
-                        replacement, missing_bot = (
-                            _stopped_bot_rollback_target(manager, instance, expected_storage_id, candidate_id, states)
-                            if recreating_stopped else (None, False)
-                        )
-                        if promoted:
-                            switch_public(manager.root, target, previous)
-                        # Do not restart through changed credentials, labels,
-                        # mounts or containers, even on the rollback path.
-                        expected = instance
-                        if replacement or missing_bot:
-                            if replacement:
-                                recreate_stopped_bot(manager, instance, replacement)
-                            else:
-                                if (owned_file(manager.root / ".env", private=True) != instance.raw_config
-                                        or backup.container(manager.session, manager.product.bot_container) is not None):
-                                    raise ValueError("Bot 身份、运行状态或配置已变化；停止重建")
-                                _create_stopped_bot(manager)
-                            restored_bot = backup.container(manager.session, manager.product.bot_container)
-                            if not restored_bot or restored_bot["running"]:
-                                raise ValueError("原 Bot 未保持停止状态")
-                            expected = copy(instance)
-                            expected.container_ids = (restored_bot["id"], expected_storage_id)
-                        elif expected_storage_id != instance.container_ids[1]:
-                            expected = copy(instance)
-                            expected.container_ids = (instance.container_ids[0], expected_storage_id)
-                        manager.recheck(expected)
-                        for service, name in ((manager.product.key, manager.product.storage_container),
-                                              (manager.product.bot_service, manager.product.bot_container)):
-                            if states[name]["running"]:
-                                manager.checked_run(manager.compose_command("up", "-d", service), timeout=180)
-                        restored = manager.core.validate(loopback=False, require_running=False)
-                        if any(restored.get(name, {}).get("running") != state["running"] for name, state in states.items()):
-                            raise ValueError("原服务运行状态尚未恢复")
-                        receipt["phase"] = "rolled-back"
-                        atomic_private(marker, receipt)
-                        manager.log("新 Bot 启动前失败，原部署文件与服务已恢复；数据库未被替换。")
-                    except (Exception, KeyboardInterrupt):  # noqa: BLE001 - report uncertain rollback without replay
-                        manager.log("原服务恢复尚未确认；保留升级记录和快照，不自动重复操作。")
+                if not progress.started_new_bot:
+                    _rollback_pre_start_upgrade(
+                        manager, instance, states, previous, target, candidate_id, marker, receipt, progress,
+                    )
                 else:
-                    receipt["phase"] = "needs-review"
-                    atomic_private(marker, receipt)
-                    try:
-                        manager.core.validate(loopback=False, require_running=False)
-                        manager.checked_run(manager.compose_command("stop", manager.product.bot_service), timeout=90)
-                    except (Exception, KeyboardInterrupt):  # noqa: BLE001 - leave the journal for manual inspection
-                        manager.log("新 Bot 停止状态未确认，请立即核对容器状态。")
-                    manager.log("新 Bot 已启动过，保留新数据库和快照；不自动覆盖数据或启动旧程序，请按回退文档处理。")
+                    _handle_post_start_upgrade_failure(manager, marker, receipt)
                 raise
     manager.log("Compose 本地升级完成；Bot、构建载荷与离线管理资源来自同一已核验源码摘要。调度暂停状态保留。")
     manager.log("仍需检查 WebDAV 写入、实际转存和公网访问；退出后重新运行 bash manage.sh 使用新管理工具。")
 
 
-def removable_tree(root):
+def removable_tree(root: Path) -> list[tuple[Path, int, int, bool]]:
     """Bounded local-only cleanup plan; never traverse cloud/FUSE mounts."""
     mountpoints = backup.mountpoints()
     result, pending = [], [root]
@@ -359,7 +402,7 @@ def removable_tree(root):
     return sorted(result, key=lambda item: len(item[0].parts), reverse=True)
 
 
-def remove_tree(plan):
+def remove_tree(plan: list[tuple[Path, int, int, bool]]) -> None:
     for path, device, inode, directory in plan:
         info = path.lstat()
         if (info.st_dev, info.st_ino) != (device, inode) or path.is_symlink():
@@ -367,7 +410,7 @@ def remove_tree(plan):
         path.rmdir() if directory else path.unlink()
 
 
-def cleanup_plan(manager):
+def cleanup_plan(manager: Any) -> tuple[list[list[tuple[Path, int, int, bool]]], list[tuple[Path, int, int, bool]]]:
     """Check every deletion scope before removing even the first file."""
     mounts = manager.root / "clouddrive/mounts"
     if mounts.is_symlink() or mounts.exists() and (mounts in backup.mountpoints() or any(mounts.iterdir())):
@@ -389,10 +432,9 @@ def cleanup_plan(manager):
     return trees, files
 
 
-def uninstall(manager, instance):
+def uninstall(manager: Any, instance: Any) -> bool:
     manager.heading("卸载当前实例", instance)
-    from tgcloud.addons.external_webdav import config
-    record = config.read_record(config.ROOT / manager.product.key / "config.json")
+    record = webdav_config.read_record(webdav_config.ROOT / manager.product.key / "config.json")
     state = manager.proxy().read_state()
     if record or manager.product.key in state.get("external_webdav", {}):
         raise ValueError("外部 WebDAV 仍依赖当前网关；请先在外部 WebDAV 菜单单独卸载")

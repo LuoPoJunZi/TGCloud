@@ -21,7 +21,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 PROXY_ROOT = Path("/opt/tgcloud-proxy")
 BACKUP_ROOT = Path("/opt/tgcloud-proxy-backups")
@@ -415,7 +415,7 @@ def prune_backups(backup_root: Path, keep: int, expected_plan: str) -> dict:
     return plan
 
 
-def interrupt_maintenance(_signal, _frame) -> None:
+def interrupt_maintenance(_signal: int, _frame: Any) -> None:
     # Raise through create_backup/recovery_drill so their exact partial/temp
     # cleanup runs when the remote timeout sends TERM or SSH sends HUP.
     raise InterruptedError("maintenance interrupted")

@@ -3,109 +3,37 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import json
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
-from tgcloud.deployment import preflight
+from tgcloud.deployment import architecture, preflight
 from tgcloud.deployment.host import LocalSession, SafeLog
 from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.deployment.proxy.docker_nginx import DockerNginx
-from tgcloud.deployment.proxy.external_config import validate_domain
+from tgcloud.deployment.proxy.external_config import (
+    checksum,
+    render_route,
+    validate_domain,
+)
 from tgcloud.deployment.proxy.external_entry import ExternalEntry
-from tgcloud.deployment.proxy.external_transaction import SiteTransaction, atomic
+from tgcloud.deployment.proxy.external_transaction import (
+    SiteTransaction,
+    atomic,
+    read,
+)
 from tgcloud.deployment.proxy.manager import (
     PROXY_ROOT,
     DomainProxyManager,
     proxy_lock_command,
 )
-from tgcloud.deployment.proxy.state import ProxyEnvironment, has_routes
+from tgcloud.deployment.proxy.selection import select_entry
+from tgcloud.deployment.proxy.state import DomainRoute, has_routes
 
 
-def select_entry(manager, ui, domain: str, options: dict | None = None, *,
-                 environment: ProxyEnvironment | None = None, host_only: bool = False):
-    """Read-only plan; final installation confirmation is still mandatory."""
-    from tgcloud.cli.presentation import numbered_menu
-    options = options or {}
-    state = manager.read_state()
-    if state.get("version") == 3:
-        if options.get("proxy_mode") == "managed":
-            raise ValueError("已有外部入口不会在升级时切回独立模式；需独立迁移操作。")
-        if options.get("nginx_container") and options["nginx_container"] != state["entry"]["identity"]["name"]:
-            raise ValueError("已有外部入口不会静默切换容器；请先导出并核对迁移方案。")
-        return
-    if has_routes(state):
-        if options.get("proxy_mode") == "external_docker":
-            raise ValueError("已有独立代理不会自动切换；先使用 proxy migration-plan 核对全部域名及维护窗口。")
-        return
-    if environment is None:
-        environment = manager.probe(domain)
-    if options.get("proxy_mode") == "managed":
-        if not environment.ports_safe:
-            raise ValueError("公网端口已占用，不能强行启用独立 Nginx。")
-        return
-    if environment.ports_safe and options.get("proxy_mode") != "external_docker":
-        return
-    candidates = DockerNginx(manager.session).candidates()
-    manager.log("\n── HTTPS 入口检测 ──")
-    for item in candidates:
-        manager.log(item["name"] + "：" + item["kind"] + ("；" + item["reason"] if item["reason"] else ""))
-    target = options.get("nginx_container", "")
-    if options.get("proxy_mode") == "external_docker":
-        if not target or not options.get("authorize_proxy"):
-            raise ValueError("显式复用必须同时指定 --nginx-container 和 --authorize-proxy。")
-    else:
-        if ui is None:
-            raise ValueError("非交互环境不能静默接管已有 Nginx；请显式指定入口模式、容器和授权。")
-        valid = [item for item in candidates
-                 if item["kind"] == "external_docker" and (not host_only or item["network"] == "host")]
-        if not valid:
-            if host_only:
-                manager.log("Compose 首装可复用持有 80 和 443、能访问网关回环端口的 host 网络 Docker Nginx。")
-                manager._validate_environment(environment)
-            raise ValueError("没有可安全复用的 Docker Nginx；请用 tgcloud proxy export 查看人工接入说明。")
-        manager.log("推荐复用已有 Docker Nginx；端口被占用时独立代理不可用。")
-        manager.log(numbered_menu(((1, "复用已有代理"), (2, "启用独立代理"),
-                                   (3, "查看检测详情"), (0, "返回上级"))))
-        while True:
-            choice = ui.ask("请选择", default="1")
-            if choice == "3":
-                for item in candidates:
-                    manager.log(json.dumps(item, ensure_ascii=False))
-                continue
-            if choice == "0":
-                raise ValueError("用户取消代理接入，未修改外部配置。")
-            if choice == "2":
-                raise ValueError("80/443 已被占用；独立模式不可用，不会停止原服务。")
-            if choice != "1":
-                continue
-            break
-        manager.log(numbered_menu((number, item["name"]) for number, item in enumerate(valid, 1)))
-        chosen = ui.ask("选择目标容器", default="1" if len(valid) == 1 else "")
-        if not chosen.isdigit() or not 1 <= int(chosen) <= len(valid):
-            raise ValueError("未选择有效容器；不随机选择。")
-        target = valid[int(chosen) - 1]["name"]
-    entry = DockerNginx(manager.session).plan(target)
-    if host_only and entry["network"]["mode"] != "host":
-        raise ValueError("Compose 首装仅复用 host 网络 Docker Nginx，以保持网关的回环绑定。")
-    if manager.values.get("install_dir", manager.product.install_dir) != manager.product.install_dir:
-        raise ValueError("外部复用目前仅自动管理标准实例目录；自定义目录请导出计划人工接入，不在基础安装后才猜测网络归属。")
-    adapter = ExternalEntry(manager, entry)
-    adapter.preflight(domain)
-    entry["certificates"][domain] = adapter.certificate_record(domain)
-    manager.log("入口模式：复用外部 Docker Nginx；不停止、不重建原容器，不增加第二层 Nginx。")
-    manager.log("目标容器：" + target + "；网络：" + entry["network"]["mode"] + " " + entry["network"]["name"])
-    manager.log("专属域名：" + domain + "；站点目录：" + entry["mount"]["conf_dir"])
-    if host_only:
-        manager.log("仅为此域名添加站点和所需证书资源，检查配置后平滑重载 Nginx。")
-    else:
-        manager.log("将新增专属站点、私有证书／ACME／认证资源及单一宿主续期任务；只平滑重载原 Nginx。")
-    manager.log("证书方式：" + ("复用外部证书，续期仍由原工具负责" if entry["certificates"][domain]["owner"] == "external" else "TGCloud Certbot Webroot 签发与续期"))
-    if ui is not None and not ui.confirm("授权按上述范围修改外部 Nginx 专属站点并平滑重载？原网站配置不修改"):
-        raise ValueError("未授权接入，未写入任何外部资源。")
-    manager.external_plan = entry
-
-
-def parser():
+def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="TGCloud HTTPS 入口：只读检测、外部接入、维护与恢复")
     result.add_argument("action", choices=("detect", "check", "export", "configure", "maintain", "recover", "revalidate", "migration-plan", "migrate"))
     result.add_argument("--edition", choices=tuple(PRODUCTS), default="clouddrive2")
@@ -119,7 +47,7 @@ def parser():
     return result
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser()
     args = arguments.parse_args(argv)
     if args.dry_run and args.action != "maintain":
@@ -128,7 +56,6 @@ def main(argv=None):
     try:
         preflight.validate_host()
         session = LocalSession(log)
-        from tgcloud.deployment import architecture
         architecture.check_docker(session)
         if args.action == "detect":
             for item in DockerNginx(session).candidates():
@@ -174,7 +101,7 @@ def main(argv=None):
         return 1
 
 
-def export_plan(args, manager, state, log):
+def export_plan(args: argparse.Namespace, manager: DomainProxyManager, state: dict[str, Any], log: Callable[[str], None]) -> int:
     """Unsupported environments receive instructions, never a success marker."""
     result = {"schema": 1, "owner": "tgcloud.proxy.export", "installed": False,
               "edition": args.edition, "domain": validate_domain(args.domain) if args.domain else "",
@@ -194,8 +121,6 @@ def export_plan(args, manager, state, log):
                 adapter = ExternalEntry(manager, entry)
                 adapter.preflight(result["domain"])
                 entry["certificates"][result["domain"]] = adapter.certificate_record(result["domain"])
-                from tgcloud.deployment.proxy.external_config import render_route
-                from tgcloud.deployment.proxy.state import DomainRoute
                 result["site_candidate"] = render_route(DomainRoute(args.edition, result["domain"], manager.product.management_port), entry)
         except ValueError as exc:
             result["blocked_reason"] = str(exc)
@@ -214,9 +139,7 @@ def export_plan(args, manager, state, log):
     return 0
 
 
-def recover(manager, name, log):
-    from tgcloud.deployment.proxy.external_config import checksum
-    from tgcloud.deployment.proxy.external_transaction import read
+def recover(manager: DomainProxyManager, name: str | None, log: Callable[[str], None]) -> None:
     root = Path(PROXY_ROOT)
     context = json.loads(read(root / "state/external-context.json"))
     adapter = ExternalEntry(manager, context)
@@ -244,12 +167,8 @@ def recover(manager, name, log):
         log("受管文件事务已恢复；没有恢复整目录或覆盖其他站点。")
 
 
-def revalidate(manager, name, log):
+def revalidate(manager: DomainProxyManager, name: str | None, log: Callable[[str], None]) -> None:
     """Explicitly accept unrelated site changes, never unknown owned changes."""
-    import copy
-
-    from tgcloud.deployment.proxy.external_config import checksum
-    from tgcloud.deployment.proxy.external_transaction import read
     with manager.session.hold_lock(proxy_lock_command()):
         state = manager.read_state()
         if state.get("version") != 3 or name != state["entry"]["identity"]["name"]:
@@ -278,13 +197,12 @@ def revalidate(manager, name, log):
         log("已显式复核原逻辑身份、网络、专属站点及真实服务；更新其他站点的基线，不改动其内容。")
 
 
-def migrate(manager, name, email, log):
+def migrate(manager: DomainProxyManager, name: str | None, email: str, log: Callable[[str], None]) -> None:
     """Explicit cutover after operator frees the old managed listener.
 
     Port switching is intentionally not hidden in a normal install/upgrade.
     The original managed proxy is retained for an operator-controlled rollback.
     """
-    from tgcloud.deployment.proxy.external_transaction import read
     state = manager.read_state()
     if state.get("version") == 3 or not has_routes(state) or not name:
         raise ValueError("迁移仅适用于已有独立代理，且必须显式选择目标容器。")

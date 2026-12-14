@@ -8,13 +8,14 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from tgcloud.persistence import features, quotas, users
 from tgcloud.persistence.migrations import SCHEMA_VERSION
 from tgcloud.persistence.paths import database_path
 
 
-def handle(connection, admin: int, request: dict) -> dict:
+def handle(connection: Any, admin: int, request: dict[str, Any]) -> dict[str, Any]:
     if type(request.get("admin_id")) is not int or request["admin_id"] != admin:
         raise ValueError("管理员身份不匹配")
     action = request.get("action")

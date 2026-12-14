@@ -9,9 +9,9 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import tgcloud.cli.terminal as tgdep_terminal
 import tgcloud.deployment.instances as tgdep_instances
 import tgcloud.deployment.preflight as tgdep_preflight
+import tgcloud.deployment.ui.terminal as tgdep_terminal
 from tests.fixtures.shell import BASH, bash_path
 from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.profiles import PRODUCTS

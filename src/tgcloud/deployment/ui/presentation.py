@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from tgcloud.deployment.host import SafeLog
+from tgcloud.domain.readiness_schema import LABELS, STATES
 
 WARNING = re.compile(r"\bwarn(?:ing)?\b|警告", re.IGNORECASE)
 ERROR = re.compile(r"\[TGCloud\]\[ERROR\]|(?:^|\s)(?:ERROR:|FATAL:|E: |Err:\d+)|Permission denied|No space left on device|^操作失败：")
@@ -16,6 +19,28 @@ KNOWN_WARNINGS = (
     ("ca", re.compile(r"skipping ca-certificates\.crt.*(?:exactly one certificate|exactly one.*CRL)", re.IGNORECASE), "CA 合集无法作为单证书索引；不等于域名证书失效，仍须检查后续 TLS。"),
     ("uid", re.compile(r"(?:uid|UID) 10001.*(?:greater than|outside).*SYS_UID_MAX"), "固定 UID 超出系统账号默认范围；仍须核对账号创建与容器检查结果。"),
 )
+LOG_CONTAINERS = ("Bot", "网关", "共享 Nginx", "Certbot")
+LOG_STATES = {
+    "ok": "已生效（每份不超过10m，最多3份）",
+    "pending": "未采用项目轮转限额（旧容器需确认更新）",
+    "custom": "已有限额，但与项目设置不同；请核对",
+    "other": "使用其他日志驱动；需核对其保留策略",
+    "unknown": "未核实（未使用、不可读或归属未确认）",
+}
+
+
+def log_rotation_lines(value: Any) -> list[str]:
+    if not isinstance(value, dict):
+        return ["容器日志轮转：未核实"]
+    lines = [
+        label + "：" + LOG_STATES.get(value.get(label), LOG_STATES["unknown"])
+        if isinstance(value.get(label), str)
+        else label + "：" + LOG_STATES["unknown"]
+        for label in LOG_CONTAINERS
+    ]
+    if any(value.get(label) == "pending" for label in LOG_CONTAINERS):
+        lines.append("修改 Compose 或仅重启不会更新旧容器日志参数；先确认中断影响，再按原部署方式更新创建对应容器。")
+    return lines
 
 
 def classify_install_line(line: str, *, base: bool = False) -> tuple[str, str, str]:
@@ -42,7 +67,7 @@ def display_width(text: str) -> int:
                for char in text)
 
 
-def status_rows(items, *, indent: str = "") -> list[str]:
+def status_rows(items: Iterable[tuple[str, str]], *, indent: str = "") -> list[str]:
     return [indent + label + "：" + value for label, value in items]
 
 
@@ -139,7 +164,7 @@ class OperationReport:
         if code == 0 and code_states == {"OK"} and versions == {self.target}:
             self.checks["code"] = "ok"
 
-    def render(self, log) -> None:
+    def render(self, log: Callable[[str], None]) -> None:
         labels = {"ok": "通过", "failed": "未通过", "unknown": "未核实", "not_run": "未执行", "na": "不适用"}
         def state(key):
             return labels[self.checks.get(key, "unknown")]
@@ -187,7 +212,6 @@ class OperationReport:
                          + ("本次未阻断基础步骤，不代表后续验收均通过。" if confirmed else "基础步骤未确认通过，不能判作本次无害。"))
         if "unknown" in self.alerts:
             lines.append("[待核对] 有未识别的 WARNING，请核对上方脱敏原文。")
-        from tgcloud.deployment.ops.diagnostics import log_rotation_lines
         lines += ["\n── 容器日志轮转 ──\n", *log_rotation_lines(self.log_rotation)]
         lines += ["\n── 转存验收 ──\n"]
         if self.readiness is None:
@@ -195,7 +219,6 @@ class OperationReport:
         else:
             ready = all(value == "ok" for value in self.readiness.values())
             lines.append("业务就绪：" + ("基础条件通过（最近观察，不代表写入）" if ready else "尚未全部确认（最近观察）"))
-            from tgcloud.deployment.ops.readiness import LABELS, STATES
             lines.extend(status_rows((label, STATES[self.readiness[key]]) for key, label in LABELS.items()))
         lines += ["WebDAV 写入与大小复验：" + state("webdav"), "实际 Telegram 转存：待人工验收",
                   ("公网访问：待外部网络验收" if self.mode == "https" else "局域网客户端访问：待其他设备验收"),
@@ -211,14 +234,14 @@ class OperationReport:
         log("\n".join(lines))
 
 
-def numbered_menu(items) -> str:
+def numbered_menu(items: Iterable[tuple[Any, str]]) -> str:
     """Left-align both the number column and the label column, without tabs."""
     rows = [(str(number) + ".", label) for number, label in items]
     width = max((len(number) for number, _ in rows), default=0)
     return "\n".join(f"{number:<{width}} {label}" for number, label in rows)
 
 
-def page_heading(title: str, product, version: str = "") -> str:
+def page_heading(title: str, product: Any, version: str = "") -> str:
     return f"\n── {title} ──\n" + (f"\nBot 版本：v{version}\n" if version else "")
 
 
@@ -320,7 +343,7 @@ class InstallerLog:
         self.operation: OperationReport | None = None
         self.cli: dict | None = None
 
-    def register(self, config) -> None:
+    def register(self, config: Any) -> None:
         self.log.register(config)
 
     def clean(self, text: str) -> str:
@@ -365,3 +388,33 @@ class InstallerLog:
         rendered = "\n".join(lines)
         # Classify the original evidence, then redact before any display wrapping.
         self.log(terminal_text(self.log.clean(rendered)) if self.friendly else rendered)
+
+
+def choose_numbered(
+    ui: Any,
+    log: Callable[[str], None],
+    title: str,
+    choices: tuple[tuple[str, str], ...],
+    *,
+    default: str = "",
+    exit_label: str = "退出",
+) -> str:
+    if title:
+        log(title)
+    numbers = {}
+    for index, (key, label) in enumerate(choices, 1):
+        numbers[str(index)] = key
+    log(numbered_menu((*((index, label) for index, (_, label) in enumerate(choices, 1)), (0, exit_label))))
+
+    def selected(value: str) -> str:
+        value = value.strip()
+        if value == "0":
+            return ""
+        if value in numbers:
+            return numbers[value]
+        if value in numbers.values():
+            return value  # Existing interactive names remain accepted.
+        raise ValueError("请选择菜单中的序号。")
+
+    prompt = "输入序号" + (f"（回车默认为 {default}）" if default else "")
+    return ui.ask(prompt, default=default, validate=selected)

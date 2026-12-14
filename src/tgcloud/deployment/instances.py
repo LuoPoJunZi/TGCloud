@@ -7,8 +7,13 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tgcloud.cli import host_cli
-from tgcloud.deployment import architecture, configuration, releases
+from tgcloud.deployment import (
+    architecture,
+    configuration,
+    host_cli,
+    local_source,
+    releases,
+)
 from tgcloud.deployment.fingerprints import deployed_fingerprint
 from tgcloud.deployment.host import LocalSession, SafeLog
 from tgcloud.deployment.profiles import ProductProfile, require_product
@@ -88,27 +93,9 @@ def discover_for_install(product: ProductProfile, session: LocalSession, log: Sa
     return Instance(product, directory, True, version, running, gateway, values, raw, source_digest)
 
 
-def discover(
-    product: ProductProfile, inventory: set[str], session: LocalSession, log: SafeLog,
-    *, install_dir: str | None = None,
-) -> Instance:
-    require_product(product)
-    default = configuration.checked_directory(install_dir or product.install_dir)
-    configuration.check_product_directory(product, default)
-    has_bot = product.bot_container in inventory
-    has_gateway = product.storage_container in inventory
-    if not has_bot and not has_gateway:
-        if default == Path(product.install_dir) and PREVIOUS_INSTALL_DIR != default:
-            previous = PREVIOUS_INSTALL_DIR
-            if previous.is_symlink() or (previous.exists() and (not previous.is_dir() or any(previous.iterdir()))):
-                raise ValueError("发现其他目录中的 TGCloud 数据；停止新建实例，不移动或覆盖数据。请核对原目录后显式指定 --install-dir")
-        if default.exists() and any(default.iterdir()):
-            raise ValueError("安装目录有残留但缺少容器；停止，不能当作首次安装覆盖")
-        return Instance(product, default, False)
-    if not has_bot or not has_gateway:
-        raise ValueError("仅检测到部分容器；请先核对实例，不自动重装")
-    bot = inspect_container(session, product.bot_container)
-    gateway = inspect_container(session, product.storage_container)
+def _verify_container_identities(
+    product: ProductProfile, bot: dict, gateway: dict, install_dir: str | None, default: Path
+) -> Path:
     labels = bot.get("labels") or {}
     gateway_labels = gateway.get("labels") or {}
     if any(item.get("com.tgcloud.install-mode") == "compose" for item in (labels, gateway_labels)):
@@ -117,35 +104,49 @@ def discover(
         raise ValueError("容器缺少 Compose 项目身份")
     directory = configuration.checked_directory(labels.get("com.docker.compose.project.working_dir", ""))
     configuration.check_product_directory(product, directory)
-    if any((directory / name).exists() or (directory / name).is_symlink()
-           for name in ("compose-bundle.json", "tgcloud-compose.json")):
+    if any((directory / name).exists() or (directory / name).is_symlink() for name in ("compose-bundle.json", "tgcloud-compose.json")):
         raise ValueError("实例目录含独立 Docker Compose 归属标记；不混用两种部署方式")
     if install_dir and directory != default:
         raise ValueError("指定目录与容器实际目录不一致")
     if labels.get("com.docker.compose.service") != product.bot_service:
         raise ValueError("同名 Bot 容器不属于预期 Compose 服务")
-    if (gateway_labels.get("com.docker.compose.project.working_dir") != str(directory)
-            or gateway_labels.get("com.docker.compose.project") != labels.get("com.docker.compose.project")
-            or gateway_labels.get("com.docker.compose.service") != "clouddrive2"):
+    if (
+        gateway_labels.get("com.docker.compose.project.working_dir") != str(directory)
+        or gateway_labels.get("com.docker.compose.project") != labels.get("com.docker.compose.project")
+        or gateway_labels.get("com.docker.compose.service") != "clouddrive2"
+    ):
         raise ValueError("同名网关容器不属于此实例")
+    return directory
+
+
+def _verify_instance_mounts(directory: Path, bot: dict, gateway: dict) -> None:
     mounts = {item["Destination"]: item for item in bot.get("mounts", [])}
     for destination, relative in (("/data", "data"), ("/config", "config"), ("/downloads", "downloads"), ("/logs", "logs")):
         mount = mounts.get(destination, {})
         if mount.get("Type") != "bind" or mount.get("Source") != str(directory / relative):
             raise ValueError("Bot 持久化挂载与安装目录不一致")
     gateway_mounts = {item["Destination"]: item for item in gateway.get("mounts", [])}
-    expected_mounts = (
-        ("/Config", "clouddrive/config"), ("/CloudNAS", "clouddrive/mounts"),
-    )
-    for destination, relative in expected_mounts:
+    for destination, relative in (("/Config", "clouddrive/config"), ("/CloudNAS", "clouddrive/mounts")):
         mount = gateway_mounts.get(destination, {})
         child = directory / relative
-        if (mount.get("Type") != "bind" or mount.get("Source") != str(child)
-                or not child.is_dir() or child.resolve() != child):
+        if (
+            mount.get("Type") != "bind"
+            or mount.get("Source") != str(child)
+            or not child.is_dir()
+            or child.resolve() != child
+        ):
             raise ValueError("云网关持久化挂载与安装目录不一致")
-    # Verify project ownership before opening any credentials or user state.
-    from tgcloud.deployment.local_source import verify_installed
-    identity = verify_installed(directory, mode="shell")
+
+
+def _verify_instance_files_and_compose(
+    product: ProductProfile,
+    directory: Path,
+    session: LocalSession,
+    log: SafeLog,
+    identity: dict,
+    bot: dict,
+    gateway: dict,
+) -> tuple[dict[str, str], bytes, str]:
     raw = configuration.regular_private(directory / ".env")
     if b"\r" in raw:
         raise ValueError("CloudDrive2 .env 含 CRLF/回车；现有安装器会规范化它，为保留原始字节已停止，请人工核对")
@@ -165,29 +166,83 @@ def discover(
     if identity["version"] != version:
         raise ValueError("实例版本与本项目来源标记不一致；不会接管")
     code, output = session.run(
-        "docker compose -f " + shlex.quote(str(directory / "docker-compose.yml")) + " config --format json", timeout=20,
+        "docker compose -f " + shlex.quote(str(directory / "docker-compose.yml")) + " config --format json",
+        timeout=20,
     )
     if code:
         raise ValueError("现有 Compose 配置无法解析；未显示配置内容")
     services = json.loads(output)["services"]
-    if (services[product.bot_service].get("container_name") != product.bot_container
-            or services["clouddrive2"].get("container_name") != product.storage_container):
+    if (
+        services[product.bot_service].get("container_name") != product.bot_container
+        or services["clouddrive2"].get("container_name") != product.storage_container
+    ):
         raise ValueError("Compose 与容器身份不一致")
     for container in (bot, gateway):
         architecture.check_image(session, container.get("image_id", ""))
+    return config, raw, version
+
+
+def _verify_running_fingerprint(
+    product: ProductProfile, directory: Path, session: LocalSession, version: str
+) -> None:
+    script = (
+        "from app import __version__; from app.deployment_check import code_fingerprint; "
+        "import json; print(json.dumps({'version':__version__,'fingerprint':code_fingerprint()}))"
+    )
+    code, output = session.run("docker exec " + product.bot_container + " python -c " + shlex.quote(script), timeout=20)
+    if code:
+        raise ValueError("无法核对实际运行版本/代码；停止升级")
+    actual = json.loads(output)
+    expected_fingerprint = deployed_fingerprint(directory / "app")
+    if actual.get("version") != version or actual.get("fingerprint") != expected_fingerprint:
+        raise ValueError("运行代码与磁盘程序不一致；不会猜测或自动覆盖")
+
+
+def discover(
+    product: ProductProfile,
+    inventory: set[str],
+    session: LocalSession,
+    log: SafeLog,
+    *,
+    install_dir: str | None = None,
+) -> Instance:
+    require_product(product)
+    default = configuration.checked_directory(install_dir or product.install_dir)
+    configuration.check_product_directory(product, default)
+    has_bot = product.bot_container in inventory
+    has_gateway = product.storage_container in inventory
+    if not has_bot and not has_gateway:
+        if default == Path(product.install_dir) and PREVIOUS_INSTALL_DIR != default:
+            previous = PREVIOUS_INSTALL_DIR
+            if previous.is_symlink() or (previous.exists() and (not previous.is_dir() or any(previous.iterdir()))):
+                raise ValueError("发现其他目录中的 TGCloud 数据；停止新建实例，不移动或覆盖数据。请核对原目录后显式指定 --install-dir")
+        if default.exists() and any(default.iterdir()):
+            raise ValueError("安装目录有残留但缺少容器；停止，不能当作首次安装覆盖")
+        return Instance(product, default, False)
+    if not has_bot or not has_gateway:
+        raise ValueError("仅检测到部分容器；请先核对实例，不自动重装")
+    bot = inspect_container(session, product.bot_container)
+    gateway = inspect_container(session, product.storage_container)
+    directory = _verify_container_identities(product, bot, gateway, install_dir, default)
+    _verify_instance_mounts(directory, bot, gateway)
+    # Verify project ownership before opening any credentials or user state.
+    identity = local_source.verify_installed(directory, mode="shell")
+    config, raw, version = _verify_instance_files_and_compose(
+        product, directory, session, log, identity, bot, gateway
+    )
     if bot.get("running"):
-        script = (
-            "from app import __version__; from app.deployment_check import code_fingerprint; "
-            "import json; print(json.dumps({'version':__version__,'fingerprint':code_fingerprint()}))"
-        )
-        code, output = session.run("docker exec " + product.bot_container + " python -c " + shlex.quote(script), timeout=20)
-        if code:
-            raise ValueError("无法核对实际运行版本/代码；停止升级")
-        actual = json.loads(output)
-        expected_fingerprint = deployed_fingerprint(directory / "app")
-        if actual.get("version") != version or actual.get("fingerprint") != expected_fingerprint:
-            raise ValueError("运行代码与磁盘程序不一致；不会猜测或自动覆盖")
-    return Instance(product, directory, True, version, bool(bot.get("running")), gateway["image"], config, raw, identity["source_sha256"])
+        _verify_running_fingerprint(product, directory, session, version)
+    return Instance(
+        product,
+        directory,
+        True,
+        version,
+        bool(bot.get("running")),
+        gateway["image"],
+        config,
+        raw,
+        identity["source_sha256"],
+    )
 
 
 def check_foreign_gateway(product: ProductProfile, session: LocalSession) -> None:

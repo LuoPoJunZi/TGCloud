@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 from tests.fixtures import ROOT
 from tests.fixtures.local_project import source
-from tgcloud.deployment import runtime
+from tgcloud.deployment import runtime, runtime_installer
 from tgcloud.version import VERSION
 
 
@@ -22,7 +22,7 @@ class HostBundleTests(unittest.TestCase):
             directory = Path(temporary).resolve()
             root, command = directory / "manager", directory / "bin/tgcloud"
             with patch.object(runtime, "publication_lock", return_value=nullcontext()):
-                marker = runtime.install(source=ROOT, root=root, command=command)
+                marker = runtime_installer.install(source=ROOT, root=root, command=command)
             bundle = next((root / "runtime").iterdir())
             self.assertEqual(runtime.verify(bundle), marker)
             self.assertIn("src/tgcloud/compose/management.py", marker["files"])
@@ -69,26 +69,29 @@ class HostBundleTests(unittest.TestCase):
         release = source()
         output = Mock()
         with (
-            patch.object(runtime, "native_install_release", return_value=None),
-            patch.object(runtime, "install", side_effect=RuntimeError("管理工具版本或命令核验未通过；未开始升级 Bot")) as install,
+            patch.object(runtime_installer, "native_install_release", return_value=None),
+            patch.object(runtime_installer, "install", side_effect=RuntimeError("管理工具版本或命令核验未通过；未开始升级 Bot")) as install,
             self.assertRaisesRegex(RuntimeError, "未开始升级 Bot"),
         ):
-            runtime.install_release(ROOT, release, output)
+            runtime_installer.install_release(ROOT, release, output)
         install.assert_called_once_with(source=ROOT, target_version=release.version)
         self.assertNotIn("本地管理命令已安装", str(output.call_args_list))
 
     def test_install_release_syncs_installed_external_webdav_runtime(self):
+        from tgcloud.cli.wiring import ensure_host_plugins
+
+        ensure_host_plugins()
         release = source()
         output = Mock()
         with (
-            patch.object(runtime, "native_install_release", return_value={
+            patch.object(runtime_installer, "native_install_release", return_value={
                 "version": release.version, "matches": True, "state": "ok",
                 "commands": {"version": "ok", "listen": "ok"},
             }),
             patch("tgcloud.addons.external_webdav.entry.sync_installed_runtime", return_value=True) as sync,
         ):
-            result = runtime.install_release(ROOT, release, output)
-            deferred = runtime.install_release(ROOT, release, output, sync_addons=False, instance_dir=Path("/opt/tgcloud"))
+            result = runtime_installer.install_release(ROOT, release, output)
+            deferred = runtime_installer.install_release(ROOT, release, output, sync_addons=False, instance_dir=Path("/opt/tgcloud"))
         self.assertEqual(result["state"], "ok")
         self.assertEqual(deferred["state"], "ok")
         sync.assert_called_once_with(ROOT, release.version, output, instance_dir=None, allow_newer_installed=True)

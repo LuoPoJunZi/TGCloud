@@ -10,15 +10,21 @@ import json
 import os
 import re
 import shlex
-import stat
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli.presentation import InstallerLog
-from tgcloud.compose import packaging, runtime
+from tgcloud.compose import access, packaging, releases, runtime
+from tgcloud.compose.fs import (
+    owned_file,
+    physical_directory,
+)
 from tgcloud.deployment import architecture
+from tgcloud.deployment.fingerprints import deployed_fingerprint
 from tgcloud.deployment.host import LocalSession, SafeLog
 from tgcloud.deployment.lifecycle import uninstall
+from tgcloud.deployment.ops import diagnostics as _diagnostics
 from tgcloud.deployment.ownership import bind_map, require_labels
 from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.deployment.proxy.external_entry import CRON_CONTENT, ExternalEntry
@@ -37,6 +43,10 @@ from tgcloud.deployment.proxy.rendering import (
     render_compose,
     render_route_conf,
 )
+from tgcloud.deployment.proxy.selection import (
+    confirm_nat_public_ipv4,
+    select_entry,
+)
 from tgcloud.deployment.proxy.state import (
     DomainRoute,
     certificate_domains,
@@ -46,6 +56,10 @@ from tgcloud.deployment.proxy.state import (
     validate_domain,
     validate_email,
 )
+from tgcloud.deployment.releases import source_version
+from tgcloud.deployment.runtime import safe_path
+from tgcloud.deployment.ui.presentation import InstallerLog
+from tgcloud.deployment.ui.terminal import Terminal
 
 OWNER = "tgcloud.compose.https"
 REGISTRY = "compose-instances.json"
@@ -58,24 +72,6 @@ INSPECT = ('{"id":{{json .Id}},"name":{{json .Name}},"running":{{json .State.Run
            '"network":{{json .HostConfig.NetworkMode}},"image":{{json .Config.Image}},'
            '"image_id":{{json .Image}},"ports":{{json .NetworkSettings.Ports}},'
            '"bindings":{{json .HostConfig.PortBindings}}}')
-
-
-def physical_directory(path: Path) -> None:
-    if not path.is_absolute() or path.resolve() != path or path.is_symlink() or not path.is_dir():
-        raise runtime.ComposeError("需要实际存在且不经过链接的绝对部署目录")
-    info = path.stat()
-    if info.st_uid != 0 or info.st_mode & 0o022:
-        raise runtime.ComposeError("部署目录必须归 root 所有，且不允许其他用户写入")
-
-
-def owned_file(path: Path, *, private: bool = False) -> bytes:
-    if path.is_symlink() or path.resolve() != path or not path.is_file():
-        raise runtime.ComposeError("必要的归属文件缺失或经过链接；停止")
-    info = path.stat()
-    if (info.st_uid != 0 or info.st_nlink != 1 or info.st_size > 128 * 1024
-            or (stat.S_IMODE(info.st_mode) != 0o600 if private else bool(info.st_mode & 0o022))):
-        raise runtime.ComposeError("归属文件的所有者、权限或大小不安全；停止")
-    return path.read_bytes()
 
 
 def atomic_private(path: Path, value: dict) -> None:
@@ -99,7 +95,7 @@ def atomic_private(path: Path, value: dict) -> None:
         staged.unlink(missing_ok=True)
 
 
-def container_snapshot(session) -> dict:
+def container_snapshot(session: Any) -> dict[str, Any]:
     code, output = session.run("docker ps -a --no-trunc --format '{{.ID}}'", timeout=20)
     ids = output.splitlines()
     if code or len(ids) != len(set(ids)) or any(not re.fullmatch(r"[a-f0-9]{64}", item) for item in ids):
@@ -122,9 +118,8 @@ def container_snapshot(session) -> dict:
         raise runtime.ComposeError("Docker 身份读取失败；没有显示容器环境或原始输出") from None
 
 
-def local_image_identity(session, info: dict, root: Path, *, item: dict | None = None) -> str:
+def local_image_identity(session: Any, info: dict[str, Any], root: Path, *, item: dict[str, Any] | None = None) -> str:
     """Bind a local tag to immutable image ID, source labels and actual Python code."""
-    from tgcloud.deployment.fingerprints import deployed_fingerprint
     reference = info["image"]
     command = "docker image inspect --format '{{json .}}' " + shlex.quote(reference)
     code, output = session.run(command, timeout=20)
@@ -166,7 +161,7 @@ def local_image_identity(session, info: dict, root: Path, *, item: dict | None =
     return image_id
 
 
-def image_identity(session, item: dict, expected: str) -> None:
+def image_identity(session: Any, item: dict[str, Any], expected: str) -> None:
     if item.get("image") != expected:
         raise runtime.ComposeError("容器镜像与受管部署包不符；停止")
     code, output = session.run("docker image inspect --format '{{json .Id}}' " + shlex.quote(expected), timeout=20)
@@ -180,7 +175,7 @@ def image_identity(session, item: dict, expected: str) -> None:
 
 
 class ComposeInstance:
-    def __init__(self, root: Path, session, log, *, source: Path | None = None):
+    def __init__(self, root: Path, session: Any, log: Any, *, source: Path | None = None) -> None:
         self.root, self.session, self.log = root, session, log
         self.source = source or Path(__file__).resolve().parents[3]
         self.info: dict = {}
@@ -192,7 +187,6 @@ class ComposeInstance:
         if any((self.root / name).exists() or (self.root / name).is_symlink()
                for name in ("app", "remote_install.sh", "tgcloud-release.json")):
             raise runtime.ComposeError("目录含一键脚本部署文件；不接管或混用实例")
-        from tgcloud.deployment.releases import source_version
         self.info = runtime.metadata(self.root, expected_version=source_version(self.source))
         self.product = PRODUCTS[self.info["edition"]]
         for name in ("docker-compose.yml", "compose-bundle.json", runtime.MARKER):
@@ -259,33 +253,29 @@ class ComposeInstance:
 
 
 class ComposeExternalEntry(ExternalEntry):
-    def check_backend(self, edition):
+    def check_backend(self, edition: str) -> None:
         # Compose validates the actual project's loopback binding, image and
         # mounts. ExternalEntry.check_route also verifies the HTTPS response.
         self.manager.instance.validate()
 
-    def schedule_content(self):
+    def schedule_content(self) -> bytes:
         launcher = self.manager.instance.root / "https.sh"
         command = shlex.join(("/bin/bash", str(launcher), "renew-external")).replace("%", r"\%")
         return CRON_CONTENT.replace("/usr/local/bin/tgcloud proxy maintain --yes --authorize-proxy", command).encode()
 
-    def prepare_schedule(self):
-        from tgcloud.compose.releases import verify_tools
-        from tgcloud.deployment.runtime import safe_path
-
+    def prepare_schedule(self) -> None:
         # Cron runs the same deployment's verified host tools after upgrades.
         root = self.manager.instance.root
         safe_path(root / "https.sh")
         owned_file(root / "https.sh")
         tools = root / "https-tools"
         safe_path(tools / "manifest.json")
-        for name in verify_tools(root, require_manager=False)["files"]:
+        for name in releases.verify_tools(root, require_manager=False)["files"]:
             safe_path(tools / name)
 
 
 class ComposeProxyManager(DomainProxyManager):
-    def __init__(self, instance: ComposeInstance, ui):
-        from tgcloud.cli.terminal import confirm_nat_public_ipv4
+    def __init__(self, instance: ComposeInstance, ui: Any) -> None:
         super().__init__(instance.session, instance.product, {"vps_host": "127.0.0.1"}, instance.log,
                          confirm_public_ipv4=lambda domain, environment: confirm_nat_public_ipv4(ui, domain, environment, instance.log))
         self.instance = instance
@@ -293,10 +283,10 @@ class ComposeProxyManager(DomainProxyManager):
         self.uncertain = False
 
     @property
-    def proxy_root(self):
+    def proxy_root(self) -> Path:
         return Path(PROXY_ROOT)
 
-    def read_state(self):
+    def read_state(self) -> dict[str, Any]:
         root = self.proxy_root
         if not root.exists():
             state = empty_state()
@@ -335,12 +325,12 @@ class ComposeProxyManager(DomainProxyManager):
         self._entry_state = state
         return state
 
-    def external_entry(self, state=None):
+    def external_entry(self, state: dict[str, Any] | None = None) -> ComposeExternalEntry | None:
         state = state if state is not None else self.read_state()
         entry = state.get("entry") if state["version"] == 3 else self.external_plan
         return ComposeExternalEntry(self, entry) if entry else None
 
-    def read_registry(self):
+    def read_registry(self) -> dict[str, Any]:
         root = self.proxy_root
         if (root / "state" / JOURNAL).exists() or (root / "state" / JOURNAL).is_symlink():
             raise runtime.ComposeError("上次共享状态／Compose 归属提交未确认；已停止，须人工核对 compose-transaction.json、domains.json 和 compose-instances.json")
@@ -350,7 +340,7 @@ class ComposeProxyManager(DomainProxyManager):
             registry = parse_compose_registry(owned_file(registry_path, private=True), physical=True)
         return registry
 
-    def validate_shared(self, state, containers):
+    def validate_shared(self, state: dict[str, Any], containers: dict[str, Any]) -> dict[str, Any]:
         root = self.proxy_root
         registry = self.read_registry()
         for edition, item in registry["instances"].items():
@@ -387,7 +377,7 @@ class ComposeProxyManager(DomainProxyManager):
         self.registry = registry
         return registry
 
-    def guard(self, *, require_running=True, allow_missing=False):
+    def guard(self, *, require_running: bool = True, allow_missing: bool = False) -> dict[str, Any]:
         containers = self.instance.validate(require_running=require_running, allow_missing=allow_missing)
         state = self.read_state()
         registry = self.validate_shared(state, containers)
@@ -397,13 +387,13 @@ class ComposeProxyManager(DomainProxyManager):
             raise runtime.ComposeError("业务容器缺失且没有此部署目录的 HTTPS 登记；不会接管未知实例")
         return state
 
-    def _check_compose_owner(self, state):
+    def _check_compose_owner(self, state: dict[str, Any]) -> None:
         # The generic manager refuses Compose-owned routes. This adapter has
         # already revalidated the instance under its operation/shared locks;
         # re-read the strict registry against the exact state being committed.
         self.validate_shared(state, container_snapshot(self.session))
 
-    def apply_shared_state_locked(self, target, **kwargs):
+    def apply_shared_state_locked(self, target: dict[str, Any], **kwargs: Any) -> None:
         # Add-on transactions take the Edition/shared locks before reaching
         # here. Preserve the same physical-instance boundary as management TLS.
         self.guard(require_running=False)
@@ -412,7 +402,7 @@ class ComposeProxyManager(DomainProxyManager):
             raise runtime.ComposeError("外部 WebDAV 路由不属于当前 Compose 目录")
         return super().apply_shared_state_locked(target, **kwargs)
 
-    def _configure_locked(self, domain, email):
+    def _configure_locked(self, domain: str, email: str) -> None:
         state = self.guard()
         if self.external_plan is not None:
             if state["version"] == 3 or has_routes(state) or os.path.lexists(self.proxy_root / "docker-compose.yml"):
@@ -420,7 +410,7 @@ class ComposeProxyManager(DomainProxyManager):
             self._ensure_state_file(state)
         return super()._configure_locked(domain, email)
 
-    def _remove_locked(self):
+    def _remove_locked(self) -> None:
         self.guard(require_running=False, allow_missing=True)
         # Removal changes runtime and ownership together. Honor ordinary
         # INT/TERM only after the bounded shared operation has committed or
@@ -428,15 +418,15 @@ class ComposeProxyManager(DomainProxyManager):
         with defer_interruptions():
             return super()._remove_locked()
 
-    def configure(self, domain, email):
+    def configure(self, domain: str, email: str) -> Any:
         self.guard()  # Validate the path before the shared lock command opens it.
         return super().configure(domain, email)
 
-    def remove(self):
+    def remove(self) -> Any:
         self.guard(require_running=False, allow_missing=True)
         return super().remove()
 
-    def _commit_state(self, state):
+    def _commit_state(self, state: dict[str, Any]) -> None:
         """Fence two independent atomic files; an interrupted pair needs review."""
         if self.registry is None:
             raise runtime.ComposeError("尚未验证共享归属；拒绝提交")
@@ -471,14 +461,14 @@ class ComposeProxyManager(DomainProxyManager):
         except (Exception, KeyboardInterrupt) as exc:
             raise runtime.ComposeError("共享状态／Compose 归属提交结果不确定；已保留事务标记，请人工核对三个状态文件后再操作；未删除业务数据") from exc
 
-    def inspect_status(self):
+    def inspect_status(self) -> Any:
         # A read does not acquire the creating shared lock or initialize state.
         state = self.guard(require_running=False, allow_missing=True)
         if state["version"] == 3:
             return self.external_entry(state).status(state, inspect_only=True)
         return super().status(state)
 
-    def _maintenance(self, action):
+    def _maintenance(self, action: str) -> str:
         # The common operation takes the shared lock. Recheck its state read
         # under that same lock without nesting either lock implementation.
         allow_stopped = action == "backup"
@@ -495,10 +485,10 @@ class ComposeProxyManager(DomainProxyManager):
         finally:
             self.read_state = original
 
-    def renewal_dry_run(self):
+    def renewal_dry_run(self) -> str:
         return self._maintenance("renew_dry_run")
 
-    def proxy_backup(self):
+    def proxy_backup(self) -> str:
         return self._maintenance("backup")
 
 
@@ -508,7 +498,7 @@ def certificate_path(value: str) -> str:
     return value
 
 
-def export_existing(instance, ui, *, domain=""):
+def export_existing(instance: ComposeInstance, ui: Any, *, domain: str = "") -> Path | None:
     # Export has no managed-proxy effects and remains available when that proxy
     # uses schema 3, or when another project owns 80/443. Its upstream must still
     # be the fully identified, running, loopback-only Compose gateway.
@@ -532,28 +522,25 @@ def export_existing(instance, ui, *, domain=""):
     return target
 
 
-def configure(instance, manager, ui):
-    from tgcloud.compose.access import ACCESS_FILE, choose_access, read_access
-    current = read_access(instance.root, instance.product.key)
-    plan = choose_access(ui, instance.product.key, current=current)
+def configure(instance: ComposeInstance, manager: ComposeProxyManager, ui: Any) -> None:
+    current = access.read_access(instance.root, instance.product.key)
+    plan = access.choose_access(ui, instance.product.key, current=current)
     if plan["mode"] == "local":
         instance.log("此次未配置 HTTPS；已有 HTTPS 路由保持原状，需要关闭时请选择“移除本实例路由”。")
         return
     if plan["mode"] == "external":
         if export_existing(instance, ui, domain=plan["domain"]) is not None:
-            atomic_private(instance.root / ACCESS_FILE, plan)
+            atomic_private(instance.root / access.ACCESS_FILE, plan)
         return
     if configure_managed(instance, manager, ui, plan) is not None:
-        atomic_private(instance.root / ACCESS_FILE, plan)
+        atomic_private(instance.root / access.ACCESS_FILE, plan)
 
 
-def configure_managed(instance, manager, ui, plan, *, first_setup=False):
+def configure_managed(instance: ComposeInstance, manager: ComposeProxyManager, ui: Any, plan: dict[str, Any], *, first_setup: bool = False) -> Any:
     domain, email = validate_domain(plan["domain"]), validate_email(plan["email"])
     state = manager.guard()
     environment = manager.probe(domain)
     if first_setup and not environment.ports_safe and not has_routes(state) and state["version"] != 3:
-        from tgcloud.cli.proxy import select_entry
-
         if os.path.lexists(manager.proxy_root / "docker-compose.yml"):
             raise runtime.ComposeError("已有 TGCloud 共享代理配置；不会自动切换到外部 Nginx")
         select_entry(manager, ui, domain, environment=environment, host_only=True)
@@ -580,7 +567,7 @@ def configure_managed(instance, manager, ui, plan, *, first_setup=False):
     return report
 
 
-def run_action(action, instance, manager, ui):
+def run_action(action: str, instance: ComposeInstance, manager: ComposeProxyManager, ui: Any) -> None:
     if action == "configure":
         configure(instance, manager, ui)
     elif action in {"status", "check"}:
@@ -605,7 +592,29 @@ def run_action(action, instance, manager, ui):
         export_existing(instance, ui)
 
 
-def main(argv=None, *, session=None, ui=None, log=None):
+def inspect_compose_entry(instance: Any, session: Any) -> tuple[str, str]:
+    """Read-only Compose entry check registered into diagnostics."""
+    core = ComposeInstance(
+        instance.directory, session, SafeLog(), source=instance.directory / "https-tools",
+    )
+    core.validate(loopback=False, require_running=False)
+    plan = access.read_access(instance.directory, instance.product.key)
+    if plan is None or plan["mode"] == "local":
+        return "Compose 本地管理入口", "未执行网络验收（无需证书）"
+    if plan["mode"] == "external":
+        return "已有反向代理入口", "待外部代理独立验收"
+    report = ComposeProxyManager(core, None).inspect_status()
+    return "HTTPS 管理入口", {
+        "healthy": "本机检查通过",
+        "nat_unconfirmed": "本机检查通过，公网 NAT 映射待核对",
+        "not_configured": "未配置",
+    }.get(report.state, "未通过")
+
+
+_diagnostics.register_entry_inspector("compose", inspect_compose_entry)
+
+
+def main(argv: Sequence[str] | None = None, *, session: Any = None, ui: Any = None, log: Any = None) -> int:
     parser = argparse.ArgumentParser(description="TGCloud Compose 可选宿主 HTTPS 向导（待发布；不接管业务容器）")
     parser.add_argument("action", nargs="?", choices=("configure", "status", "check", "renewal-dry-run", "remove", "export-existing", "proxy-backup", "renew-external"))
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="实际 Compose 部署目录的绝对路径")
@@ -619,7 +628,6 @@ def main(argv=None, *, session=None, ui=None, log=None):
         physical_directory(args.root)
         session = session or LocalSession(log)
         if ui is None and args.action not in {"status", "check", "renew-external"}:
-            from tgcloud.cli.terminal import Terminal
             ui = Terminal()
             ui.friendly = True
             owned_ui = True

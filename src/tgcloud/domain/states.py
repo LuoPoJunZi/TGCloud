@@ -1,4 +1,5 @@
 """Shared persisted states, legal transitions and local-budget membership."""
+from __future__ import annotations
 
 RETAINED_UPLOAD_DELAYS = (5 * 60, 15 * 60, 30 * 60)
 

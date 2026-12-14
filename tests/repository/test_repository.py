@@ -107,6 +107,34 @@ class PythonCheckEntryTests(unittest.TestCase):
             self.assertEqual(checks.main(["all", "--scope", "cli"]), 0)
             self.assertEqual([call.args[0] for call in run.call_args_list], checks.commands("all", "cli"))
 
+    def test_discover_test_modules_supports_presets_and_fast_filtering(self):
+        self.assertEqual(checks.discover_test_modules("all", "architecture"), list(checks.ARCHITECTURE_TESTS))
+        cli_fast = checks.discover_test_modules("cli", "fast")
+        self.assertTrue(cli_fast)
+        self.assertFalse(set(cli_fast) & checks.SLOW_TEST_MODULES)
+        full = checks.discover_test_modules("all", "full")
+        self.assertIn("tests.repository.test_repository", full)
+        self.assertTrue(set(full) >= set(cli_fast))
+
+    def test_parallel_runner_propagates_failure_and_validates_jobs(self):
+        with self.assertRaises(SystemExit) as invalid:
+            checks.main(["test", "--jobs", "0"])
+        self.assertNotEqual(invalid.exception.code, 0)
+
+        def fake_run(command, **kwargs):
+            module = command[4]
+            if module == checks.ARCHITECTURE_TESTS[1]:
+                return Mock(returncode=3, stdout="out\n", stderr="boom\n")
+            return Mock(returncode=0, stdout="", stderr="")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(checks.subprocess, "run", side_effect=fake_run), redirect_stdout(stdout), redirect_stderr(stderr):
+            code = checks.main(["test", "--preset", "architecture", "--jobs", "2", "--verbose"])
+        self.assertEqual(code, 3)
+        self.assertIn("PASS tests.repository.test_repository", stdout.getvalue())
+        self.assertIn(f"FAIL {checks.ARCHITECTURE_TESTS[1]}", stdout.getvalue())
+        self.assertIn("boom", stderr.getvalue())
+
 
 class RepositoryContractTests(unittest.TestCase):
     def test_public_sources_are_script_only_without_root_duplicates(self):

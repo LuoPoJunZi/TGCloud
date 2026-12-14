@@ -1,4 +1,5 @@
 """Shared validation of Docker labels and bind mounts."""
+from __future__ import annotations
 
 COMPOSE = "com.docker.compose."
 MANAGED = "com.tgcloud.managed"

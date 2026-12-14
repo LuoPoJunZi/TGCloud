@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import Any
 
+from tgcloud.domain.ports import DestinationProbe
 from tgcloud.monitoring.observations import record_event
-from tgcloud.transfer.ports import DestinationProbe
 
 
-async def _probe_destination_once(self, *, respect_cooldown: bool = False) -> None:
+async def _probe_destination_once(self: Any, *, respect_cooldown: bool = False) -> None:
     lock = getattr(self, "_destination_probe_lock", None)
     if lock is None:
         lock = asyncio.Lock()
@@ -63,7 +64,7 @@ async def _probe_destination_once(self, *, respect_cooldown: bool = False) -> No
             record_event(self, "destination_" + kind)
 
 
-async def _destination_loop(self) -> None:
+async def _destination_loop(self: Any) -> None:
     while not self._stop.is_set():
         await self._probe_destination_once(respect_cooldown=True)
         await asyncio.sleep(self.settings.remote_health_interval)

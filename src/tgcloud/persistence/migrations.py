@@ -1,7 +1,10 @@
 """Existing schema v1 migration; caller retains its connection and RLock."""
+from __future__ import annotations
+
 import sqlite3
 
 from tgcloud.domain.states import FAILED_STATES
+from tgcloud.persistence import plans
 
 SCHEMA_VERSION = 4
 
@@ -91,8 +94,7 @@ def migrate(connection: sqlite3.Connection, columns: set[str]) -> None:
                     VALUES(NEW.id,OLD.state,NEW.state,NEW.updated_at);
                 END"""
         )
-        from tgcloud.persistence.plans import create_schema
-        create_schema(connection)
+        plans.create_schema(connection)
         connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         connection.execute("COMMIT")
     except BaseException:

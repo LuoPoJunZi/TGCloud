@@ -140,7 +140,7 @@ class DockerTests(unittest.TestCase):
 
     def test_standalone_preflight_preserves_go_rejections_and_older_helper_fallback(self):
         info = {"architecture": "arm64", "platform": "linux/arm64", "version": "29.0.0"}
-        with patch("tgcloud.cli.host_cli.invoke") as go:
+        with patch("tgcloud.deployment.host_cli.invoke") as go:
             go.return_value = (0, json.dumps(info))
             self.assertEqual(arch.check_standalone_docker(self.session, allow_missing=True), info)
             go.assert_called_once_with("preflight", "--allow-missing")
@@ -183,10 +183,11 @@ class DockerTests(unittest.TestCase):
 
 class CandidateTests(unittest.TestCase):
     def test_bad_daemon_stops_before_payload_or_release_record(self):
+        from tgcloud.deployment import payload
         from tgcloud.deployment.host import SafeLog
         from tgcloud.deployment.lifecycle import install
         plan = Mock(action="upgrade")
-        with patch.object(arch, "check_docker", side_effect=ValueError("wrong native daemon")), patch.object(install.payload, "build_payload") as build, patch.object(install.upgrade, "record_release") as record:
+        with patch.object(arch, "check_docker", side_effect=ValueError("wrong native daemon")), patch.object(payload, "build_payload") as build, patch.object(install.upgrade, "record_release") as record:
             with self.assertRaises(ValueError):
                 install.apply_base(plan, Mock(), ROOT, Mock(), SafeLog())
             build.assert_not_called()
@@ -268,7 +269,7 @@ class CandidateTests(unittest.TestCase):
         session = Mock()
         session.run.return_value = (0, json.dumps({"services": {"clouddrive2": {"image": gateway}}}))
         with tempfile.TemporaryDirectory() as private, patch.object(arch, "check_docker"), patch(
-            "tgcloud.cli.host_cli.invoke"
+            "tgcloud.deployment.host_cli.invoke"
         ) as invoke, patch.object(arch, "ensure_image") as fallback:
             compose = Path(private) / "docker-compose.yml"
             compose.with_name(".env").touch()
@@ -290,7 +291,7 @@ class CandidateTests(unittest.TestCase):
         tag = "tgcloud-clouddrive2-candidate:123-456"
         session = Mock()
         host = arch.NativeHost("amd64", "x86_64", "Debian")
-        with patch("tgcloud.cli.host_cli.invoke") as invoke, patch.object(
+        with patch("tgcloud.deployment.host_cli.invoke") as invoke, patch.object(
             arch.subprocess, "run", return_value=Mock(returncode=0)
         ) as run, patch.object(arch, "check_image") as check:
             invoke.return_value = (2, "旧工具")
@@ -309,7 +310,7 @@ class CandidateTests(unittest.TestCase):
             run.assert_not_called()
 
     def test_upgrade_backup_distinguishes_unavailable_helper_from_failure(self):
-        with patch("tgcloud.cli.host_cli.invoke") as invoke:
+        with patch("tgcloud.deployment.host_cli.invoke") as invoke:
             invoke.return_value = (2, "")
             self.assertEqual(arch.dispatch_standalone_command("backup-config", "source", "target"), 3)
             invoke.assert_called_once_with("backup-config", "--supported")
@@ -318,7 +319,7 @@ class CandidateTests(unittest.TestCase):
                 arch.dispatch_standalone_command("backup-config", "source", "target")
 
     def test_running_go_bot_deployment_failure_never_selects_fallback(self):
-        with patch("tgcloud.cli.host_cli.invoke") as invoke:
+        with patch("tgcloud.deployment.host_cli.invoke") as invoke:
             invoke.return_value = (2, "")
             self.assertEqual(arch.dispatch_standalone_command("deploy-bot", "/opt/tgcloud", inherit_output=True), 3)
             invoke.assert_called_once_with("deploy-bot", "--supported")
@@ -331,21 +332,21 @@ class CandidateTests(unittest.TestCase):
             ])
 
     def test_host_cli_invoke_keeps_stderr_out_of_json_stdout(self):
-        from tgcloud.cli import host_cli
+        from tgcloud.deployment import host_cli
 
         fake_proc = Mock()
         fake_proc.__enter__ = Mock(return_value=fake_proc)
         fake_proc.__exit__ = Mock(return_value=False)
         fake_proc.returncode = 0
         fake_proc.communicate.return_value = ('{"ok": true}\n', "warning: noisy stderr\n")
-        with patch("tgcloud.cli.host_cli.subprocess.Popen", return_value=fake_proc) as popen:
+        with patch("tgcloud.deployment.host_cli.subprocess.Popen", return_value=fake_proc) as popen:
             result = host_cli.invoke("status", "--json", executable=Path("/opt/tgcloud-cli/tgcloud-host"))
         self.assertEqual(result, (0, '{"ok": true}\n'))
         self.assertEqual(popen.call_args.kwargs["stderr"], host_cli.subprocess.PIPE)
 
         fake_proc.returncode = 1
         fake_proc.communicate.return_value = ("", "fatal error\n")
-        with patch("tgcloud.cli.host_cli.subprocess.Popen", return_value=fake_proc):
+        with patch("tgcloud.deployment.host_cli.subprocess.Popen", return_value=fake_proc):
             failed = host_cli.invoke("status", "--json", executable=Path("/opt/tgcloud-cli/tgcloud-host"))
         self.assertEqual(failed, (1, "fatal error\n"))
 
@@ -358,7 +359,7 @@ class CandidateTests(unittest.TestCase):
             with (
                 patch.object(arch, "detect_host", return_value=arch.NativeHost("amd64", "x86_64", "Ubuntu")),
                 patch.object(arch, "check_environment"),
-                patch("tgcloud.cli.host_cli.invoke", return_value=(2, "unknown flag")) as invoke,
+                patch("tgcloud.deployment.host_cli.invoke", return_value=(2, "unknown flag")) as invoke,
             ):
                 self.assertEqual(arch.main(["check-install-resources", str(root)]), 3)
                 self.assertEqual(

@@ -16,18 +16,21 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tests.fixtures import ROOT
-from tgcloud.cli import commands, management, terminal, vps
-from tgcloud.cli.presentation import InstallerLog, numbered_menu
+from tgcloud.cli import commands, management, vps
 from tgcloud.deployment import (
     configuration,
     host,
     instances,
     releases,
     runtime,
+    runtime_installer,
 )
 from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.lifecycle import install, lan
+from tgcloud.deployment.lifecycle import management as ops_management
 from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.ui import terminal
+from tgcloud.deployment.ui.presentation import InstallerLog, numbered_menu
 from tgcloud.version import VERSION
 
 
@@ -193,7 +196,7 @@ class RuntimeTests(unittest.TestCase):
             enter_context(self, patch.object(host, "edition_lock", side_effect=lambda _: nullcontext()))
 
     def install(self):
-        runtime.install(source=ROOT, root=self.root, command=self.command)
+        runtime_installer.install(source=ROOT, root=self.root, command=self.command)
         return next((self.root / "runtime").iterdir())
 
     def test_immutable_offline_bundle_roundtrip_and_idempotence(self):
@@ -224,7 +227,7 @@ class RuntimeTests(unittest.TestCase):
             source = snapshot.root
             (source / "src/tgcloud/version.py").write_bytes(b'VERSION = "9.9.9"\n')
             digest = local_source.digest(local_source.content(source))
-            data = runtime.install(source=source, root=self.root, command=self.command)
+            data = runtime_installer.install(source=source, root=self.root, command=self.command)
         self.assertEqual(data["version"], "9.9.9")
         self.assertEqual(data["origin"], {"kind": "local-source", "project": "tgcloud", "source_sha256": digest})
         result = runtime.installed_status("9.9.9", root=self.root, command=self.command)
@@ -244,7 +247,7 @@ class RuntimeTests(unittest.TestCase):
             text = text.replace('    parser.add_argument("--version", action="version", version="TGCloud CLI v" + VERSION)\n', '')
             command.write_text(text, encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "未开始升级 Bot"):
-                runtime.install(source=source, root=self.root, command=self.command, target_version=VERSION)
+                runtime_installer.install(source=source, root=self.root, command=self.command, target_version=VERSION)
         self.assertEqual(self.command.read_bytes(), original)
         result = runtime.installed_status(VERSION, root=self.root, command=self.command)
         self.assertEqual(result["state"], "ok")
@@ -254,8 +257,8 @@ class RuntimeTests(unittest.TestCase):
         self.install()
         original = self.command.read_bytes()
         with self.assertRaises(ValueError):
-            runtime.install(source=ROOT, release=releases.Release("v9.9.9", "a" * 40),
-                            root=self.root, command=self.command)
+            runtime_installer.install(source=ROOT, release=releases.Release("v9.9.9", "a" * 40),
+                                      root=self.root, command=self.command)
         self.assertEqual(self.command.read_bytes(), original)
 
     def test_installed_status_rejects_edited_metadata_or_unowned_launcher(self):
@@ -350,10 +353,10 @@ class ManagementTests(unittest.TestCase):
         self.ui.ask.return_value = str(ROOT)
         self.manager = management.Management(self.product, self.session, self.log, self.ui)
         self.session.run.return_value = (0, "done")
-        enter_context(self, patch.object(management, "edition_lock", side_effect=lambda _: nullcontext()))
+        enter_context(self, patch.object(ops_management, "edition_lock", side_effect=lambda _: nullcontext()))
 
     def test_confirmed_menu_labels_order_and_alignment_without_naming_preview(self):
-        from tgcloud.cli.presentation import display_width
+        from tgcloud.deployment.ui.presentation import display_width
         labels = ("服务运行管理", "访问入口管理", "业务功能设置", "健康检查诊断", "实例维护备份", "退出")
         expected = [str(number) for number in (*range(1, 6), 0)]
         self.assertEqual(list(management.MENU_ACTIONS), expected)
@@ -382,7 +385,7 @@ class ManagementTests(unittest.TestCase):
     def test_every_number_dispatches_only_its_labelled_operation_both_editions(self):
         methods = {"upgrade": "upgrade", "status": "status", "logs": "logs", "control": "control",
                    "entry": "entry", "verify": "verify", "backups": "backups", "remove": "remove"}
-        external = {"users": "tgcloud.deployment.ops.users.manage", "credentials": "tgcloud.cli.terminal.show_credentials",
+        external = {"users": "tgcloud.deployment.ops.users.manage", "credentials": "tgcloud.deployment.ui.terminal.show_credentials",
                     "classification": "tgcloud.deployment.ops.feature_settings.manage_classification",
                     "notifications": "tgcloud.deployment.ops.feature_settings.manage_notifications",
                     "readiness": "tgcloud.deployment.ops.readiness.check", "diagnostics": "tgcloud.deployment.ops.diagnostics.collect",
@@ -467,7 +470,7 @@ class ManagementTests(unittest.TestCase):
                 self.ui.ask.side_effect = ["3"]
                 stack.enter_context(patch.object(self.manager, "show_containers"))
                 stack.enter_context(patch.object(self.manager, "recheck", return_value=self.instance))
-                stack.enter_context(patch.object(management, "edition_lock", return_value=nullcontext(5)))
+                stack.enter_context(patch.object(ops_management, "edition_lock", return_value=nullcontext(5)))
                 dispatch = stack.enter_context(patch.object(management.host_cli, "invoke", return_value=result))
                 if result is None:
                     self.assertTrue(self.manager.control(self.instance))
@@ -485,7 +488,7 @@ class ManagementTests(unittest.TestCase):
         self.ui.ask.side_effect = ["3"]
         with (patch.object(self.manager, "show_containers"),
               patch.object(self.manager, "recheck", return_value=self.instance),
-              patch.object(management, "edition_lock", return_value=nullcontext(5)),
+              patch.object(ops_management, "edition_lock", return_value=nullcontext(5)),
               patch.object(management.host_cli, "invoke", return_value=(2, "用法：tgcloud-host ..."))):
             self.assertTrue(self.manager.control(self.instance))
         self.session.run.assert_called_once_with("docker restart " + self.product.bot_container,
@@ -687,7 +690,7 @@ class ManagerCleanupTests(unittest.TestCase):
         if os.name != "posix":
             enter_context(self, patch.object(host, "edition_lock", side_effect=lambda _: nullcontext()))
             enter_context(self, patch.object(management.uninstall, "edition_lock", side_effect=lambda _: nullcontext()))
-        runtime.install(source=ROOT, root=self.root, command=self.command)
+        runtime_installer.install(source=ROOT, root=self.root, command=self.command)
         enter_context(self, patch.object(runtime, "ROOT", self.root))
         enter_context(self, patch.object(runtime, "COMMAND", self.command))
         enter_context(self, patch.object(runtime, "LOCK_ROOT", self.private / "locks"))
@@ -795,7 +798,7 @@ class FriendlyInstallTests(unittest.TestCase):
                     stack.enter_context(item)
                 apply = stack.enter_context(patch.object(install, "apply_base"))
                 check = stack.enter_context(patch.object(runtime, "check_destination"))
-                local = stack.enter_context(patch.object(runtime, "install_release", return_value={}))
+                local = stack.enter_context(patch.object(runtime_installer, "install_release", return_value={}))
                 args = ["--edition", product.key, "--source-dir", str(ROOT)] + (["--check"] if mode == "check" else [])
                 self.assertEqual(vps.main(args, friendly=True), int(changed is not None))
                 self.assertEqual(local.call_count, int(mode in {"execute", "no-change"}))

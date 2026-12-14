@@ -4,19 +4,36 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shlex
 import shutil
 import stat
 from contextlib import ExitStack
-from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli import terminal
-from tgcloud.deployment import configuration, preflight, runtime
+from tgcloud.deployment import (
+    architecture,
+    configuration,  # noqa: F401
+    preflight,
+    runtime,
+)
 from tgcloud.deployment.host import LocalSession, SafeLog, edition_lock
-from tgcloud.deployment.ownership import (
+from tgcloud.deployment.lifecycle import uninstall_plan
+from tgcloud.deployment.lifecycle.uninstall_plan import (
+    HEX_ID,
+    LAN_ROOT,
+    LOCK_ROOT,
+    PROXY_CHILDREN,
+    Plan,
+    checked_path,
+    core_identity,  # noqa: F401
+    docker_snapshot,
+    lan_name,
+    mount_overlaps,
+    mountpoints,
+)
+from tgcloud.deployment.ownership import (  # noqa: F401
     COMPOSE,
     MANAGED,
     ROLE,
@@ -24,392 +41,94 @@ from tgcloud.deployment.ownership import (
     bind_map,
     require_labels,
 )
-from tgcloud.deployment.profiles import (
-    PRODUCTS,
-    ProductProfile,
-    require_product,
-)
-from tgcloud.deployment.proxy.maintenance import (
-    ARCHIVE_NAME,
-    COMPOSE_REGISTRY,
-    COMPOSE_TRANSACTION,
-    parse_compose_registry,
-)
+from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.deployment.proxy.maintenance import BACKUP_ROOT as PROXY_BACKUP_ROOT
 from tgcloud.deployment.proxy.manager import (
-    PROXY_CERTBOT_CONTAINER,
-    PROXY_NGINX_CONTAINER,
+    PROXY_CERTBOT_CONTAINER,  # noqa: F401
+    PROXY_NGINX_CONTAINER,  # noqa: F401
     PROXY_ROOT,
     DomainProxyManager,
     defer_interruptions,
     empty_state,
-    normalize_state,
     proxy_lock_command,
 )
-from tgcloud.deployment.proxy.ownership import (
+from tgcloud.deployment.proxy.ownership import (  # noqa: F401
     PROXY_NETWORK,
     PROXY_PROJECT,
     proxy_identity,
 )
-
-LAN_ROOT = Path("/opt/tgcloud-lan")
-LOCK_ROOT = Path("/opt/tgcloud-cli-locks")
-HEX_ID = re.compile(r"[0-9a-f]{64}")
-PROXY_CHILDREN = frozenset({"state", "nginx", "certbot", "docker-compose.yml", "external-auth"})
+from tgcloud.deployment.ui import terminal
+from tgcloud.deployment.ui.presentation import InstallerLog
 
 
-def checked_path(path: Path) -> None:
-    """Reject linked parents, non-directories and broad/noncanonical targets."""
-    if not path.is_absolute() or path.resolve() != path or path.is_symlink():
-        raise UninstallError("目标路径缺失绝对位置或经过链接；停止")
-    for parent in (*reversed(path.parents), path):
-        if parent.exists() and (parent.is_symlink() or not parent.is_dir()):
-            raise UninstallError("目录路径经过链接或不是目录；停止")
+def _hooks() -> uninstall_plan.UninstallHooks:
+    return uninstall_plan.UninstallHooks(
+        products=PRODUCTS,
+        proxy_root=PROXY_ROOT,
+        proxy_backup_root=PROXY_BACKUP_ROOT,
+        lan_root=LAN_ROOT,
+        checked_path=checked_path,
+        read_state=read_state,
+        read_compose_instances=read_compose_instances,
+        check_compose_transaction=check_compose_transaction,
+        docker_snapshot=docker_snapshot,
+        mountpoints=mountpoints,
+        other_edition_present=other_edition_present,
+        backup_targets=backup_targets,
+        backup_identity=backup_identity,
+        purge_preflight=purge_preflight,
+    )
 
 
-def read_state() -> dict:
-    root = Path(PROXY_ROOT)
-    checked_path(root)
-    source = root / "state/domains.json"
-    if source.exists() or source.is_symlink():
-        checked_path(source.parent)
-        return normalize_state(configuration.regular_private(source))
-    if root.exists() and {item.name for item in root.iterdir()} - {"transaction.lock"}:
-        raise UninstallError("共享代理有文件但缺少状态；停止，不能猜测或覆盖未知路由")
-    return empty_state()
+def lan_identity(product: uninstall_plan.ProductProfile, item: dict[str, Any]) -> None:
+    uninstall_plan.lan_identity(product, item, hooks=_hooks())
 
 
-def read_compose_instances() -> dict:
+def read_state() -> dict[str, Any]:
+    return uninstall_plan.read_state(hooks=_hooks())
+
+
+def read_compose_instances() -> dict[str, Any]:
     """Read independent HTTPS owners, including stopped or missing gateways."""
-    path = Path(PROXY_ROOT) / COMPOSE_REGISTRY
-    if not path.exists() and not path.is_symlink():
-        return {}
-    try:
-        checked_path(path.parent)
-        if path.lstat().st_nlink != 1:
-            raise ValueError("linked Compose HTTPS registry")
-        value = parse_compose_registry(configuration.regular_private(path), physical=True)
-    except (ValueError, OSError):
-        raise UninstallError("Compose HTTPS 归属记录无效或不安全；停止，不删除共享入口或证书") from None
-    return value["instances"]
+    return uninstall_plan.read_compose_instances(hooks=_hooks())
 
 
 def check_compose_transaction() -> None:
-    journal = Path(PROXY_ROOT) / COMPOSE_TRANSACTION
-    if journal.exists() or journal.is_symlink():
-        raise UninstallError("Compose HTTPS 事务尚未完成；请先用部署包 HTTPS 工具核对，不删除入口、证书或恢复材料")
+    uninstall_plan.check_compose_transaction(hooks=_hooks())
 
 
-def docker_snapshot(session: LocalSession) -> tuple[dict, dict]:
-    """Read only identity/mount metadata, never Config.Env or container logs."""
-    code, output = session.run("docker ps -a --no-trunc --format '{{.ID}}'", timeout=20)
-    ids = output.splitlines()
-    if code or any(not HEX_ID.fullmatch(value) for value in ids):
-        raise UninstallError("Docker 容器清单不可读；停止，不把错误当作空清单")
-    containers = {}
-    template = ('{"id":{{json .Id}},"name":{{json .Name}},"running":{{json .State.Running}},'
-                '"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}},'
-                '"network":{{json .HostConfig.NetworkMode}}}')
-    if ids:
-        code, output = session.run("docker container inspect --format " + shlex.quote(template)
-                                   + " " + " ".join(ids), timeout=30)
-        if code:
-            raise UninstallError("容器检查失败；没有显示原始 Docker 输出")
-        for line in output.splitlines():
-            item = json.loads(line)
-            if item.get("id") not in ids or not isinstance(item.get("name"), str):
-                raise UninstallError("容器身份格式异常")
-            name = item["name"].removeprefix("/")
-            if name in containers:
-                raise UninstallError("容器身份重复")
-            containers[name] = item
-        if len(containers) != len(ids):
-            raise UninstallError("容器清单在读取期间变化；请重新预检")
-    code, output = session.run("docker network ls --no-trunc --format '{{.ID}}'", timeout=20)
-    ids = output.splitlines()
-    if code or any(not HEX_ID.fullmatch(value) for value in ids):
-        raise UninstallError("Docker 网络清单不可读")
-    networks = {}
-    template = ('{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Labels}},'
-                '"containers":{{json .Containers}},"driver":{{json .Driver}}}')
-    if ids:
-        code, output = session.run("docker network inspect --format " + shlex.quote(template)
-                                   + " " + " ".join(ids), timeout=30)
-        if code:
-            raise UninstallError("网络检查失败；没有显示原始 Docker 输出")
-        for line in output.splitlines():
-            item = json.loads(line)
-            if item.get("id") not in ids or not isinstance(item.get("name"), str):
-                raise UninstallError("网络身份格式异常")
-            networks[item["name"]] = item
-        if len(networks) != len(ids):
-            raise UninstallError("网络清单在读取期间变化；请重新预检")
-    return containers, networks
-
-
-def mount_overlaps(item: dict, root: Path) -> bool:
-    """Parent bind mounts also expose the subtree about to be removed."""
-    for mount in item.get("mounts", []):
-        if mount.get("Type") == "tmpfs":
-            continue
-        source = mount.get("Source")
-        if not isinstance(source, str) or not source:
-            raise UninstallError("挂载源无法核对；停止，不删除数据")
-        path = Path(source)
-        if path.is_relative_to(root) or root.is_relative_to(path):
-            return True
-    return False
-
-
-def core_identity(product: ProductProfile, name: str, item: dict) -> str:
-    if (item.get("labels") or {}).get("com.tgcloud.install-mode") == "compose":
-        raise UninstallError("独立 Compose 实例请按 Compose 指南移除；此卸载器不接管")
-    require_product(product)
-    directory = Path(product.install_dir)
-    checked_path(directory)
-    service = product.bot_service if name == product.bot_container else product.key
-    require_labels(item, {COMPOSE + "service": service,
-                          COMPOSE + "project.working_dir": str(directory),
-                          COMPOSE + "project.config_files": str(directory / "docker-compose.yml")})
-    project = (item.get("labels") or {}).get(COMPOSE + "project", "")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", project):
-        raise UninstallError("容器缺少有效 Compose 项目身份")
-    expected = {"/" + child: str(directory / child) for child in ("data", "downloads", "logs", "config")}
-    if name == product.storage_container:
-        expected = {"/Config": str(directory / "clouddrive/config"),
-                    "/CloudNAS": str(directory / "clouddrive/mounts")}
-    if bind_map(item) != expected:
-        raise UninstallError("容器挂载不属于标准安装目录；停止，不接管自定义部署")
-    return project
-
-
-def lan_name(product: ProductProfile) -> str:
-    require_product(product)
-    return "tgcloud-lan-cd2"
-
-
-def lan_identity(product: ProductProfile, item: dict) -> None:
-    directory = LAN_ROOT / product.key
-    checked_path(directory)
-    require_labels(item, {MANAGED: "true", ROLE: "lan-management", "com.tgcloud.edition": product.key,
-                          COMPOSE + "project": lan_name(product), COMPOSE + "service": "lan",
-                          COMPOSE + "project.working_dir": str(directory),
-                          COMPOSE + "project.config_files": str(directory / "compose.json")})
-    if item.get("network") != "host" or bind_map(item) != {
-        "/etc/nginx/nginx.conf": str(directory / "nginx.conf"),
-    }:
-        raise UninstallError("内网入口身份或挂载不符")
-
-
-@dataclass(eq=True)
-class Plan:
-    editions: tuple[str, ...]
-    containers: dict
-    networks: dict
-    state: dict
-    remove_proxy: bool
-    purge_data: bool
-    purge_backups: bool = False
-    backups: dict = field(default_factory=dict)
-
-
-def other_edition_present(editions: tuple[str, ...], containers: dict) -> bool:
+def other_edition_present(editions: tuple[str, ...], containers: dict[str, Any]) -> bool:
     """Retained data also needs its shared certificates, not just live containers."""
-    return bool(read_compose_instances()) or any(
-        PRODUCTS[key].bot_container in containers or PRODUCTS[key].storage_container in containers
-        or Path(PRODUCTS[key].install_dir).exists() or (LAN_ROOT / key).exists()
-        for key in PRODUCTS if key not in editions)
+    return uninstall_plan.other_edition_present(editions, containers, hooks=_hooks())
 
 
-def backup_targets(editions: tuple[str, ...], containers: dict, remove_proxy: bool) -> dict:
-    targets = {}
-    for key in editions:
-        kinds = r"config-[A-Za-z0-9]{8}\.tar\.gz|database-[A-Za-z0-9]{8}\.db|env-[A-Za-z0-9]{8}\.env"
-        targets[Path(PRODUCTS[key].backup_dir)] = re.compile(kinds)
-    if remove_proxy and not other_edition_present(editions, containers):
-        targets[PROXY_BACKUP_ROOT] = ARCHIVE_NAME
-    return targets
+def backup_targets(editions: tuple[str, ...], containers: dict[str, Any], remove_proxy: bool) -> dict[Path, re.Pattern[str]]:
+    return uninstall_plan.backup_targets(editions, containers, remove_proxy, hooks=_hooks())
 
 
-def backup_identity(root: Path, pattern: re.Pattern) -> tuple | None:
+def backup_identity(root: Path, pattern: re.Pattern[str]) -> tuple[Any, ...] | None:
     """Inspect only generated file names and metadata, never backup secrets."""
-    checked_path(root)
-    if not root.exists():
-        return None
-    info = root.stat()
-    if os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
-        raise UninstallError("备份目录所有者/权限不符合受管私密目录；停止")
-    entries = []
-    for child in sorted(root.iterdir()):
-        metadata = child.lstat()
-        if (not pattern.fullmatch(child.name) or not stat.S_ISREG(metadata.st_mode)
-                or child.is_symlink() or child.resolve() != child
-                or (os.name == "posix" and (metadata.st_uid != os.getuid() or metadata.st_mode & 0o077))):
-            raise UninstallError("备份目录含未知文件、链接或不安全归属；停止，不按目录名猜测删除")
-        entries.append((child.name, metadata.st_dev, metadata.st_ino, metadata.st_size,
-                        metadata.st_mtime_ns, metadata.st_ctime_ns))
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, tuple(entries))
+    return uninstall_plan.backup_identity(root, pattern, hooks=_hooks())
 
 
-def build_plan(editions: tuple[str, ...], session: LocalSession, *, purge_data: bool = False,
-               purge_backups: bool = False) -> Plan:
-    if editions != ("clouddrive2",):
-        raise UninstallError("仅支持卸载 TGCloud 的 CloudDrive2 实例。")
-    purge_data = purge_data or purge_backups
-    check_compose_transaction()
-    compose_instances = read_compose_instances()
-    if set(editions) & set(compose_instances):
-        raise UninstallError("所选实例已由独立 Compose HTTPS 登记；请使用部署包 HTTPS 工具移除路由，再按 Compose 指南维护；此卸载器不接管")
-    containers, networks = docker_snapshot(session)
-    state = read_state()
-    journal = Path(PROXY_ROOT) / "state/external-transaction.json"
-    if journal.exists() or journal.is_symlink():
-        raise UninstallError("外部入口事务尚未恢复；先用 tgcloud proxy recover 核对，不删除配置或恢复材料。")
-    if any(key in state.get("external_webdav", {}) or (Path("/opt/tgcloud-webdav") / key / "config.json").exists() for key in editions):
-        raise UninstallError("所选网关仍被外部 WebDAV 依赖；请先在 tgcloud → 2. 访问入口管理 → 3. 外部 WebDAV 管理 → 7. 卸载外部服务 中处理，不静默中断外部入口。")
-    selected = {}
-    selected_networks = {}
-    for key in editions:
-        product = PRODUCTS[key]
-        checked_path(Path(product.install_dir))
-        root = Path(product.install_dir)
-        related = {product.bot_container, product.storage_container, lan_name(product)} & containers.keys()
-        if root.exists() or root.is_symlink() or related or product.docker_network in networks or key in state["domains"]:
-            from tgcloud.deployment.local_source import verify_installed
-            try:
-                verify_installed(root, mode="shell")
-            except (ValueError, OSError):
-                raise UninstallError("实例缺少 TGCloud 有效来源标记；停止处理未知资源。") from None
-        projects = set()
-        core = {product.bot_container, product.storage_container}
-        for name in core:
-            if name in containers:
-                projects.add(core_identity(product, name, containers[name]))
-                selected[name] = containers[name]
-        if len(projects) > 1:
-            raise UninstallError("Bot 与网关不属于同一个 Compose 项目")
-        for name, item in containers.items():
-            labels = item.get("labels") or {}
-            if name not in core and (labels.get(COMPOSE + "project") in projects or
-                                    labels.get(COMPOSE + "project.working_dir") == product.install_dir):
-                raise UninstallError("安装目录关联了其他容器；停止，不使用 remove-orphans")
-        name = lan_name(product)
-        if name in containers:
-            lan_identity(product, containers[name])
-            selected[name] = containers[name]
-        lan_dir = LAN_ROOT / key
-        checked_path(lan_dir)
-        if lan_dir.exists():
-            entries = {path.name for path in lan_dir.iterdir()}
-            if entries != {"state.json", "compose.json", "nginx.conf"}:
-                raise UninstallError("内网入口目录有未知文件或不完整；停止，不递归清理")
-            record = json.loads(configuration.regular_private(lan_dir / "state.json"))
-            if (not isinstance(record, dict) or record.get("mode") != "lan" or record.get("schema") != 1
-                    or record.get("edition") != key or record.get("install_dir") != product.install_dir
-                    or record.get("project") != "tgcloud"):
-                raise UninstallError("内网入口模式记录不符")
-        if product.docker_network in networks:
-            network = networks[product.docker_network]
-            labels = network.get("labels") or {}
-            project = labels.get(COMPOSE + "project")
-            if (network.get("driver") != "bridge" or labels.get(COMPOSE + "network") != product.docker_network
-                    or not project or (projects and project not in projects)):
-                raise UninstallError("同名网络缺少预期 Compose 归属；停止")
-            if not projects and project != Path(product.install_dir).name:
-                raise UninstallError("残留网络缺少可验证的标准项目身份")
-            if set(network.get("containers") or {}) - {item["id"] for item in selected.values()}:
-                raise UninstallError("项目网络有外部容器连接；停止，不强制断开")
-            selected_networks[product.docker_network] = network
-    remaining = set(state["domains"]) - set(editions)
-    # External ingress and retained certificate metadata are never purge targets.
-    # Last-route removal still deletes our sites and renewal schedule via adapter.
-    remove_proxy = (not remaining and not state.get("external_webdav")
-                    and state.get("version") != 3 and not compose_instances
-                    and not other_edition_present(editions, containers))
-    for name, item in containers.items():
-        labels = item.get("labels") or {}
-        if name in {PROXY_NGINX_CONTAINER, PROXY_CERTBOT_CONTAINER} or labels.get(COMPOSE + "project") == PROXY_PROJECT:
-            proxy_identity(name, item, state=state)
-            if remove_proxy:
-                selected[name] = item
-        if labels.get(ROLE) == "maintenance-dry-run":
-            raise UninstallError("检测到代理证书维护辅助容器；先完成/核对维护，不在卸载时接管")
-    if remove_proxy and PROXY_NETWORK in networks:
-        network = networks[PROXY_NETWORK]
-        require_labels(network, {COMPOSE + "project": PROXY_PROJECT, COMPOSE + "network": "default"})
-        if network.get("driver") != "bridge" or set(network.get("containers") or {}) - {item["id"] for item in selected.values()}:
-            raise UninstallError("共享代理网络有外部连接或类型不符；不强制删除")
-        selected_networks[PROXY_NETWORK] = network
-    if (not Path(PROXY_ROOT, "state/domains.json").exists()
-            and any(name in containers for name in (PROXY_NGINX_CONTAINER, PROXY_CERTBOT_CONTAINER))):
-        raise UninstallError("共享代理容器存在但状态缺失；停止")
-    for key in editions:
-        directory = LAN_ROOT / key
-        if directory.exists():
-            if any(point == directory or point.is_relative_to(directory) for point in mountpoints()):
-                raise UninstallError("内网入口目录下存在挂载点；不递归清理")
-            if any(name not in selected and mount_overlaps(item, directory)
-                   for name, item in containers.items()):
-                raise UninstallError("其他容器正在使用内网入口文件；停止")
-    # Purge is allowed only for verified live roots, or recognizable retained
-    # standard payloads. Never infer ownership from the name of a directory.
-    if purge_data:
-        for key in editions:
-            root = Path(PRODUCTS[key].install_dir)
-            if root.exists() and not any(name in selected for name in (PRODUCTS[key].bot_container, PRODUCTS[key].storage_container)):
-                source = root / "docker-compose.yml"
-                if source.is_symlink() or source.resolve() != source or not source.is_file() or source.stat().st_size > 128 * 1024:
-                    raise UninstallError("残留目录缺少可核对的标准 Compose；不删除")
-                text = source.read_text(encoding="utf-8")
-                if not all(re.search(r"(?m)^    container_name: " + re.escape(name) + r"\s*$", text)
-                           for name in (PRODUCTS[key].bot_container, PRODUCTS[key].storage_container)):
-                    raise UninstallError("残留目录不是所选实例的标准 payload；不删除")
-        targets = backup_targets(editions, containers, remove_proxy) if purge_backups else {}
-        backups = {root: backup_identity(root, pattern) for root, pattern in targets.items()}
-        purge_preflight(editions, containers, selected, remove_proxy, tuple(targets))
-    else:
-        backups = {}
-    return Plan(editions, selected, selected_networks, state, remove_proxy, purge_data, purge_backups, backups)
+def purge_preflight(
+    editions: tuple[str, ...],
+    containers: dict[str, Any],
+    selected: dict[str, Any],
+    remove_proxy: bool,
+    backups: tuple[Path, ...] = (),
+) -> None:
+    uninstall_plan.purge_preflight(editions, containers, selected, remove_proxy, backups, hooks=_hooks())
 
 
-def mountpoints() -> tuple[Path, ...]:
-    def unescape(text: str) -> str:
-        return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), text)
-
-    result = []
-    for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
-        parts = line.split()
-        if len(parts) < 7 or "-" not in parts:
-            raise UninstallError("无法完整核对挂载点；不删除数据")
-        result.append(Path(unescape(parts[4])))
-    if not result:
-        raise UninstallError("挂载点清单为空；不删除数据")
-    return tuple(result)
-
-
-def purge_preflight(editions: tuple[str, ...], containers: dict, selected: dict, remove_proxy: bool,
-                    backups: tuple[Path, ...] = ()) -> None:
-    check_compose_transaction()
-    compose_instances = read_compose_instances()
-    if set(editions) & set(compose_instances) or remove_proxy and compose_instances:
-        raise UninstallError("独立 Compose HTTPS 仍依赖共享入口；停止，不删除其入口、状态或证书")
-    roots = [Path(PRODUCTS[key].install_dir) for key in editions]
-    # Never delete shared certificates while another Edition is still present,
-    # even if that Edition has no committed HTTPS route yet.
-    if remove_proxy and not other_edition_present(editions, containers):
-        roots.append(Path(PROXY_ROOT))
-    roots.extend(backups)
-    points = mountpoints()
-    for root in roots:
-        checked_path(root)
-        if any(point == root or point.is_relative_to(root) for point in points):
-            raise UninstallError("数据目录下仍有挂载点（可能是云盘/FUSE）；不递归删除、不强制卸载，请处理后重新预检")
-        for name, item in containers.items():
-            if name not in selected and mount_overlaps(item, root):
-                raise UninstallError("其他容器正在使用待删除的数据；停止")
-    if (Path(PROXY_ROOT) in roots and Path(PROXY_ROOT).exists()
-            and {path.name for path in Path(PROXY_ROOT).iterdir()} - (PROXY_CHILDREN | {"transaction.lock"})):
-        raise UninstallError("共享代理目录有未知文件；不递归删除")
+def build_plan(
+    editions: tuple[str, ...],
+    session: LocalSession,
+    *,
+    purge_data: bool = False,
+    purge_backups: bool = False,
+) -> Plan:
+    return uninstall_plan.build_plan(editions, session, purge_data=purge_data, purge_backups=purge_backups, hooks=_hooks())
 
 
 def delete_tree(root: Path, allowed: set[Path]) -> None:
@@ -433,7 +152,7 @@ def delete_tree(root: Path, allowed: set[Path]) -> None:
         raise UninstallError("删除目标文件类型异常；停止")
 
 
-def remove_container(session: LocalSession, name: str, item: dict, log: SafeLog) -> None:
+def remove_container(session: LocalSession, name: str, item: dict[str, Any], log: SafeLog) -> None:
     identifier = item["id"]
     if not HEX_ID.fullmatch(identifier):
         raise UninstallError("容器 ID 无效")
@@ -448,6 +167,107 @@ def remove_container(session: LocalSession, name: str, item: dict, log: SafeLog)
     log("已移除容器：" + name)
 
 
+def _remove_proxy_routes(plan: Plan, session: LocalSession, log: SafeLog) -> None:
+    # Reuse the existing transactional route removal. Abort before touching
+    # Bot/gateway containers if a remaining route cannot pass its checks.
+    if plan.state.get("version") != 3 and len(plan.state["domains"]) > 1 and not set(plan.state["domains"]) - set(plan.editions):
+        # No surviving route needs a transient activation between removals.
+        manager = DomainProxyManager(session, PRODUCTS[plan.editions[0]], {"ssh_user": "root"}, log)
+        manager.prepare()
+        with defer_interruptions():
+            try:
+                manager._install_config(empty_state())
+                code, _ = manager._compose("stop nginx certbot", timeout=90)
+                if code:
+                    raise UninstallError("共享代理停止失败；未移除业务容器，开始恢复原路由")
+                manager._commit_state(empty_state())
+            except Exception:
+                try:
+                    manager._activate(plan.state)
+                    restore_code, _ = manager._compose("up -d certbot", timeout=120)
+                    if restore_code:
+                        log("警告：共享代理恢复未完全通过，请核对原路由；业务容器尚未移除。")
+                except Exception:  # noqa: BLE001 - preserve the original failure during best-effort rollback
+                    log("警告：共享代理恢复失败，请核对原路由；业务容器尚未移除。")
+                raise
+        log("已移除全部所选 HTTPS 路由。")
+        return
+    for key in plan.editions:
+        if key in plan.state["domains"]:
+            manager = DomainProxyManager(session, PRODUCTS[key], {"ssh_user": "root"}, log)
+            manager.prepare()
+            try:
+                with defer_interruptions():
+                    report = manager._remove_locked()
+            except Exception as exc:
+                raise UninstallError("HTTPS 路由移除/剩余入口自检未通过；业务容器尚未移除，请核对共享代理及原路由恢复结果") from exc
+            log(report.message)
+
+
+def _remove_containers_and_networks(plan: Plan, session: LocalSession, log: SafeLog) -> dict[str, Any]:
+    order = []
+    for key in plan.editions:
+        product = PRODUCTS[key]
+        order.extend((lan_name(product), product.bot_container, product.storage_container))
+    order.extend(sorted(set(plan.containers) - set(order)))
+    for name in order:
+        if name in plan.containers:
+            remove_container(session, name, plan.containers[name], log)
+    for name, item in plan.networks.items():
+        # Recheck immutable identity/endpoints after removing containers.
+        template = '{"id":{{json .Id}},"containers":{{json .Containers}},"labels":{{json .Labels}}}'
+        code, output = session.run("docker network inspect --format " + shlex.quote(template) + " " + item["id"], timeout=15)
+        if code:
+            raise UninstallError("网络删除前复检失败；停止")
+        current = json.loads(output)
+        if current.get("id") != item["id"] or current.get("labels") != item.get("labels") or current.get("containers"):
+            raise UninstallError("网络归属或连接已变化；不强制断开任何容器")
+        code, _ = session.run("docker network rm " + item["id"], timeout=20)
+        if code:
+            raise UninstallError("网络移除失败；停止，请核对部分完成状态")
+        log("已移除网络：" + name)
+    containers, networks = docker_snapshot(session)
+    if set(containers) & set(plan.containers) or set(networks) & set(plan.networks):
+        raise UninstallError("卸载后资源复检未通过；不输出成功标记")
+    return containers
+
+
+def _purge_lan_and_data(plan: Plan, containers: dict[str, Any], log: SafeLog) -> None:
+    for key in plan.editions:
+        directory = LAN_ROOT / key
+        if directory.exists():
+            delete_tree(directory, {LAN_ROOT / value for value in plan.editions})
+            log("已移除内网入口配置：" + str(directory))
+    if not plan.purge_data:
+        return
+    targets = backup_targets(plan.editions, containers, plan.remove_proxy) if plan.purge_backups else {}
+    if {root: backup_identity(root, pattern) for root, pattern in targets.items()} != plan.backups:
+        raise UninstallError("备份范围或内容在卸载期间变化；停止数据删除，请重新预检")
+    purge_preflight(plan.editions, containers, {}, plan.remove_proxy, tuple(targets))
+    roots = {Path(PRODUCTS[key].install_dir) for key in plan.editions}
+    for root in sorted(roots):
+        delete_tree(root, roots)
+        if root.exists():
+            raise UninstallError("本地实例目录删除后复检失败；停止，不输出成功")
+        log("已删除本地实例目录：" + str(root))
+    other_present = other_edition_present(plan.editions, containers)
+    if plan.remove_proxy and not other_present:
+        roots = {Path(PROXY_ROOT) / name for name in PROXY_CHILDREN}
+        for root in sorted(roots):
+            delete_tree(root, roots)
+            if root.exists():
+                raise UninstallError("共享代理配置/证书删除后复检失败")
+        log("已删除不再使用的共享代理配置/证书；事务锁文件保留。")
+    for root, pattern in sorted(targets.items()):
+        if backup_identity(root, pattern) != plan.backups[root]:
+            raise UninstallError("备份在删除前变化；停止，不删除未经确认的新备份")
+        if plan.backups[root] is not None:
+            delete_tree(root, set(targets))
+            if root.exists():
+                raise UninstallError("备份目录删除后复检失败；停止，不输出成功")
+            log("已删除历史备份目录：" + str(root))
+
+
 def execute(plan: Plan, session: LocalSession, log: SafeLog) -> None:
     with ExitStack() as locks:
         # Same lock order for all invocations; preserve lock files to avoid
@@ -457,96 +277,9 @@ def execute(plan: Plan, session: LocalSession, log: SafeLog) -> None:
         locks.enter_context(session.hold_lock(proxy_lock_command()))
         if build_plan(plan.editions, session, purge_data=plan.purge_data, purge_backups=plan.purge_backups) != plan:
             raise UninstallError("确认期间实例/网络/HTTPS 状态发生变化；停止，请重新预检")
-        # Reuse the existing transactional route removal. Abort before touching
-        # Bot/gateway containers if a remaining route cannot pass its checks.
-        if plan.state.get("version") != 3 and len(plan.state["domains"]) > 1 and not set(plan.state["domains"]) - set(plan.editions):
-            # No surviving route needs a transient activation between removals.
-            manager = DomainProxyManager(session, PRODUCTS[plan.editions[0]], {"ssh_user": "root"}, log)
-            manager.prepare()
-            with defer_interruptions():
-                try:
-                    manager._install_config(empty_state())
-                    code, _ = manager._compose("stop nginx certbot", timeout=90)
-                    if code:
-                        raise UninstallError("共享代理停止失败；未移除业务容器，开始恢复原路由")
-                    manager._commit_state(empty_state())
-                except Exception:
-                    try:
-                        manager._activate(plan.state)
-                        restore_code, _ = manager._compose("up -d certbot", timeout=120)
-                        if restore_code:
-                            log("警告：共享代理恢复未完全通过，请核对原路由；业务容器尚未移除。")
-                    except Exception:  # noqa: BLE001 - preserve the original failure during best-effort rollback
-                        log("警告：共享代理恢复失败，请核对原路由；业务容器尚未移除。")
-                    raise
-            log("已移除全部所选 HTTPS 路由。")
-        else:
-            for key in plan.editions:
-                if key in plan.state["domains"]:
-                    manager = DomainProxyManager(session, PRODUCTS[key], {"ssh_user": "root"}, log)
-                    manager.prepare()
-                    try:
-                        with defer_interruptions():
-                            report = manager._remove_locked()
-                    except Exception as exc:
-                        raise UninstallError("HTTPS 路由移除/剩余入口自检未通过；业务容器尚未移除，请核对共享代理及原路由恢复结果") from exc
-                    log(report.message)
-        order = []
-        for key in plan.editions:
-            product = PRODUCTS[key]
-            order.extend((lan_name(product), product.bot_container, product.storage_container))
-        order.extend(sorted(set(plan.containers) - set(order)))
-        for name in order:
-            if name in plan.containers:
-                remove_container(session, name, plan.containers[name], log)
-        for name, item in plan.networks.items():
-            # Recheck immutable identity/endpoints after removing containers.
-            template = '{"id":{{json .Id}},"containers":{{json .Containers}},"labels":{{json .Labels}}}'
-            code, output = session.run("docker network inspect --format " + shlex.quote(template) + " " + item["id"], timeout=15)
-            if code:
-                raise UninstallError("网络删除前复检失败；停止")
-            current = json.loads(output)
-            if current.get("id") != item["id"] or current.get("labels") != item.get("labels") or current.get("containers"):
-                raise UninstallError("网络归属或连接已变化；不强制断开任何容器")
-            code, _ = session.run("docker network rm " + item["id"], timeout=20)
-            if code:
-                raise UninstallError("网络移除失败；停止，请核对部分完成状态")
-            log("已移除网络：" + name)
-        containers, networks = docker_snapshot(session)
-        if set(containers) & set(plan.containers) or set(networks) & set(plan.networks):
-            raise UninstallError("卸载后资源复检未通过；不输出成功标记")
-        for key in plan.editions:
-            directory = LAN_ROOT / key
-            if directory.exists():
-                delete_tree(directory, {LAN_ROOT / value for value in plan.editions})
-                log("已移除内网入口配置：" + str(directory))
-        if plan.purge_data:
-            targets = backup_targets(plan.editions, containers, plan.remove_proxy) if plan.purge_backups else {}
-            if {root: backup_identity(root, pattern) for root, pattern in targets.items()} != plan.backups:
-                raise UninstallError("备份范围或内容在卸载期间变化；停止数据删除，请重新预检")
-            purge_preflight(plan.editions, containers, {}, plan.remove_proxy, tuple(targets))
-            roots = {Path(PRODUCTS[key].install_dir) for key in plan.editions}
-            for root in sorted(roots):
-                delete_tree(root, roots)
-                if root.exists():
-                    raise UninstallError("本地实例目录删除后复检失败；停止，不输出成功")
-                log("已删除本地实例目录：" + str(root))
-            other_present = other_edition_present(plan.editions, containers)
-            if plan.remove_proxy and not other_present:
-                roots = {Path(PROXY_ROOT) / name for name in PROXY_CHILDREN}
-                for root in sorted(roots):
-                    delete_tree(root, roots)
-                    if root.exists():
-                        raise UninstallError("共享代理配置/证书删除后复检失败")
-                log("已删除不再使用的共享代理配置/证书；事务锁文件保留。")
-            for root, pattern in sorted(targets.items()):
-                if backup_identity(root, pattern) != plan.backups[root]:
-                    raise UninstallError("备份在删除前变化；停止，不删除未经确认的新备份")
-                if plan.backups[root] is not None:
-                    delete_tree(root, set(targets))
-                    if root.exists():
-                        raise UninstallError("备份目录删除后复检失败；停止，不输出成功")
-                    log("已删除历史备份目录：" + str(root))
+        _remove_proxy_routes(plan, session, log)
+        containers = _remove_containers_and_networks(plan, session, log)
+        _purge_lan_and_data(plan, containers, log)
         state = read_state()
         if set(state["domains"]) & set(plan.editions):
             raise UninstallError("所选 HTTPS 路由仍存在；卸载复检未通过")
@@ -554,7 +287,6 @@ def execute(plan: Plan, session: LocalSession, log: SafeLog) -> None:
 
 def validate_environment(session: LocalSession) -> None:
     preflight.validate_host()
-    from tgcloud.deployment import architecture
     try:
         architecture.check_docker(session)
     except ValueError as exc:
@@ -641,11 +373,7 @@ def main(argv: list[str] | None = None, *, friendly: bool = False) -> int:
     parser.set_defaults(cleanup="all")
     args = parser.parse_args(argv)
     raw_log = SafeLog()
-    if friendly:
-        from tgcloud.cli.presentation import InstallerLog
-        log = InstallerLog(raw_log)
-    else:
-        log = raw_log
+    log = InstallerLog(raw_log) if friendly else raw_log
     ui = None
     try:
         session = LocalSession(raw_log)
@@ -681,7 +409,7 @@ def main(argv: list[str] | None = None, *, friendly: bool = False) -> int:
     except (KeyboardInterrupt, EOFError):
         log("TGCLOUD_UNINSTALL_RESULT=INTERRUPTED；可能部分完成，请用 --check 核对；不自动重装/删除数据。")
         return 130
-    except Exception as exc:  # noqa: BLE001 - secret-safe user-facing boundary
+    except Exception as exc:  # noqa: BLE001 - secret-safe terminal boundary
         log("TGCLOUD_UNINSTALL_RESULT=FAILED；停止后续操作，可能部分完成；请重新 --check 核对。")
         # Only our static messages are safe; parser/OS errors can contain data.
         log(str(exc) if isinstance(exc, UninstallError) else "错误类型：" + type(exc).__name__)
@@ -689,3 +417,7 @@ def main(argv: list[str] | None = None, *, friendly: bool = False) -> int:
     finally:
         if ui:
             ui.close()
+
+
+def interrupted(_signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt

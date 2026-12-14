@@ -446,7 +446,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.rclone.files[remote], b"re")
 
     async def test_cancelled_after_failed_state_never_requeues_review_task(self):
-        from tgcloud.transfer.ports import DestinationProbe
+        from tgcloud.domain.ports import DestinationProbe
 
         local = self.local()
         task = self.task(state="waiting_upload", local_path=str(local), remote_path=None)

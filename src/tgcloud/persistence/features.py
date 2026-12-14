@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 import secrets
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from tgcloud.domain.classification import MODES
+
 KEY = "optional-features.v1"
-MODES = {"off": "不分类", "type": "按类型", "year": "按年份", "month": "按年月", "type_month": "按类型/年月"}
 
 
 def defaults() -> dict:
@@ -39,14 +41,14 @@ def validate(value: dict) -> dict:
     return value
 
 
-def read(connection) -> dict:
+def read(connection: Any) -> dict[str, Any]:
     row = connection.execute("SELECT value FROM service_meta WHERE key=?", (KEY,)).fetchone()
     if row and len(row[0]) > 4096:
         raise ValueError("可选功能配置过大")
     return validate(json.loads(row[0])) if row else defaults()
 
 
-def change(connection, revision: str, updates: dict) -> dict:
+def change(connection: Any, revision: str, updates: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(updates, dict) or set(updates) - (set(defaults()) - {"schema", "revision"}):
         raise ValueError("未知可选功能配置")
     connection.execute("BEGIN IMMEDIATE")

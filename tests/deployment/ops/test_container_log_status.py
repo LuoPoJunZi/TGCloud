@@ -8,11 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tgcloud.cli.presentation import OperationReport
 from tgcloud.deployment import instances
 from tgcloud.deployment.lifecycle import install
 from tgcloud.deployment.ops import diagnostics
 from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.ui.presentation import OperationReport
 
 
 class ContainerLogTests(unittest.TestCase):

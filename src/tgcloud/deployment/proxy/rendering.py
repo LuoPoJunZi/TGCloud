@@ -14,6 +14,7 @@ from .state import (
     routes_from_state,
     validate_domain,
 )
+from .webdav_nginx import render_route as render_webdav_route
 
 PROXY_NGINX_CONTAINER = "tgcloud-proxy-nginx"
 PROXY_CERTBOT_CONTAINER = "tgcloud-proxy-certbot"
@@ -255,8 +256,7 @@ def render_config_set(
     for route in routes:
         files[f"conf.d/20-{route.edition}.conf"] = render_route_conf(route)
     for edition, route in normalize_state(json.dumps(state)).get("external_webdav", {}).items():
-        from tgcloud.addons.external_webdav.nginx import render_route
-        files[f"conf.d/30-external-webdav-{edition}.conf"] = render_route(route)
+        files[f"conf.d/30-external-webdav-{edition}.conf"] = render_webdav_route(route)
     if candidate_domain:
         candidate = validate_domain(candidate_domain)
         if candidate not in certificate_domains(state):

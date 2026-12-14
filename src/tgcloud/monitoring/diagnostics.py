@@ -7,8 +7,10 @@ import platform
 import shutil
 import sqlite3
 import time
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from tgcloud.monitoring import readiness
 from tgcloud.persistence.paths import database_path
@@ -17,7 +19,7 @@ from tgcloud.version import VERSION
 KINDS = {"authentication", "permission", "rate_limited", "server", "remote_conflict", "local_missing", "network", "source_access", "other"}
 
 
-def collect(data_dir: Path, *, environment=None, started_at: float = 0) -> dict:
+def collect(data_dir: Path, *, environment: Mapping[str, str] | None = None, started_at: float = 0) -> dict[str, Any]:
     environment = os.environ if environment is None else environment
     snapshot = readiness.read(data_dir, now=time.time(), started_at=started_at)
     report = {"schema": 1, "version": VERSION, "edition": environment.get("TGCLOUD_STORAGE_BACKEND", "unknown"),
@@ -76,7 +78,7 @@ def collect(data_dir: Path, *, environment=None, started_at: float = 0) -> dict:
     return report
 
 
-def main():
+def main() -> int:
     try:
         import psutil
         print(json.dumps(collect(Path(os.environ.get("DATA_DIR", "/data")), started_at=psutil.Process(1).create_time())))

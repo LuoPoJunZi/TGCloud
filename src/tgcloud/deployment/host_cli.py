@@ -5,11 +5,13 @@ import hashlib
 import os
 import subprocess  # nosec B404
 import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
 from tgcloud.deployment import runtime
+from tgcloud.deployment.host import stop_process
 
 INSTALL_RESOURCE_CAPABILITY = "install-resource-policy"
 
@@ -22,7 +24,7 @@ _BOOTSTRAP_COMMANDS = _PREFER_BUNDLED
 
 
 @contextmanager
-def planning_tool():
+def planning_tool() -> Iterator[None]:
     """Make the Go binary shipped with the running installer available before deployment."""
     packaged = runtime.packaged_host_cli(Path(__file__).resolve().parents[3])
     if packaged is None:
@@ -91,7 +93,6 @@ def invoke(*args: str, lock_fd: int | None = None, inherit_output: bool = False,
     except OSError:
         # No child was dispatched; the Python implementation can safely run.
         return None
-    from tgcloud.deployment.host import stop_process
     with process:
         try:
             timeouts = {"status": 45, "check": 65, "logs": 105, "preflight": 45, "resources": 50,

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Callable
+from typing import Any
 
 from tgcloud.addons.external_webdav.config import decode
 from tgcloud.deployment import architecture, instances, preflight
 
 
-def host(session, *, log=None) -> None:
+def host(session: Any, *, log: Callable[[str], None] | None = None) -> None:
     preflight.validate_host()
     architecture.check_environment()
     for tool in ("docker", "bash", "openssl", "curl", "ss", "ip", "getent", "flock", "timeout"):
@@ -17,7 +19,7 @@ def host(session, *, log=None) -> None:
     architecture.check_docker(session)
 
 
-def selected(product, directory, session, log, *, require_running: bool = True):
+def selected(product: Any, directory: str | None, session: Any, log: Callable[[str], None], *, require_running: bool = True) -> tuple[Any, dict[str, Any]]:
     item = instances.discover(product, instances.docker_inventory(session), session, log, install_dir=directory)
     if not item.present:
         raise ValueError("尚无完整 TGCloud 实例；附加功能不调用主安装器。")

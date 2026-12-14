@@ -8,11 +8,12 @@ import re
 import stat
 from pathlib import Path
 
+from tgcloud.deployment.path_guard import atomic_write_bytes, ensure_canonical_path
+
 from .external_config import OWNER, checksum
 
 
 def canonical(path: Path) -> None:
-    from tgcloud.deployment.path_guard import ensure_canonical_path
     ensure_canonical_path(
         path,
         link_error="受管文件路径经过链接。",
@@ -23,7 +24,6 @@ def canonical(path: Path) -> None:
 
 
 def atomic(path: Path, data: bytes, *, mode: int = 0o600, gid: int | None = None) -> None:
-    from tgcloud.deployment.path_guard import atomic_write_bytes
     canonical(path)
     atomic_write_bytes(path, data, mode=mode, gid=gid, chown=getattr(os, "chown", None))
 
@@ -39,7 +39,7 @@ def read(path: Path) -> bytes | None:
 
 class SiteTransaction:
     """Caller holds the shared entry lock. Never restore an entire directory."""
-    def __init__(self, directory: Path, journal: Path, expected: dict[str, str], target: dict[str, bytes]):
+    def __init__(self, directory: Path, journal: Path, expected: dict[str, str], target: dict[str, bytes]) -> None:
         self.directory, self.journal = directory, journal
         canonical(directory)
         canonical(journal)
@@ -64,10 +64,10 @@ class SiteTransaction:
         self.data = {"schema": 1, "owner": OWNER, "directory": str(directory), "phase": "prepared", "items": self.items}
         self.save()
 
-    def save(self):
+    def save(self) -> None:
         atomic(self.journal, (json.dumps(self.data, sort_keys=True) + "\n").encode())
 
-    def publish(self):
+    def publish(self) -> None:
         self.data["phase"] = "publishing"
         self.save()
         for name, item in self.items.items():
@@ -82,7 +82,7 @@ class SiteTransaction:
         self.data["phase"] = "published"
         self.save()
 
-    def rollback(self):
+    def rollback(self) -> None:
         for name, item in self.items.items():
             path = self.directory / name
             current, before, after = read(path), decode(item["before"]), decode(item["after"])
@@ -97,12 +97,12 @@ class SiteTransaction:
         self.data["phase"] = "rolled_back"
         self.save()
 
-    def finish(self):
+    def finish(self) -> None:
         canonical(self.journal)
         self.journal.unlink()
 
     @classmethod
-    def recover(cls, directory: Path, journal: Path):
+    def recover(cls, directory: Path, journal: Path) -> SiteTransaction:
         canonical(directory)
         canonical(journal)
         value = json.loads(read(journal) or b"null")
@@ -127,9 +127,9 @@ class SiteTransaction:
         return instance
 
 
-def encode(data):
+def encode(data: bytes | None) -> str | None:
     return None if data is None else base64.b64encode(data).decode("ascii")
 
 
-def decode(data):
+def decode(data: str | None) -> bytes | None:
     return None if data is None else base64.b64decode(data, validate=True)

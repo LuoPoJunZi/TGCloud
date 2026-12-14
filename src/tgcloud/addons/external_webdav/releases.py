@@ -6,6 +6,7 @@ import json
 import re
 from pathlib import Path
 
+from tgcloud.deployment import local_source, runtime
 from tgcloud.deployment import releases as core
 
 FEATURE = "packaging/external-webdav.json"
@@ -29,8 +30,6 @@ def contract(root: Path) -> dict:
 
 def host_files(root: Path) -> list[str]:
     """Use the same complete standard-library host payload as the main manager."""
-    from tgcloud.deployment import runtime
-
     contract(root)
     files = runtime.files(root)
     required = {FEATURE, "scripts/run_source.py", "src/tgcloud/cli/management.py",
@@ -69,8 +68,6 @@ def metadata(value: object) -> dict:
 
 def source_identity(root: Path) -> dict:
     """An installed host manifest is verified; raw sources require a full snapshot."""
-    from tgcloud.deployment import runtime
-
     marker = root / "installation.json"
     if marker.exists() or marker.is_symlink():
         runtime.safe_path(marker, private=True)
@@ -97,9 +94,7 @@ def source_identity(root: Path) -> dict:
                     or not path.is_file() and not path.is_dir()):
                 raise ValueError("外部 WebDAV 运行目录含未知资源。")
         return origin(value["origin"])
-    from tgcloud.deployment.local_source import snapshot
-
-    with snapshot(root) as source:
+    with local_source.snapshot(root) as source:
         supported(source.root)
         return origin(source.origin)
 

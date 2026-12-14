@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from tgcloud.persistence.paths import database_path
 
@@ -17,7 +18,7 @@ KEY = "family-users.v1"
 MAX_MEMBERS = 32
 
 
-def user_id(value) -> int:
+def user_id(value: Any) -> int:
     if isinstance(value, bool) or not re.fullmatch(r"[1-9][0-9]{0,14}", str(value)):
         raise ValueError("请输入一个有效的 Telegram 用户 ID")
     return int(value)

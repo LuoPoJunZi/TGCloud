@@ -18,9 +18,9 @@ ORPHAN_CLEANUP_LIMIT = 100
 TERMINAL_TASK_STATES = {"completed", "confirmed", "cancelled"}
 
 class ReplySink(Protocol):
-    async def reply(self, text: str, **kwargs) -> Any: ...
+    async def reply(self, text: str, **kwargs: Any) -> Any: ...
 
-def _is_orphan_staging(self, task_id: int, remote_path: str) -> bool:
+def _is_orphan_staging(self: Any, task_id: int, remote_path: str) -> bool:
     match = STAGING_PATTERN.fullmatch(remote_path)
     if not match or int(match[1]) != task_id or self.db.protected_remote(remote_path):
         return False
@@ -38,7 +38,7 @@ def _is_orphan_staging(self, task_id: int, remote_path: str) -> bool:
     # deterministic staging name. Keep it even when the path is not yet saved.
     return task["state"] in TERMINAL_TASK_STATES
 
-async def _find_orphan_staging(self) -> list[tuple[int, str]]:
+async def _find_orphan_staging(self: Any) -> list[tuple[int, str]]:
     self._last_staging_scan = StagingScan(complete=False, reason="未取得完整清单")
     inspect_staging = getattr(self.rclone, "list_staging_objects", None)
     if not callable(inspect_staging):
@@ -55,7 +55,7 @@ async def _find_orphan_staging(self) -> list[tuple[int, str]]:
     ]
 
 async def _confirm_orphan_cleanup(
-    self, event: ReplySink, token: str
+    self: Any, event: ReplySink, token: str
 ) -> None:
     plan = getattr(self, "_orphan_cleanup_plan", None)
     if not plan or time.monotonic() > float(plan["expires_at"]):
@@ -116,7 +116,7 @@ async def _confirm_orphan_cleanup(
     )
 
 async def _command_cancel(
-    self, event: ReplySink, parts: list[str]
+    self: Any, event: ReplySink, parts: list[str]
 ) -> None:
     task_id = self._parse_task_id(parts)
     if not hasattr(self, "_cancelling"):
@@ -131,7 +131,7 @@ async def _command_cancel(
         self._cancelling.discard(task_id)
 
 async def _cancel_task_command(
-    self, event: ReplySink, parts: list[str]
+    self: Any, event: ReplySink, parts: list[str]
 ) -> None:
     task_id = self._parse_task_id(parts)
     task = self.db.get(task_id) if task_id else None

@@ -6,6 +6,7 @@ import shlex
 import signal
 import sys
 import threading
+from collections.abc import Iterator
 from contextlib import contextmanager
 
 from tgcloud.deployment.profiles import ProductProfile
@@ -29,7 +30,7 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
 @contextmanager
-def defer_interruptions():
+def defer_interruptions() -> Iterator[None]:
     """Finish bounded commit/rollback commands before honoring CLI cancellation.
 
     Background workers never install signal handlers. SIGKILL and lost connections are

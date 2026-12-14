@@ -16,8 +16,9 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from tgcloud.addons.external_webdav import config, verification
+from tgcloud.addons.external_webdav import config
 from tgcloud.deployment.host import SafeLog
+from tgcloud.deployment.proxy import webdav_probe as verification
 from tgcloud.deployment.proxy.manager import NGINX_IMAGE, render_config_set
 from tgcloud.deployment.proxy.state import empty_state
 

@@ -13,8 +13,9 @@ from unittest.mock import AsyncMock, patch
 
 from tests.fixtures.telegram import callback_data, event, message
 from tests.fixtures.transfer import make_service, make_settings
+from tgcloud.domain import rules
 from tgcloud.domain.actors import user_scope
-from tgcloud.listening import account, rules
+from tgcloud.listening import account
 from tgcloud.listening.service import Listener
 from tgcloud.persistence.sqlite import TaskDB
 from tgcloud.telegram import editor, planning

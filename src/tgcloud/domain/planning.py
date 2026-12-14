@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from pathlib import Path
+from typing import Any
 
 from tgcloud.domain.classification import safe_directory
 from tgcloud.domain.naming import (
@@ -116,9 +117,9 @@ def name_plan(
     *,
     kind: str = "",
     extension: str = "",
-    entities=(),
-    options=None,
-) -> dict:
+    entities: Any = (),
+    options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     options = profile(options)
     compatible = (video_file_name if kind == "视频" else media_file_name)(
         original, caption, fallback, entities, media_extension=extension

@@ -11,16 +11,17 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
-from tgcloud.deployment.ops.readiness import validated_admission, validated_transfers
-from tgcloud.monitoring import observations
+from tgcloud.domain.readiness_schema import validated_admission, validated_transfers
+from tgcloud.monitoring import observations, watchdog
 from tgcloud.version import VERSION
 
 CHECKS = ("heartbeat", "telegram", "destination", "queue", "capacity")
 STATES = {"ok", "failed", "unknown", "paused", "cooldown", "partial"}
 
 
-def admission(service, used: int, free: int, *, queued: int = 0) -> dict:
+def admission(service: Any, used: int, free: int, *, queued: int = 0) -> dict[str, Any]:
     snapshot, settings = service.snapshot, service.settings
     available = snapshot.memory_available
     minimum = settings.memory_hard_min_bytes
@@ -48,7 +49,7 @@ def admission(service, used: int, free: int, *, queued: int = 0) -> dict:
             "memory_limit_bytes": getattr(snapshot, "memory_limit", None), "blocked_by": blocked}
 
 
-def publish(service, counts, *, used_local_bytes: int | None = None) -> None:
+def publish(service: Any, counts: dict[str, Any], *, used_local_bytes: int | None = None) -> None:
     settings = service.settings
     connected = getattr(service.client, "is_connected", None)
     connected = connected() if callable(connected) else None
@@ -64,8 +65,7 @@ def publish(service, counts, *, used_local_bytes: int | None = None) -> None:
     if used_local_bytes is None:
         used_local_bytes = service.db.used_local_bytes()
     resources = admission(service, used_local_bytes, free, queued=int(counts.get("queued", 0)))
-    from tgcloud.transfer.watchdog import observation
-    transfers = observation(service)
+    transfers = watchdog.observation(service)
     queue_wait = None
     if resources["blocked_by"] == ["download_busy"]:
         queue_wait = "download_stall" if transfers["stalled"] else "download_slots"
@@ -145,7 +145,7 @@ def read(data_dir: Path, *, now: float, started_at: float = 0) -> dict:
     return result
 
 
-def main():
+def main() -> None:
     # Executed INSIDE the selected Bot; the host CLI still needs only stdlib.
     import psutil
     try:

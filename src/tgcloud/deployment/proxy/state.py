@@ -8,22 +8,22 @@ from typing import Any
 
 from tgcloud.deployment.profiles import ProductProfile
 
+from .validation import (
+    _EMAIL_RE,  # noqa: F401 - re-exported for proxy package compatibility
+    _FQDN_RE,  # noqa: F401 - re-exported for proxy package compatibility
+    EDITION_BACKEND_PORTS,
+    SUPPORTED_EDITIONS,
+    validate_domain,
+    validate_email,  # noqa: F401 - re-exported for callers importing from state
+    validate_entry,
+)
+
 STATE_VERSION = 1
 EXTERNAL_STATE_VERSION = 2
 DOCKER_ENTRY_STATE_VERSION = 3
 COMPOSE_DEFAULT_ROOT = "/root/TGCloud-Compose"
 
 PROJECT_ID = "tgcloud"
-SUPPORTED_EDITIONS = ("clouddrive2",)
-
-EDITION_BACKEND_PORTS = {"clouddrive2": 19798}
-
-_FQDN_RE = re.compile(
-    r"(?=^.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
-    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-)
-
-_EMAIL_RE = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+")
 
 MISSING_PUBLIC_DNS = "VPS 当前没有解析到该域名的 A/AAAA 记录。请等待 DNS 生效；Cloudflare 首次签发时使用“仅 DNS”。"
 
@@ -61,37 +61,6 @@ class ProxyReport:
     markers: tuple[tuple[str, str], ...] = ()
     warnings: tuple[str, ...] = ()
 
-def validate_domain(value: str) -> str:
-    """Return a strict lowercase ASCII FQDN or raise a user-facing error."""
-    domain = value.strip().lower().rstrip(".")
-    if not domain:
-        raise ValueError("请填写要用于管理页的域名。")
-    if any(char.isspace() for char in value):
-        raise ValueError("域名不能包含空格或换行。")
-    if "://" in domain or any(char in domain for char in "/?#@:*\\'\";$`()[]{}|<>"):
-        raise ValueError("只填写域名，不要包含协议、端口、路径、通配符或命令字符。")
-    try:
-        ipaddress.ip_address(domain.strip("[]"))
-    except ValueError:
-        pass
-    else:
-        raise ValueError("必须使用域名，不能填写 IPv4 或 IPv6 地址。")
-    if not domain.isascii():
-        raise ValueError("请输入域名的 ASCII/Punycode 形式（例如 xn-- 开头的域名）。")
-    if not _FQDN_RE.fullmatch(domain):
-        raise ValueError("域名格式不正确；请填写完整的 ASCII/Punycode FQDN。")
-    return domain
-
-def validate_email(value: str) -> str:
-    email = value.strip()
-    if not email:
-        return ""
-    if any(char.isspace() for char in email) or not email.isascii():
-        raise ValueError("Let's Encrypt 邮箱格式不正确。")
-    if len(email) > 254 or not _EMAIL_RE.fullmatch(email):
-        raise ValueError("Let's Encrypt 邮箱格式不正确。")
-    return email
-
 def empty_state() -> dict[str, Any]:
     return {"version": STATE_VERSION, "project": PROJECT_ID, "domains": {}}
 
@@ -121,7 +90,6 @@ def normalize_state(raw: str | bytes | None) -> dict[str, Any]:
             raise ValueError("共享代理状态含未知资源；拒绝覆盖。")
         normalized.update(version=value["version"], external_webdav={})
         if value["version"] == DOCKER_ENTRY_STATE_VERSION:
-            from .external_config import validate_entry
             normalized["entry"] = validate_entry(value["entry"])
     elif set(value) != {"version", "project", "domains"}:
         raise ValueError("旧状态含未声明资源；拒绝丢弃或降级。")

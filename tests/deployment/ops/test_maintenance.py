@@ -292,7 +292,7 @@ class RenewalTests(unittest.TestCase):
 
 class ProbeVisibilityTests(unittest.IsolatedAsyncioTestCase):
     async def test_doctor_rendering_keeps_the_actual_cd2_probe_timestamp(self):
-        from tgcloud.transfer.ports import DestinationProbe
+        from tgcloud.domain.ports import DestinationProbe
         service = TransferService.__new__(TransferService)
         service.settings = SimpleNamespace(storage_backend="clouddrive2", destination_label="CloudDrive2")
         service.rclone = SimpleNamespace(probe=AsyncMock(return_value=DestinationProbe(False, "root", "合成限流", "rate_limited")))

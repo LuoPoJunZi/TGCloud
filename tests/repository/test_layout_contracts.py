@@ -95,6 +95,16 @@ class FingerprintTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "links"):
             fingerprint(self.root / "app")
 
+    def test_empty_and_py_directory_boundaries(self):
+        empty = self.root / "empty_app"
+        empty.mkdir()
+        with self.assertRaisesRegex(ValueError, "empty"):
+            fingerprint(empty)
+        self.write("app/valid.py")
+        (self.root / "app/nested.py").mkdir()
+        with self.assertRaisesRegex(ValueError, "not a regular file"):
+            fingerprint(self.root / "app")
+
 
 class SourceLayoutTests(unittest.TestCase):
     def test_static_version_reader_never_executes_source(self):

@@ -5,12 +5,20 @@ import argparse
 import os
 import shlex
 import subprocess  # nosec B404
+from collections.abc import Sequence
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 
-from tgcloud.cli.management import MENU_ITEMS, SUBMENU_GROUPS, Management, choose
-from tgcloud.cli.presentation import InstallerLog, numbered_menu
-from tgcloud.compose import access, runtime
+from tgcloud.compose import (
+    access,
+    https,
+    lifecycle,
+    maintenance,
+    releases,
+    runtime,
+    webdav,
+)
 from tgcloud.compose.https import (
     ComposeInstance,
     ComposeProxyManager,
@@ -20,7 +28,16 @@ from tgcloud.compose.https import (
 )
 from tgcloud.deployment import architecture, instances, preflight
 from tgcloud.deployment.host import LocalSession, SafeLog, edition_lock
+from tgcloud.deployment.lifecycle.management import (
+    MENU_ITEMS,
+    SUBMENU_GROUPS,
+    ManagementBase,
+)
+from tgcloud.deployment.ops import feature_settings, listening, readiness
+from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.deployment.releases import source_version
+from tgcloud.deployment.ui import choose, terminal
+from tgcloud.deployment.ui.presentation import InstallerLog, numbered_menu
 
 COMPOSE_SUBMENU_GROUPS = MappingProxyType({
     **SUBMENU_GROUPS,
@@ -33,23 +50,20 @@ COMPOSE_SUBMENU_GROUPS = MappingProxyType({
 })
 
 
-class ComposeManagement(Management):
+class ComposeManagement(ManagementBase):
     menu_items = MENU_ITEMS
     submenu_groups = COMPOSE_SUBMENU_GROUPS
 
-    def __init__(self, root, session, log, ui, *, source=None):
+    def __init__(self, root: Path, session: Any, log: Any, ui: Any, *, source: Path | None = None) -> None:
         self.root = root
         self.source = source or root / "https-tools"
         info = runtime.metadata(root, expected_version=source_version(self.source))
-        from tgcloud.deployment.profiles import PRODUCTS
         super().__init__(PRODUCTS[info["edition"]], session, log, ui, str(root))
         self.core = ComposeInstance(root, session, log, source=self.source)
         self.additional_handlers = {"resources": self.resources}
         self.exit_after_upgrade = True
 
-    def discover(self):
-        from tgcloud.compose.lifecycle import JOURNAL
-
+    def discover(self) -> instances.Instance:
         containers = self.core.validate(loopback=False, require_running=False, allow_missing=True)
         bot = containers.get(self.product.bot_container, {})
         gateway = containers.get(self.product.storage_container, {})
@@ -60,7 +74,7 @@ class ComposeManagement(Management):
         data = self.root / "data"
         item.bot_pending_start = (
             not item.running and (not bot or bot.get("status") == "created")
-            and not os.path.lexists(self.root / JOURNAL)
+            and not os.path.lexists(self.root / lifecycle.JOURNAL)
             and data.is_dir() and not data.is_symlink() and not any(data.iterdir())
         )
         item.container_ids = tuple(containers.get(name, {}).get("id") for name in
@@ -69,21 +83,21 @@ class ComposeManagement(Management):
                              for container in (bot, gateway) if container), "tgcloud-compose-" + self.product.key)
         return item
 
-    def recheck(self, previous):
+    def recheck(self, previous: instances.Instance) -> instances.Instance:
         current = super().recheck(previous)
         if current.container_ids != previous.container_ids:
             raise ValueError("确认后容器身份发生变化；停止，不操作替代实例")
         return current
 
-    def compose_command(self, *arguments, root=None):
+    def compose_command(self, *arguments: str, root: Path | None = None) -> str:
         directory = root or self.root
         return "docker compose --project-directory " + shlex.quote(str(directory)) + " -f " + shlex.quote(
             str(directory / "docker-compose.yml")) + " --project-name " + shlex.quote(self.project) + " " + shlex.join(arguments)
 
-    def proxy(self):
+    def proxy(self) -> ComposeProxyManager:
         return ComposeProxyManager(self.core, self.ui)
 
-    def status(self, instance, *, title="查看运行状态"):
+    def status(self, instance: instances.Instance, *, title: str = "查看运行状态") -> None:
         self.heading(title, instance)
         self.log("部署方式：独立 Docker Compose")
         self.show_containers()
@@ -96,7 +110,7 @@ class ComposeManagement(Management):
         else:
             self.show_proxy_report(self.proxy().inspect_status())
 
-    def entry(self, instance):
+    def entry(self, instance: instances.Instance) -> bool:
         self.heading("HTTPS 代理与证书", instance)
         actions = {"1": "configure", "2": "status", "3": "renewal-dry-run", "4": "remove",
                    "5": "export-existing", "6": "proxy-backup"}
@@ -108,20 +122,17 @@ class ComposeManagement(Management):
             run_action(actions[selected], self.core, self.proxy(), self.ui)
         return selected != "0"
 
-    def listen_action(self, instance, action):
-        from tgcloud.deployment.ops.listening import account_command
+    def listen_action(self, instance: instances.Instance, action: str) -> int:
         with edition_lock(Path("/opt/tgcloud-cli-locks") / (self.product.key + ".lock")):
             current = self.recheck(instance)
             if not current.running:
                 raise ValueError("请先启动当前 Compose Bot")
-            return account_command(self.product, action)
+            return listening.account_command(self.product, action)
 
-    def external_webdav(self, instance):
-        from tgcloud.compose.webdav import open_menu
-        open_menu(self, self.recheck(instance))
+    def external_webdav(self, instance: instances.Instance) -> None:
+        webdav.open_menu(self, self.recheck(instance))
 
-    def control(self, instance):
-        from tgcloud.deployment.ops.feature_settings import request
+    def control(self, instance: instances.Instance) -> bool:
         self.heading("服务启停管理", instance)
         self.log(numbered_menu(((1, "启动 Bot"), (2, "停止 Bot"), (3, "重启 Bot"),
             (4, "启动网关"), (5, "停止网关"), (6, "重启网关"),
@@ -136,7 +147,7 @@ class ComposeManagement(Management):
             if action in {"7", "8"}:
                 if not current.running:
                     raise ValueError("请先启动 Bot；不直接修改离线数据库")
-                result = request(self, current, "queue-pause" if action == "7" else "queue-resume")
+                result = feature_settings.request(self, current, "queue-pause" if action == "7" else "queue-resume")
                 value = result.get("queue", {})
                 if type(value.get("paused")) is not bool or type(value.get("active")) is not int:
                     raise ValueError("调度控制协议无法核实；旧版可在 Bot 使用 /pause 或 /resume")
@@ -148,41 +159,35 @@ class ComposeManagement(Management):
                 self.checked_run(self.compose_command(verb, service), timeout=90)
         return True
 
-    def backups(self, instance):
-        from tgcloud.compose.maintenance import backups
-        return backups(self, instance)
+    def backups(self, instance: instances.Instance) -> bool:
+        return maintenance.backups(self, instance)
 
-    def resources(self, instance):
-        from tgcloud.compose.maintenance import resources
-        return resources(self, instance)
+    def resources(self, instance: instances.Instance) -> bool:
+        return maintenance.resources(self, instance)
 
-    def first_https_plan(self, instance):
+    def first_https_plan(self, instance: instances.Instance) -> dict[str, Any] | None:
         if not instance.bot_pending_start:
             return None
         plan = access.read_access(self.root, self.product.key)
         return plan if plan and plan["mode"] == "managed" else None
 
-    def upgrade(self, instance):
-        from tgcloud.compose.lifecycle import start_initial, upgrade
-
+    def upgrade(self, instance: instances.Instance) -> bool | None:
         plan = self.first_https_plan(instance)
         self.exit_after_upgrade = plan is None
         if plan is not None:
-            return start_initial(self, self.discover(), plan=plan)
-        return upgrade(self, instance)
+            return lifecycle.start_initial(self, self.discover(), plan=plan)
+        return lifecycle.upgrade(self, instance)
 
-    def remove(self, instance):
-        from tgcloud.compose.lifecycle import uninstall
-        return uninstall(self, instance)
+    def remove(self, instance: instances.Instance) -> bool:
+        return lifecycle.uninstall(self, instance)
 
 
-def initialize(root, session, log, ui):
+def initialize(root: Path, session: Any, log: Any, ui: Any) -> bool | None:
     """Use the same isolated setup service; never mount the Docker daemon."""
     physical_directory(root)
     if (root / ".env").exists():
         return
-    from tgcloud.compose.releases import verify_tools
-    verify_tools(root)
+    releases.verify_tools(root)
     info = runtime.metadata(root)
     if not ui.confirm("尚未初始化，先构建本地镜像并进入逐项填写向导？仅生成本目录配置"):
         raise ValueError("未初始化；没有启动业务容器")
@@ -191,8 +196,7 @@ def initialize(root, session, log, ui):
     code, _ = session.run(command + " build --pull tgcloud-clouddrive2-bot setup", timeout=1800)
     if code:
         raise ValueError("本地候选构建失败；未初始化或启动 Bot")
-    from tgcloud.compose.https import local_image_identity
-    local_image_identity(session, info, root)
+    https.local_image_identity(session, info, root)
     arguments = ["docker", "compose", "--project-directory", str(root), "-f", str(root / "docker-compose.yml"), "run", "--rm", "--no-deps", "--pull", "never", "setup"]
     # The terminal is inherited for credentials; never capture its contents.
     if not os.isatty(0) or not os.isatty(1):
@@ -208,7 +212,7 @@ def initialize(root, session, log, ui):
     return True
 
 
-def main(argv=None, *, session=None, ui=None, log=None):
+def main(argv: Sequence[str] | None = None, *, session: Any = None, ui: Any = None, log: Any = None) -> int:
     parser = argparse.ArgumentParser(description="TGCloud Compose 本地管理；不接管脚本实例或未知容器")
     parser.add_argument("action", nargs="?", default="manage", choices=("manage", "status", "check", "upgrade", "uninstall"))
     parser.add_argument("--root", type=Path, default=Path.cwd())
@@ -220,19 +224,17 @@ def main(argv=None, *, session=None, ui=None, log=None):
         architecture.check_environment()
         session = session or LocalSession(log)
         if ui is None:
-            from tgcloud.cli.terminal import Terminal
-            ui = Terminal()
+            ui = terminal.Terminal()
             ui.friendly = True
         root = args.root.absolute()
         if root.resolve() != root:
             raise ValueError("Compose 目录经过链接；停止")
-        from tgcloud.compose.releases import verify_tools
         # A newer helper may verify and upgrade an older installed bundle.
         if args.action == "upgrade":
             runtime.metadata(root, expected_version=None)
         else:
             runtime.metadata(root)
-        verify_tools(root)
+        releases.verify_tools(root)
         initialized = initialize(root, session, log, ui)
         manager = ComposeManagement(root, session, log, ui)
         if args.action == "manage":
@@ -243,8 +245,7 @@ def main(argv=None, *, session=None, ui=None, log=None):
             return manager.run()
         instance = manager.discover()
         if args.action == "check":
-            from tgcloud.deployment.ops.readiness import check
-            return 0 if check(instance, session, log) else 1
+            return 0 if readiness.check(instance, session, log) else 1
         else:
             getattr(manager, {"status": "status", "upgrade": "upgrade", "uninstall": "remove"}[args.action])(instance)
         return 0

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import stat
 import sys
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 DATABASE_NAME = "tgcloud.db"
@@ -49,7 +50,7 @@ def database_path(directory: Path, *, require_existing: bool = False) -> Path:
     return directory / DATABASE_NAME
 
 
-def database_entry(names) -> str:
+def database_entry(names: Iterable[str]) -> str:
     names = set(names)
     for name in names:
         path = Path(name)
@@ -61,7 +62,7 @@ def database_entry(names) -> str:
     return selected.pop()
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="只读核对 TGCloud 数据库文件名，不创建或移动数据")
     parser.add_argument("directory", type=Path)
     args = parser.parse_args(argv)

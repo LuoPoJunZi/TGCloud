@@ -9,29 +9,27 @@ import secrets
 import shlex
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from tgcloud.deployment import runtime
+from tgcloud.deployment import instances, runtime
 from tgcloud.deployment.ops import readiness
 from tgcloud.deployment.ops.readiness import (
     EVENT_LABELS,
     listener_line,
     validate_events,
 )
+from tgcloud.deployment.proxy import lan
+from tgcloud.deployment.proxy import manager as proxy_manager
+from tgcloud.deployment.ui.presentation import (
+    LOG_CONTAINERS,
+    log_rotation_lines,
+)
 
 FAILURES = {"authentication": "认证失败", "permission": "权限不足", "rate_limited": "限流", "server": "服务端异常",
             "remote_conflict": "远端待复核", "local_missing": "本地文件不可读", "network": "网络或校验异常", "source_access": "监听来源或附件不可读", "other": "其他", "unchecked": "未检查"}
 
-LOG_CONTAINERS = ("Bot", "网关", "共享 Nginx", "Certbot")
-LOG_STATES = {
-    "ok": "已生效（每份不超过10m，最多3份）",
-    "pending": "未采用项目轮转限额（旧容器需确认更新）",
-    "custom": "已有限额，但与项目设置不同；请核对",
-    "other": "使用其他日志驱动；需核对其保留策略",
-    "unknown": "未核实（未使用、不可读或归属未确认）",
-}
 
-
-def inspect_container_logs(instance, session) -> dict[str, str]:
+def inspect_container_logs(instance: instances.Instance, session: Any) -> dict[str, str]:
     """Inspect actual owned containers, never their env, arguments or log content."""
     result = dict.fromkeys(LOG_CONTAINERS, "unknown")
     template = ('{"driver":{{json .HostConfig.LogConfig.Type}},'
@@ -77,42 +75,21 @@ def inspect_container_logs(instance, session) -> dict[str, str]:
     return result
 
 
-def log_rotation_lines(value) -> list[str]:
-    if not isinstance(value, dict):
-        return ["容器日志轮转：未核实"]
-    lines = [label + "：" + LOG_STATES.get(value.get(label), LOG_STATES["unknown"])
-             if isinstance(value.get(label), str) else label + "：" + LOG_STATES["unknown"]
-             for label in LOG_CONTAINERS]
-    if any(value.get(label) == "pending" for label in LOG_CONTAINERS):
-        lines.append("修改 Compose 或仅重启不会更新旧容器日志参数；先确认中断影响，再按原部署方式更新创建对应容器。")
-    return lines
+_ENTRY_INSPECTORS = {}
 
 
-def inspect_entry(instance, session) -> tuple[str, str]:
+def register_entry_inspector(mode: str, inspector: Any) -> None:
+    """Register an external deployment-mode entry inspector without coupling packages."""
+    _ENTRY_INSPECTORS[mode] = inspector
+
+
+def inspect_entry(instance: instances.Instance, session: Any) -> tuple[str, str]:
     """Reuse read-only entry checks; never retain URLs, probe output or secrets."""
-    from tgcloud.deployment import instances
-    from tgcloud.deployment.proxy import lan
-    from tgcloud.deployment.proxy.manager import DomainProxyManager
-
     try:
-        if getattr(instance, "deployment_mode", None) == "compose":
-            from tgcloud.compose import access
-            from tgcloud.compose.https import ComposeInstance, ComposeProxyManager
-            from tgcloud.deployment.host import SafeLog
-            core = ComposeInstance(instance.directory, session, SafeLog(),
-                                   source=instance.directory / "https-tools")
-            core.validate(loopback=False, require_running=False)
-            plan = access.read_access(instance.directory, instance.product.key)
-            if plan is None or plan["mode"] == "local":
-                return "Compose 本地管理入口", "未执行网络验收（无需证书）"
-            if plan["mode"] == "external":
-                return "已有反向代理入口", "待外部代理独立验收"
-            report = ComposeProxyManager(core, None).inspect_status()
-            return "HTTPS 管理入口", {
-                "healthy": "本机检查通过",
-                "nat_unconfirmed": "本机检查通过，公网 NAT 映射待核对",
-                "not_configured": "未配置",
-            }.get(report.state, "未通过")
+        mode = getattr(instance, "deployment_mode", None)
+        inspector = _ENTRY_INSPECTORS.get(mode)
+        if inspector is not None:
+            return inspector(instance, session)
         saved = lan.load_state(instance.product)
         if saved:
             if instance.directory != Path(saved["install_dir"]):
@@ -123,7 +100,7 @@ def inspect_entry(instance, session) -> tuple[str, str]:
                 return "内网管理入口", "未通过"
             lan.check_entry(instance.product, saved["bind_ip"])
             return "内网管理入口", "本机检查通过"
-        manager = DomainProxyManager(session, instance.product, {"vps_host": "127.0.0.1"}, lambda _: None)
+        manager = proxy_manager.DomainProxyManager(session, instance.product, {"vps_host": "127.0.0.1"}, lambda _: None)
         manager.prepare()
         report = manager.status(inspect_only=True)
         if report.state == "healthy":
@@ -139,8 +116,8 @@ def inspect_entry(instance, session) -> tuple[str, str]:
     return "HTTPS / LAN 入口", "未核实"
 
 
-def recommendations(checks: dict, failures: dict, configuration: str, containers: dict,
-                    entry_state: str, listener=None) -> list[str]:
+def recommendations(checks: dict[str, str], failures: dict[str, Any], configuration: str, containers: dict[str, str],
+                    entry_state: str, listener: Any = None) -> list[str]:
     """Actionable fixed text only; inputs must already pass the report whitelist."""
     tips = []
     if any(value not in {"running / healthy", "running / none"} for value in containers.values()):
@@ -188,7 +165,7 @@ def recommendations(checks: dict, failures: dict, configuration: str, containers
     return tips
 
 
-def collect(instance, session) -> str:
+def collect(instance: instances.Instance, session: Any) -> str:
     lines = ["# TGCloud 故障诊断报告", "", "仅只读检查；不包含原始日志、文件名、私人路径或凭据。",
              "", "生成时间（UTC）：" + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
              "实例：" + instance.product.display_name,

@@ -14,10 +14,9 @@ from unittest.mock import AsyncMock, Mock, patch
 from tests.fixtures.readiness import ReadinessFixture
 from tests.fixtures.transfer import FakeRclone, make_service, make_settings
 from tgcloud.domain.errors import DownloadStalledError, safe_failure
-from tgcloud.monitoring import readiness
+from tgcloud.monitoring import readiness, watchdog
 from tgcloud.monitoring.diagnostics import collect
 from tgcloud.persistence.sqlite import TaskDB
-from tgcloud.transfer import watchdog
 
 
 class GuardTests(unittest.IsolatedAsyncioTestCase):

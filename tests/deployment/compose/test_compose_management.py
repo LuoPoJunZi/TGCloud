@@ -112,7 +112,9 @@ class ManagementTests(unittest.TestCase):
         found.running = True
         manager.ui.ask.return_value = "7"
         manager.ui.confirm.return_value = True
-        with patch.object(manager, "recheck", return_value=found), patch.object(management, "edition_lock", return_value=nullcontext()), patch(
+        with patch.object(manager, "recheck", return_value=found), patch.object(
+            management, "edition_lock", return_value=nullcontext()
+        ), patch(
             "tgcloud.deployment.ops.feature_settings.request", return_value={"queue": {"paused": True, "active": 1}}
         ) as request:
             self.assertTrue(manager.control(found))

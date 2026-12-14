@@ -28,8 +28,8 @@ from tgcloud.deployment.proxy.manager import (
     proxy_lock_command,
     state_with_route,
 )
+from tgcloud.domain.ports import DestinationProbe
 from tgcloud.storage.rclone import RcloneClient
-from tgcloud.transfer.ports import DestinationProbe
 
 
 class DestinationReviewTests(unittest.IsolatedAsyncioTestCase):

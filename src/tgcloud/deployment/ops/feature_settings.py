@@ -5,9 +5,11 @@ import json
 import re
 import shlex
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli.presentation import numbered_menu, page_heading
 from tgcloud.deployment.host import edition_lock
+from tgcloud.deployment.ui import choose
+from tgcloud.deployment.ui.presentation import numbered_menu, page_heading
 
 MODES = {
     "off": "不作自动分类",
@@ -18,7 +20,7 @@ MODES = {
 }
 
 
-def request(manager, instance, action, **values):
+def request(manager: Any, instance: Any, action: str, **values: Any) -> dict[str, Any]:
     payload = {"admin_id": int(instance.config["ALLOWED_USER_ID"]), "action": action, **values}
     command = "printf %s " + shlex.quote(json.dumps(payload, ensure_ascii=True)) + " | docker exec -i " + shlex.quote(
         manager.product.bot_container) + " python -B -m tgcloud.persistence.control"
@@ -34,13 +36,13 @@ def request(manager, instance, action, **values):
         raise ValueError("可选功能操作未核实；请确认 Bot 已升级并运行，不直接修改离线数据库") from None
 
 
-def number(value):
+def number(value: str) -> str:
     if not value.isascii() or not value.isdecimal() or not 0 <= int(value) <= 100000:
         raise ValueError("请输入 0～100000 的整数；0 表示不限制")
     return value
 
 
-def read_settings(manager, instance):
+def read_settings(manager: Any, instance: Any) -> dict[str, Any]:
     if not instance.running:
         raise ValueError("请先启动支持新协议的 Bot")
     current = request(manager, instance, "settings-read").get("settings")
@@ -55,7 +57,7 @@ def read_settings(manager, instance):
     return current
 
 
-def save_settings(manager, instance, current, updates):
+def save_settings(manager: Any, instance: Any, current: dict[str, Any], updates: dict[str, Any]) -> None:
     if not manager.ui.confirm("确认保存？不重启 Bot；分类不整理历史文件，通知只发给管理员"):
         return
     with edition_lock(Path("/opt/tgcloud-cli-locks") / (manager.product.key + ".lock")):
@@ -64,8 +66,7 @@ def save_settings(manager, instance, current, updates):
     manager.log("设置已保存。")
 
 
-def manage_classification(manager, instance):
-    from tgcloud.cli.management import choose
+def manage_classification(manager: Any, instance: Any) -> None:
     ui, log = manager.ui, manager.log
     modes = tuple(MODES)
     while True:
@@ -80,8 +81,7 @@ def manage_classification(manager, instance):
         save_settings(manager, instance, current, {"classification": modes[int(action) - 1]})
 
 
-def manage_notifications(manager, instance):
-    from tgcloud.cli.management import choose
+def manage_notifications(manager: Any, instance: Any) -> None:
     ui, log = manager.ui, manager.log
     while True:
         current = read_settings(manager, instance)
@@ -111,7 +111,7 @@ def manage_notifications(manager, instance):
         save_settings(manager, instance, current, updates)
 
 
-def member_quota(manager, instance, record, member_id, *, action):
+def member_quota(manager: Any, instance: Any, record: dict[str, Any], member_id: int, *, action: str) -> None:
     if action not in {"view", "set", "clear"}:
         raise ValueError("请选择有效的配额操作")
     current = request(manager, instance, "quota-read", user_id=member_id)["usage"]

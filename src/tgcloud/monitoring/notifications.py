@@ -5,6 +5,7 @@ import asyncio
 import json
 import time
 from datetime import datetime, timezone
+from typing import Any
 from zoneinfo import ZoneInfo
 
 KEY = "system-incidents.v1"
@@ -17,7 +18,7 @@ EVENTS = {
 }
 
 
-def observations(service, now: float) -> dict[str, bool | None]:
+def observations(service: Any, now: float) -> dict[str, bool | None]:
     snapshot = getattr(service, "snapshot", None)
     prefs = service.db.feature_settings()
     threshold = max(service.settings.min_free_disk_bytes, prefs["disk_threshold_bytes"])
@@ -46,7 +47,7 @@ def observations(service, now: float) -> dict[str, bool | None]:
             "review": review, "blocked": blocked}
 
 
-async def tick(service, *, now: float | None = None) -> None:
+async def tick(service: Any, *, now: float | None = None) -> None:
     now = time.time() if now is None else now
     prefs = service.db.feature_settings()
     if not prefs["notifications"]:
@@ -107,7 +108,7 @@ async def tick(service, *, now: float | None = None) -> None:
                     raise
 
 
-async def run(service) -> None:
+async def run(service: Any) -> None:
     while not service._stop.is_set():
         try:
             await tick(service)

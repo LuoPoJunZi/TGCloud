@@ -152,7 +152,7 @@ class UpgradeRecoveryTests(unittest.TestCase):
         self.assertEqual(service.ui.ask.call_args.kwargs["default"], "6")
 
     def test_unauthorized_account_explains_recovery_without_raw_response(self):
-        from tgcloud.addons.external_webdav import verification
+        from tgcloud.deployment.proxy import webdav_probe as verification
 
         route = {
             "domain": "files.example.test",

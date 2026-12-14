@@ -7,26 +7,29 @@ import shutil
 import struct
 from dataclasses import asdict, replace
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli import host_cli, terminal
-from tgcloud.deployment import architecture, configuration, instances
+from tgcloud.deployment import architecture, configuration, host_cli, instances
 from tgcloud.deployment.host import LocalSession, SafeLog
 from tgcloud.deployment.profiles import ProductProfile
 from tgcloud.deployment.resources import (
+    DEFAULT_MEMORY_LIMITS_MB,
     GIB,
     SMALL_DISK_STORAGE_GIB,
     StorageAdvice,
     StorageAssessment,
     StoragePlan,
+    VpsResources,
     assess_storage_choice,
     build_probe_command,
     install_memory_error,
     parse_probe_output,
     recommend_storage,
+    recommended_memory_limits_mb,
 )
 
 
-def validate_host(*, log=None) -> None:
+def validate_host(*, log: Any = None) -> None:
     host = architecture.detect_host()
     if os.geteuid() != 0:
         raise ValueError("请在 Linux VPS 以 root 运行；Windows 用户可通过 SSH 登录后运行脚本")
@@ -37,7 +40,7 @@ def validate_host(*, log=None) -> None:
         host.describe(log)
 
 
-def native_preflight(*args: str, input_data=None) -> dict | None:
+def native_preflight(*args: str, input_data: Any = None) -> dict[str, Any] | None:
     if not host_cli.supports("installer-preflight"):
         return None
     output = host_cli.checked_output("installer-preflight", *args,
@@ -50,7 +53,7 @@ def native_preflight(*args: str, input_data=None) -> dict | None:
     return result
 
 
-def validate_install_host(*, log=None, lan: bool = False) -> bool:
+def validate_install_host(*, log: Any = None, lan: bool = False) -> bool:
     result = native_preflight("host", "lan" if lan else "public")
     if result is None:
         validate_host(log=log)
@@ -92,7 +95,7 @@ def write_candidate_config(path: Path, action: str, config: dict[str, str]) -> N
         writer.write(content)
 
 
-def probe_resources(instance: instances.Instance, session: LocalSession):
+def probe_resources(instance: instances.Instance, session: LocalSession) -> VpsResources:
     install_dir = str(instance.directory)
     backup_dir = instance.product.backup_dir
     resources = None
@@ -128,7 +131,7 @@ def storage_options(product: ProductProfile) -> dict:
     }
 
 
-def _native_storage(operation: str, resources, product: ProductProfile, **values) -> dict | None:
+def _native_storage(operation: str, resources: VpsResources, product: ProductProfile, **values: Any) -> dict[str, Any] | None:
     if not host_cli.supports_capability(host_cli.INSTALL_RESOURCE_CAPABILITY, command="installer-preflight"):
         return None
     return native_preflight("storage", operation, input_data={
@@ -136,7 +139,7 @@ def _native_storage(operation: str, resources, product: ProductProfile, **values
     })
 
 
-def storage_advice(resources, product: ProductProfile) -> StorageAdvice:
+def storage_advice(resources: VpsResources, product: ProductProfile) -> StorageAdvice:
     result = _native_storage("recommend", resources, product)
     if result is None:
         return recommend_storage(resources, **storage_options(product))
@@ -147,7 +150,7 @@ def storage_advice(resources, product: ProductProfile) -> StorageAdvice:
         raise ValueError("Go 返回的存储推荐结果无法核实") from None
 
 
-def storage_assessment(resources, product: ProductProfile, budget: float, reserve: float) -> StorageAssessment:
+def storage_assessment(resources: VpsResources, product: ProductProfile, budget: float, reserve: float) -> StorageAssessment:
     result = _native_storage("assess", resources, product, budget_gb=budget, reserve_gb=reserve)
     if result is None:
         return assess_storage_choice(resources, budget_gb=budget, reserve_gb=reserve, **storage_options(product))
@@ -157,7 +160,7 @@ def storage_assessment(resources, product: ProductProfile, budget: float, reserv
         raise ValueError("Go 返回的存储校验结果无法核实") from None
 
 
-def choose_storage(instance: instances.Instance, session: LocalSession, log: SafeLog, ui: terminal.Terminal) -> tuple[str, str]:
+def choose_storage(instance: instances.Instance, session: LocalSession, log: SafeLog, ui: Any) -> tuple[str, str]:
     """First-install advice only. Never rewrite an existing instance's settings."""
     if instance.present:
         raise ValueError("已有实例保留磁盘配置，不进入首次安装推荐")
@@ -222,7 +225,7 @@ def choose_storage(instance: instances.Instance, session: LocalSession, log: Saf
             raise ValueError("已停止安装，未写入配置")
 
 
-def resource_check(instance: instances.Instance, config: dict[str, str], session: LocalSession, log: SafeLog):
+def resource_check(instance: instances.Instance, config: dict[str, str], session: LocalSession, log: SafeLog) -> VpsResources:
     resources = probe_resources(instance, session)
     assessment = storage_assessment(
         resources, instance.product, float(configuration.size_gb(config.get("LOCAL_TEMP_BUDGET_GB", "20"))),
@@ -236,12 +239,6 @@ def resource_check(instance: instances.Instance, config: dict[str, str], session
 
 def apply_low_memory_defaults(config: dict[str, str], observed: object, log: SafeLog) -> None:
     """Scale default Bot runtime memory limits for <2 GiB hosts on first install only."""
-    from tgcloud.deployment.resources import (
-        DEFAULT_MEMORY_LIMITS_MB,
-        VpsResources,
-        recommended_memory_limits_mb,
-    )
-
     if not isinstance(observed, VpsResources):
         return
     soft_mb, hard_mb = recommended_memory_limits_mb(observed.memory_total_bytes)

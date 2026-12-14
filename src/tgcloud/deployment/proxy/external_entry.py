@@ -12,15 +12,20 @@ import re
 import ssl
 import time
 import uuid
+from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
+from typing import Any
 
+from tgcloud.deployment import configuration, runtime, runtime_installer
 from tgcloud.deployment.profiles import PRODUCTS
 
+from .certificates import PROXY_ROOT
 from .docker_nginx import DockerNginx
+from .external_certificates import _ExternalCertificateBackupMixin
 from .external_config import (
     OWNER,
-    absolute_path,
     checksum,
     compose_network,
     conflicting_names,
@@ -28,8 +33,10 @@ from .external_config import (
     render_route,
     validate_entry,
 )
-from .external_transaction import SiteTransaction, atomic, canonical, read
+from .external_transaction import SiteTransaction, atomic, canonical, encode, read
+from .scripts import defer_interruptions, proxy_lock_command
 from .state import (
+    DomainRoute,
     ProxyReport,
     certificate_domains,
     nat_public_ipv4_candidate,
@@ -46,22 +53,26 @@ CRON_CONTENT = ("# " + OWNER + "\nSHELL=/bin/sh\nPATH=/usr/local/sbin:/usr/local
                 "17 */12 * * * root /usr/local/bin/tgcloud proxy maintain --yes --authorize-proxy >/dev/null 2>&1\n")
 
 
-class ExternalEntry:
+class ExternalEntry(_ExternalCertificateBackupMixin):
     reload_probe_retry_delay = 2
 
-    def __init__(self, manager, entry: dict | None = None):
-        from .manager import PROXY_ROOT
+    def __init__(self, manager: Any, entry: dict[str, Any] | None = None) -> None:
         self.manager = manager
         self.session, self.product, self.log = manager.session, manager.product, manager.log
         self.docker = DockerNginx(self.session)
-        self.root = Path(PROXY_ROOT)
+        proxy_root = getattr(manager, "proxy_root", None)
+        if not isinstance(proxy_root, (str, os.PathLike)):
+            root_fn = getattr(manager, "_proxy_root", None)
+            candidate = root_fn() if callable(root_fn) else None
+            proxy_root = candidate if isinstance(candidate, (str, os.PathLike)) else PROXY_ROOT
+        self.root = Path(proxy_root)
         self.entry = validate_entry(entry or manager.read_state()["entry"])
         self.directory = Path(self.entry["mount"]["host_dir"])
         self.assets = self.directory / "tgcloud-assets"
         self.journal = self.root / "state/external-transaction.json"
         self.active_files: set[str] = set()
 
-    def context(self):
+    def context(self) -> dict[str, Any]:
         """Validate complete logical identity; permit verified Compose recreation."""
         item, fresh = self.docker.revalidate(self.entry, extra_owned=self.active_files)
         self.entry["identity"]["container_id"] = fresh["identity"]["container_id"]
@@ -80,7 +91,7 @@ class ExternalEntry:
             if content is None or checksum(content) != expected:
                 raise ValueError("受管 Nginx 配置发生外部漂移；先核对，不自动覆盖。")
 
-    def environment(self, domain: str, environment):
+    def environment(self, domain: str, environment: Any) -> Any:
         item = self.context()
         self.docker.check_ports(item)
         if environment.dns_aaaa and self.entry["network"]["mode"] == "bridge":
@@ -90,7 +101,7 @@ class ExternalEntry:
                     raise ValueError("域名有 AAAA，但外部 Nginx 未发布 IPv6 80/443；先修复，不绕过验证。")
         return replace(environment, port_80="OWN", port_443="OWN", external_nginx=self.entry["identity"]["name"])
 
-    def setup_assets(self):
+    def setup_assets(self) -> None:
         canonical(self.assets)
         marker = self.assets / "owner.json"
         expected = {"owner": OWNER, "mount_source": self.entry["mount"]["source"], "container_dir": self.entry["mount"]["conf_dir"]}
@@ -113,133 +124,7 @@ class ExternalEntry:
                 os.chown(path, 0, self.entry["mount"]["worker_gid"])
             path.chmod(0o750 if child in {"webroot", "auth"} else 0o700)
 
-    def cert_path(self, container_path: str) -> Path:
-        """Resolve certbot live symlinks only inside a verified persistent mount."""
-        absolute_path(container_path)
-        item = self.context()
-        for mount in sorted(item.get("mounts", []), key=lambda value: -len(value["Destination"])):
-            if mount.get("Type") not in {"bind", "volume"}:
-                continue
-            try:
-                relative = PurePosixPath(container_path).relative_to(mount["Destination"])
-            except ValueError:
-                continue
-            source = Path(mount["Source"])
-            canonical(source)
-            if mount["Type"] == "volume":
-                volume = json.loads(self.docker.command(["docker", "volume", "inspect", mount["Name"]]))[0]
-                if volume.get("Driver") != "local" or volume.get("Options") or volume.get("Mountpoint") != str(source):
-                    raise ValueError("证书卷不是已核验的本地持久化卷。")
-            original = source.joinpath(*relative.parts)
-            path = original.resolve()
-            if not path.is_relative_to(source.resolve()) or not path.is_file():
-                raise ValueError("证书缺失或链接越过持久化挂载范围。")
-            if path.stat().st_size > 2 * 1024 * 1024:
-                raise ValueError("证书文件过大。")
-            return path
-        raise ValueError("证书不位于可验证的持久化挂载中。")
-
-    def certificate_valid(self, domain: str, cert: dict) -> bool:
-        try:
-            chain, key = self.cert_path(cert["chain"]), self.cert_path(cert["key"])
-            if os.name == "posix" and key.stat().st_mode & 0o077:
-                return False
-            for args in (["openssl", "x509", "-in", str(chain), "-noout", "-checkend", "604800"],
-                         ["openssl", "verify", "-verify_hostname", domain, "-untrusted", str(chain), str(chain)]):
-                self.docker.command(args)
-            public = self.docker.command(["openssl", "x509", "-in", str(chain), "-pubkey", "-noout"])
-            private_public = self.docker.command(["openssl", "pkey", "-in", str(key), "-pubout"])
-            return bool(public.strip()) and public.strip() == private_public.strip()
-        except (ValueError, OSError):
-            return False
-
-    def certificate_record(self, domain: str, *, existing: dict | None = None) -> dict:
-        if existing:
-            return copy.deepcopy(existing)
-        item = self.context()
-        # Existing certificate reuse never means adopting someone else's renewal.
-        for text in self.docker.config(item).values():
-            chain = key = ""
-            for _, words in directives(text):
-                if words[0] == "ssl_certificate" and len(words) == 2:
-                    chain = words[1]
-                elif words[0] == "ssl_certificate_key" and len(words) == 2:
-                    key = words[1]
-                if chain and key:
-                    try:
-                        absolute_path(chain)
-                        absolute_path(key)
-                    except ValueError:
-                        continue
-                    record = self.new_certificate(domain, "external", chain, key)
-                    if self.certificate_valid(domain, record):
-                        return record
-        prefix = self.entry["mount"]["conf_dir"] + "/tgcloud-assets/letsencrypt/live/" + domain
-        return self.new_certificate(domain, "tgcloud", prefix + "/fullchain.pem", prefix + "/privkey.pem")
-
-    @staticmethod
-    def new_certificate(domain, owner, chain, key):
-        return {"owner": owner, "chain": chain, "key": key, "name": domain, "loaded": "", "pending_load": False,
-                "last_attempt": 0, "last_success": 0, "last_change": 0}
-
-    def certbot(self, arguments: list[str], *, timeout: int = 360) -> None:
-        from tgcloud.deployment import architecture
-
-        from .manager import CERTBOT_IMAGE
-        architecture.ensure_image(self.session, CERTBOT_IMAGE)
-        # The temporary filesystem is container memory, not a shared host path.
-        command = ["docker", "run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                   "--tmpfs", "/tmp", "--entrypoint", "certbot"]  # nosec B108
-        for host, inside in (("letsencrypt", "/etc/letsencrypt"), ("webroot", "/var/www/certbot"),
-                             ("work", "/var/lib/letsencrypt"), ("logs", "/var/log/letsencrypt")):
-            command += ["--mount", "type=bind,src=" + str(self.assets / host) + ",dst=" + inside]
-        command += [CERTBOT_IMAGE, *arguments]
-        self.docker.command(command, timeout=timeout)
-
-    def obtain(self, domain, email):
-        cert = self.entry["certificates"][domain]
-        if self.certificate_valid(domain, cert):
-            if cert["owner"] == "external":
-                self.log("复用已有有效证书；续期仍由原工具负责，TGCloud 未验证或接管其调度。")
-            return
-        if cert["owner"] != "tgcloud":
-            raise ValueError("外部证书已失效；请通过原证书管理工具修复，不重复接管签发。")
-        now = int(time.time())
-        # Persist bounded retry information before ACME; no tight issuance loop.
-        attempts = self.root / "state/external-acme-attempts.json"
-        record = json.loads(read(attempts) or b"{}")
-        previous = record.get(domain, 0)
-        if type(previous) is not int or now - previous < 300:
-            raise ValueError("该域名最近已尝试签发，请至少等待 5 分钟并先检查失败原因。")
-        record[domain] = now
-        atomic(attempts, json.dumps(record, sort_keys=True).encode())
-        registration = ["--email", validate_email(email)] if email else ["--register-unsafely-without-email"]
-        try:
-            self.certbot(["certonly", "--webroot", "-w", "/var/www/certbot", "--non-interactive", "--agree-tos",
-                          "--cert-name", domain, "-d", domain, *registration])
-        except ValueError as exc:
-            raise ValueError("Certbot Webroot 签发失败；检查 DNS、80 入站与私密证书日志，不反复申请或停止外部 Nginx。") from exc
-        if not self.certificate_valid(domain, cert):
-            raise ValueError("证书签发后域名、信任链或私钥匹配校验未通过。")
-
-    def verify_webroot(self, domain):
-        directory = self.assets / "webroot/.well-known/acme-challenge"
-        for path in (directory.parent, directory):
-            canonical(path)
-            path.mkdir(mode=0o755, exist_ok=True)
-        token = "tgcloud-" + uuid.uuid4().hex
-        path = directory / token
-        atomic(path, token.encode(), mode=0o644)
-        try:
-            output = self.docker.command(["curl", "--noproxy", "*", "--resolve",
-                domain + ":80:" + self.entry["network"]["listen_address"], "-fsS", "--max-time", "10",
-                "http://" + domain + "/.well-known/acme-challenge/" + token])
-            if output.strip() != token:
-                raise ValueError("HTTP-01 引导配置未实际加载或持久化 Webroot 映射错误。")
-        finally:
-            path.unlink(missing_ok=True)
-
-    def canaries(self, item):
+    def canaries(self, item: dict[str, Any]) -> dict[str, str]:
         """Bounded status probes; no credentials or bodies are retained."""
         owned = {self.entry["mount"]["conf_dir"] + "/" + name for name in set(self.entry["files"]) | self.active_files}
         names = set()
@@ -269,18 +154,17 @@ class ExternalEntry:
             if route["domain"] != bootstrap:
                 result["tgcloud-webdav-" + edition + ".conf"] = render_route(route, self.entry).encode()
         if bootstrap:
-            from .state import DomainRoute
             dav = next((key for key, route in state.get("external_webdav", {}).items() if route["domain"] == bootstrap), "")
             basename = "tgcloud-webdav-" + dav if dav else "tgcloud-" + self.product.key
             result[basename + ".conf"] = render_route(
                 DomainRoute(self.product.key, bootstrap, self.product.management_port), self.entry, bootstrap=True).encode()
         return result
 
-    def copy_auth(self, state):
+    def copy_auth(self, state: dict[str, Any]) -> None:
         for edition in state.get("external_webdav", {}):
             self.sync_auth(edition)
 
-    def sync_auth(self, edition):
+    def sync_auth(self, edition: str) -> None:
         if edition not in PRODUCTS:
             raise ValueError("未知认证资源归属。")
         self.context()
@@ -292,7 +176,7 @@ class ExternalEntry:
         # later route reload fails. No old-password fallback on revocation.
         atomic(self.assets / "auth" / source.name, content, mode=0o640, gid=self.entry["mount"]["worker_gid"])
 
-    def revoke_auth(self, edition):
+    def revoke_auth(self, edition: str) -> None:
         if edition not in PRODUCTS:
             raise ValueError("未知认证资源归属。")
         marker = json.loads(read(self.assets / "owner.json") or b"{}")
@@ -305,7 +189,7 @@ class ExternalEntry:
         self.context()
         self.verify_auth(edition)
 
-    def verify_auth(self, edition):
+    def verify_auth(self, edition: str) -> None:
         source = self.root / "external-auth" / (edition + ".htpasswd")
         target = self.assets / "auth" / source.name
         if read(source) != read(target):
@@ -314,7 +198,7 @@ class ExternalEntry:
         if not output.split() or output.split()[0] != checksum(read(source)):
             raise ValueError("Nginx 容器读取的认证哈希不匹配。")
 
-    def check_backend(self, edition):
+    def check_backend(self, edition: str) -> None:
         product = PRODUCTS[edition]
         gateway = self.docker.inspect(product.storage_container)
         labels = gateway.get("labels") or {}
@@ -352,7 +236,7 @@ class ExternalEntry:
             if any(value.get("HostIp") not in {"127.0.0.1", "::1"} for value in values or []):
                 raise ValueError("网关管理端口存在非回环发布，拒绝开放新入口。")
 
-    def served_fingerprint(self, domain):
+    def served_fingerprint(self, domain: str) -> str:
         # No shell interpolation from remote output; domain is strictly checked.
         domain = validate_domain(domain)
         address = self.entry["network"]["listen_address"]
@@ -364,11 +248,11 @@ class ExternalEntry:
             raise ValueError("没有读取到实际加载的 HTTPS 服务证书。")
         return checksum(ssl.PEM_cert_to_DER_cert(match[0]))
 
-    def disk_fingerprint(self, cert):
+    def disk_fingerprint(self, cert: dict[str, Any]) -> str:
         output = self.docker.command(["openssl", "x509", "-in", str(self.cert_path(cert["chain"])), "-outform", "PEM"])
         return checksum(ssl.PEM_cert_to_DER_cert(output))
 
-    def check_route(self, domain, *, dav=False, enabled=True):
+    def check_route(self, domain: str, *, dav: bool = False, enabled: bool = True) -> None:
         resolve = domain + ":443:" + self.entry["network"]["listen_address"]
         base = ["curl", "--noproxy", "*", "--resolve", resolve, "--max-time", "12", "-sS"]
         if dav:
@@ -394,7 +278,7 @@ class ExternalEntry:
         if self.served_fingerprint(domain) != self.disk_fingerprint(cert):
             raise ValueError("证书文件已更新，但当前 TLS 服务尚未加载该证书。")
 
-    def _probe_after_reload(self, probe, *args, **kwargs):
+    def _probe_after_reload(self, probe: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         try:
             probe(*args, **kwargs)
         except ValueError:
@@ -404,7 +288,7 @@ class ExternalEntry:
             time.sleep(self.reload_probe_retry_delay)
             probe(*args, **kwargs)
 
-    def verify(self, state, *, verify_remaining=True, reloaded_domains=()):
+    def verify(self, state: dict[str, Any], *, verify_remaining: bool = True, reloaded_domains: Iterable[str] = ()) -> None:
         self.docker.syntax(self.context())
         if not verify_remaining:
             # Revocation must not depend on a different backend being healthy.
@@ -431,17 +315,16 @@ class ExternalEntry:
     def schedule_content(self) -> bytes:
         return CRON_CONTENT.encode()
 
-    def prepare_schedule(self):
-        from tgcloud.deployment import runtime
+    def prepare_schedule(self) -> None:
         with runtime.lifecycle_lock():
-            runtime.install()
+            runtime_installer.install()
 
-    def schedule_healthy(self):
+    def schedule_healthy(self) -> bool:
         return (read(CRON) == self.schedule_content() and any(
             self.docker.command(["systemctl", "is-active", service], optional=True).strip() == "active"
             for service in ("cron", "crond")))
 
-    def install_schedule(self, state):
+    def install_schedule(self, state: dict[str, Any]) -> None:
         self._schedule_before = read(CRON)
         active = any(self.entry["certificates"][name]["owner"] == "tgcloud" for name in certificate_domains(state))
         content = self.schedule_content()
@@ -456,7 +339,7 @@ class ExternalEntry:
         elif CRON.exists():
             CRON.unlink()
 
-    def rollback_schedule(self):
+    def rollback_schedule(self) -> None:
         if not hasattr(self, "_schedule_before"):
             return
         current = read(CRON)
@@ -469,9 +352,16 @@ class ExternalEntry:
         else:
             atomic(CRON, self._schedule_before, mode=0o644)
 
-    def transaction(self, target, *, domain="", email="", verify=None, verify_remaining=True):
+    def transaction(
+        self,
+        target: dict[str, Any],
+        *,
+        domain: str = "",
+        email: str = "",
+        verify: Callable[..., Any] | None = None,
+        verify_remaining: bool = True,
+    ) -> None:
         """Called with the existing entry lock; state is committed only last."""
-        from .manager import defer_interruptions
         baseline = self.manager.read_state()
         self.preflight(domain)
         item = self.context()
@@ -509,7 +399,6 @@ class ExternalEntry:
                 for name in set(final) | set(desired):
                     if name not in transaction.items:
                         raise ValueError("事务最终站点范围变化。")
-                    from .external_transaction import encode
                     current = read(self.directory / name)
                     if current != desired.get(name):
                         raise ValueError("签发期间站点被并发修改，停止覆盖。")
@@ -554,10 +443,7 @@ class ExternalEntry:
                     self.log("外部入口回滚未完成（" + type(rollback_error).__name__ + "），恢复日志已保留；不覆盖其他文件，不停止外部 Nginx。")
             raise
 
-    def configure(self, domain, email, *, already_locked=False):
-        from contextlib import nullcontext
-
-        from .manager import proxy_lock_command
+    def configure(self, domain: str, email: str, *, already_locked: bool = False) -> ProxyReport:
         domain, email = validate_domain(domain), validate_email(email)
         with nullcontext() if already_locked else self.session.hold_lock(proxy_lock_command()):
             previous = self.manager.read_state()
@@ -566,7 +452,7 @@ class ExternalEntry:
             self.transaction(target, domain=domain, email=email)
         return self.status(self.manager.read_state())
 
-    def status(self, state, *, inspect_only=False):
+    def status(self, state: dict[str, Any], *, inspect_only: bool = False) -> ProxyReport:
         route = state["domains"].get(self.product.key)
         if not route:
             return ProxyReport("", "not_configured", "当前实例尚未配置域名访问。", ())
@@ -602,125 +488,23 @@ class ExternalEntry:
                            (("外部容器／配置／网络身份", "通过"), ("HTTPS 与实际加载证书", "通过"),
                             ("管理域名 WebDAV 阻断", "通过")), warnings=warnings)
 
-    def remove_locked(self):
+    def remove_locked(self) -> ProxyReport:
         previous = self.manager.read_state()
         target = state_without_route(previous, self.product.key)
         if target != previous:
             self.transaction(target)
         return ProxyReport("", "not_configured", "已移除当前管理路由；外部 Nginx 和证书保持不动。", ())
 
-    def backup(self, state):
-        """File-scoped private snapshot, never copy another project's config tree."""
-        import hashlib
-        import io
-        import tarfile
-        files = {"state.json": (json.dumps(state, sort_keys=True) + "\n").encode()}
-        for name, digest in self.entry["files"].items():
-            data = read(self.directory / name)
-            if data is None or checksum(data) != digest:
-                raise ValueError("备份前站点发生漂移。")
-            files["sites/" + name] = data
-        # Keys are deliberately not duplicated: retain original persistent
-        # certificate storage; record external ownership and paths in state.
-        manifest = {"schema": 1, "owner": OWNER, "scope": "metadata-and-owned-sites",
-                    "certificates_included": False,
-                    "files": {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}}
-        files["manifest.json"] = (json.dumps(manifest, sort_keys=True) + "\n").encode()
-        output = io.BytesIO()
-        with tarfile.open(fileobj=output, mode="w:gz") as archive:
-            for name, data in sorted(files.items()):
-                item = tarfile.TarInfo(name)
-                item.size, item.mode = len(data), 0o600
-                archive.addfile(item, io.BytesIO(data))
-        path = self.root / "external-backups" / (str(time.time_ns()) + "-" + uuid.uuid4().hex + ".tar.gz")
-        atomic(path, output.getvalue())
-        return path
 
-    def check_backup(self, *, archive="", drill=False):
-        import io
-        import tarfile
-        import tempfile
-        directory = self.root / "external-backups"
-        canonical(directory)
-        candidates = sorted(directory.glob("*.tar.gz")) if directory.exists() else []
-        path = Path(archive) if archive else candidates[-1] if candidates else None
-        if path is None or path.parent != directory or not re.fullmatch(r"[0-9]+-[0-9a-f]{32}\.tar\.gz", path.name):
-            raise ValueError("没有选中归属可核验的外部入口备份。")
-        raw = read(path)
-        if raw is None:
-            raise ValueError("备份文件不存在。")
-        files = {}
-        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as package:
-            for member in package:
-                if (not member.isfile() or member.name in files or member.size > 512 * 1024
-                        or len(files) >= 6 or not re.fullmatch(r"(?:state|manifest)\.json|sites/tgcloud-(?:clouddrive2|webdav-clouddrive2)\.conf", member.name)):
-                    raise ValueError("备份包含不受支持的类型／范围。")
-                handle = package.extractfile(member)
-                if handle is None:
-                    raise ValueError("备份内容缺失。")
-                files[member.name] = handle.read(512 * 1024 + 1)
-        manifest = json.loads(files.pop("manifest.json", b"{}"))
-        if (manifest != {"schema": 1, "owner": OWNER, "scope": "metadata-and-owned-sites", "certificates_included": False,
-                         "files": {name: checksum(data) for name, data in files.items()}} or "state.json" not in files):
-            raise ValueError("备份清单与内容摘要不符。")
-        normalize_state(files["state.json"])
-        if drill:
-            with tempfile.TemporaryDirectory(prefix="tgcloud-external-drill-") as temporary:
-                root = Path(temporary).resolve()
-                for name, data in files.items():
-                    atomic(root / name, data)
-                if any(read(root / name) != data for name, data in files.items()):
-                    raise ValueError("隔离解包复验失败。")
-        return str(path) + "；元数据／专属站点摘要" + ("及隔离解包" if drill else "") + "通过；不含私钥，不等于服务可恢复。"
-
-    def maintain(self, *, dry_run=False):
-        from .manager import proxy_lock_command
-        with self.session.hold_lock(proxy_lock_command()):
-            state = self.manager.read_state()
-            self.preflight()
-            item = self.context()
-            failures = []
-            for domain in certificate_domains(state):
-                cert = self.entry["certificates"][domain]
-                if cert["owner"] != "tgcloud":
-                    continue
-                cert["last_attempt"] = int(time.time())
-                try:
-                    before = self.disk_fingerprint(cert)
-                    args = ["renew", "--cert-name", domain, "--non-interactive", "--no-random-sleep-on-renew", "--no-directory-hooks"]
-                    if dry_run:
-                        args += ["--dry-run"]
-                    self.certbot(args, timeout=540)
-                    after = self.disk_fingerprint(cert)
-                    cert["last_success"] = int(time.time())
-                    if after != before:
-                        cert["last_change"] = int(time.time())
-                    cert["pending_load"] = after != cert["loaded"]
-                except (ValueError, OSError, RuntimeError):
-                    failures.append(domain)
-            # Persist a pending-load state before reload, including on failure.
-            state["entry"] = self.entry
-            self.manager._commit_state(state)
-            pending = {name for name in certificate_domains(state) if self.entry["certificates"][name]["pending_load"]}
-            if pending:
-                self.docker.reload(item)
-            self.verify(state, reloaded_domains=pending)
-            self.manager._commit_state(state)
-            if failures:
-                raise ValueError("部分证书续期失败；有效证书未删除，请检查证书日志。")
-        return "证书检查／续期与实际加载检查完成；检查成功不等于本次发生续签。"
-
-
-def selected_entry(manager, state=None):
+def selected_entry(manager: Any, state: dict[str, Any] | None = None) -> ExternalEntry | None:
     state = state if state is not None else manager.read_state()
     entry = state.get("entry") if state.get("version") == 3 else getattr(manager, "external_plan", None)
     return ExternalEntry(manager, entry) if entry else None
 
 
-def apply_payload_network(manager, path: Path):
+def apply_payload_network(manager: Any, path: Path) -> None:
     adapter = selected_entry(manager)
     if adapter and adapter.entry["network"]["mode"] == "bridge":
-        from .manager import proxy_lock_command
         # A failed base/HTTPS phase must remain recognizable on a later retry.
         # This is not a committed route and never authenticates unknown code.
         with manager.session.hold_lock(proxy_lock_command()):
@@ -737,15 +521,14 @@ def apply_payload_network(manager, path: Path):
         atomic(path, compose_network(path.read_text(), manager.product.key, adapter.entry["network"]["name"]).encode(), mode=0o644)
 
 
-def retained_network(product, directory: Path, state: dict, root: Path) -> str:
+def retained_network(product: Any, directory: Path, state: dict[str, Any], root: Path) -> str:
     """Accept only an explicit private pending plan or schema-3 verified state."""
     entry = state.get("entry", {})
     if not entry:
-        from tgcloud.deployment.configuration import regular_private
         pending = root / "state" / ("external-pending-" + product.key + ".json")
         if not pending.exists():
             return ""
-        record = json.loads(regular_private(pending))
+        record = json.loads(configuration.regular_private(pending))
         if (set(record) != {"schema", "edition", "instance_dir", "entry"} or record["schema"] != 1
                 or record["edition"] != product.key or record["instance_dir"] != str(directory)):
             raise ValueError("待恢复网络计划归属不符。")

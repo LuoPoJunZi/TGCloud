@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
 
+from tgcloud.domain.classification import directory as classified_directory
 from tgcloud.domain.classification import safe_directory
 from tgcloud.domain.planning import PlanningError, corrected_name, profile
+from tgcloud.domain.rules import validate
 from tgcloud.domain.source_directories import (
     CATEGORIES,
     MAX_BYTES,
@@ -16,13 +21,12 @@ from tgcloud.domain.source_directories import (
     folder_name,
     media_directory,
 )
-from tgcloud.listening.rules import validate
 
 TTL = 7 * 86400
 MAINTENANCE_BATCH = 500
 
 
-def create_schema(c):
+def create_schema(c: Any) -> None:
     for sql in (
         "CREATE TABLE IF NOT EXISTS transfer_preferences(owner INTEGER PRIMARY KEY, options TEXT NOT NULL)",
         "CREATE TABLE IF NOT EXISTS transfer_directories(alias TEXT PRIMARY KEY, path TEXT NOT NULL, owners TEXT NOT NULL)",
@@ -41,11 +45,11 @@ def create_schema(c):
 
 
 class Plans:
-    def __init__(self, db, admin):
+    def __init__(self, db: Any, admin: int) -> None:
         self.db, self.admin = db, admin
         self.c = db._conn
 
-    def authorize(self, actor, *, admin=False):
+    def authorize(self, actor: int, *, admin: bool = False) -> None:
         if type(actor) is not int or actor <= 0:
             raise PermissionError("无权操作")
         if actor == self.admin:
@@ -57,7 +61,7 @@ class Plans:
             raise PermissionError("此操作仅限已授权用户")
 
     @contextmanager
-    def transaction(self, actor, *, admin=False):
+    def transaction(self, actor: int, *, admin: bool = False) -> Iterator[None]:
         with self.db._lock:
             nested = self.c.in_transaction
             self.c.execute("SAVEPOINT plan_operation" if nested else "BEGIN IMMEDIATE")
@@ -71,7 +75,7 @@ class Plans:
                     self.c.execute("RELEASE plan_operation")
                 raise
 
-    def preferences(self, actor, updates=None):
+    def preferences(self, actor: int, updates: dict[str, Any] | None = None) -> dict[str, Any]:
         with self.transaction(actor):
             row = self.c.execute(
                 "SELECT options FROM transfer_preferences WHERE owner=?", (actor,)
@@ -104,7 +108,7 @@ class Plans:
                 )
             return value
 
-    def directories(self, actor):
+    def directories(self, actor: int) -> dict[str, str]:
         self.authorize(actor)
         with self.db._lock:
             return {
@@ -115,7 +119,7 @@ class Plans:
                 if actor == self.admin or actor in json.loads(r["owners"])
             }
 
-    def directory(self, actor, alias):
+    def directory(self, actor: int, alias: str | None) -> str | None:
         if not alias:
             return None
         values = self.directories(actor)
@@ -123,7 +127,7 @@ class Plans:
             raise PlanningError("目录别名不存在或未授权")
         return values[alias]
 
-    def set_directory(self, actor, alias, path, owners):
+    def set_directory(self, actor: int, alias: str, path: str, owners: list[int]) -> None:
         with self.transaction(actor, admin=True):
             if (
                 not isinstance(alias, str)
@@ -146,7 +150,7 @@ class Plans:
                 (alias, safe_directory(path), json.dumps(owners)),
             )
 
-    def sources(self, actor):
+    def sources(self, actor: int) -> list[dict[str, Any]]:
         self.authorize(actor, admin=True)
         with self.db._lock:
             return [
@@ -156,7 +160,7 @@ class Plans:
                 )
             ]
 
-    def source(self, actor, source_id):
+    def source(self, actor: int, source_id: int) -> dict[str, Any]:
         self.authorize(actor, admin=True)
         with self.db._lock:
             row = self.c.execute(
@@ -166,7 +170,7 @@ class Plans:
             raise PlanningError("来源不存在")
         return dict(row) | {"config": json.loads(row["config"])}
 
-    def save_source(self, actor, *, account, chat, title, cursor, config, target_base=None):
+    def save_source(self, actor: int, *, account: int, chat: int, title: str, cursor: int, config: dict[str, Any], target_base: str | None = None) -> dict[str, Any]:
         config = self.source_config(actor, config)
         with self.transaction(actor, admin=True):
             if len(self.sources(actor)) >= 32:
@@ -201,7 +205,7 @@ class Plans:
                                (json.dumps(config), result.lastrowid))
             return self.source(actor, result.lastrowid)
 
-    def _bind_source_folder(self, config, source_id, title, chat, base):
+    def _bind_source_folder(self, config: dict[str, Any], source_id: int | None, title: str, chat: int, base: str) -> dict[str, Any]:
         if not config.get("source_folder"):
             # Transactional reservations include deleted sources: old data never changes owners.
             used = {json.loads(row[0]).get("source_folder", "").casefold() for row in
@@ -217,7 +221,7 @@ class Plans:
             config = config | {"source_folder": candidate, "source_base": base}
         return self.source_config(self.admin, config)
 
-    def source_config(self, actor, config):
+    def source_config(self, actor: int, config: dict[str, Any]) -> dict[str, Any]:
         self.authorize(actor, admin=True)
         if not isinstance(config, dict) or set(config) - {
             "rules",
@@ -252,16 +256,16 @@ class Plans:
 
     def change_source(
         self,
-        actor,
-        source_id,
-        revision,
+        actor: int,
+        source_id: int,
+        revision: int,
         *,
-        config=None,
-        enabled=None,
-        delete=False,
-        cursor=None,
-        target_base=None,
-    ):
+        config: dict[str, Any] | None = None,
+        enabled: bool | None = None,
+        delete: bool = False,
+        cursor: int | None = None,
+        target_base: str | None = None,
+    ) -> dict[str, Any]:
         with self.transaction(actor, admin=True):
             old = self.source(actor, source_id)
             if old["revision"] != revision or old["deleted"]:
@@ -325,7 +329,7 @@ class Plans:
                 ),
             )
 
-    def expire_pending(self, owner=None):
+    def expire_pending(self, owner: int | None = None) -> None:
         """Caller holds the transaction; admission only expires this owner's plans."""
         query = "UPDATE transfer_plans SET status='expired',revision=revision+1 WHERE status='pending' AND expires<?"
         params = (time.time(),)
@@ -334,7 +338,7 @@ class Plans:
             params += (owner,)
         self.c.execute(query, params)
 
-    def expire(self):
+    def expire(self) -> bool:
         """One atomic bounded batch; True asks the loop to revisit a possible backlog.
 
         Retention and pending/reference protection are unchanged. LIMIT bounds
@@ -368,18 +372,18 @@ class Plans:
 
     def create(
         self,
-        actor,
-        item,
-        naming,
+        actor: int,
+        item: dict[str, Any],
+        naming: dict[str, Any],
         *,
-        identity="bot",
-        source=None,
-        batch="",
-        directory_alias="",
-        target_base=None,
-        created_at=None,
-        classification_options=None,
-    ):
+        identity: str = "bot",
+        source: int | None = None,
+        batch: str = "",
+        directory_alias: str = "",
+        target_base: str | None = None,
+        created_at: float | None = None,
+        classification_options: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
         with self.transaction(actor, admin=source is not None):
             self.expire_pending(actor)
             if source is not None:
@@ -419,7 +423,6 @@ class Plans:
                 and directory not in self.directories(actor).values()
             ):
                 raise PlanningError("计划目录已不在授权范围")
-            from tgcloud.domain.classification import directory as classified_directory
 
             now = time.time() if created_at is None else created_at
             classification_options = (
@@ -487,7 +490,7 @@ class Plans:
                 )
             return self.get(actor, result.lastrowid), True
 
-    def get(self, actor, plan_id):
+    def get(self, actor: int, plan_id: int) -> dict[str, Any]:
         self.authorize(actor)
         with self.db._lock:
             row = self.c.execute(
@@ -501,7 +504,7 @@ class Plans:
             result["status"] = "expired"
         return result
 
-    def pending(self, actor, after=0):
+    def pending(self, actor: int, after: int = 0) -> list[dict[str, Any]]:
         self.authorize(actor)
         with self.db._lock:
             rows = self.c.execute(
@@ -511,8 +514,8 @@ class Plans:
             return [self.get(actor, r[0]) for r in rows]
 
     def edit(
-        self, actor, plan_id, revision, *, name=None, directory_alias=None, ignore=False
-    ):
+        self, actor: int, plan_id: int, revision: int, *, name: str | None = None, directory_alias: str | None = None, ignore: bool = False
+    ) -> dict[str, Any]:
         with self.transaction(actor):
             p = self.get(actor, plan_id)
             if p["revision"] != revision or p["status"] != "pending":
@@ -544,7 +547,7 @@ class Plans:
             )
             return self.get(actor, plan_id)
 
-    def submit(self, actor, plan_id, revision):
+    def submit(self, actor: int, plan_id: int, revision: int) -> tuple[dict[str, Any] | None, bool]:
         with self.transaction(actor):
             p = self.get(actor, plan_id)
             if p["status"] == "submitted":
@@ -598,7 +601,7 @@ class Plans:
                 )
             return task, created
 
-    def feedback(self, actor):
+    def feedback(self, actor: int) -> list[dict[str, Any]]:
         self.authorize(actor)
         with self.db._lock:
             return [
@@ -609,7 +612,7 @@ class Plans:
                 )
             ]
 
-    def source_history(self, actor, source_id):
+    def source_history(self, actor: int, source_id: int) -> list[dict[str, Any]]:
         self.authorize(actor, admin=True)
         self.source(actor, source_id)
         with self.db._lock:
@@ -621,7 +624,7 @@ class Plans:
                 )
             ]
 
-    def apply_feedback(self, actor, feedback_id, revision):
+    def apply_feedback(self, actor: int, feedback_id: int, revision: int) -> dict[str, Any]:
         with self.transaction(actor, admin=True):
             self.authorize(actor, admin=True)
             row = self.c.execute(
@@ -630,7 +633,6 @@ class Plans:
             ).fetchone()
             if not row or row["source"] is None or row["operation"] != "仅本次":
                 raise PlanningError("此修正不能自动概括为来源规则")
-            from pathlib import Path
 
             before, after = Path(row["before_name"]).stem, Path(row["after_name"]).stem
             prefix = before[: -len(after)] if after and before.endswith(after) else ""

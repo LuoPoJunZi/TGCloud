@@ -9,12 +9,14 @@ import argparse
 import json
 import sqlite3
 import time
+from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 
-from tgcloud.deployment.runtime import safe_path
 from tgcloud.persistence import bundle
 from tgcloud.persistence.paths import database_path
+from tgcloud.persistence.private import safe_private_path as safe_path
+from tgcloud.persistence.sqlite import TaskDB
 from tgcloud.version import VERSION
 
 MAX_TASKS = 20000
@@ -46,8 +48,6 @@ def rehearse(archive: Path, scratch: Path, edition: str, target_version: str = V
     safe_path(scratch, private=True)
     with bundle.verified_snapshot(archive, scratch, edition, target_version) as (root, coverage):
         # Import from this trusted source tree, never from extracted files.
-        from tgcloud.persistence.sqlite import TaskDB
-
         downloads = root / "rehearsal-downloads"
         downloads.mkdir(mode=0o700)
         count = task_count(database_path(root / "data", require_existing=True))
@@ -70,7 +70,7 @@ def rehearse(archive: Path, scratch: Path, edition: str, target_version: str = V
                 "telegram": "not-connected", "gateway": "not-started", "session": "not-loaded"}
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="隔离数据库启动与重启恢复演练；不连接 Telegram 或网盘，不恢复生产实例")
     parser.add_argument("archive", type=Path)
     parser.add_argument("--scratch", type=Path, required=True)

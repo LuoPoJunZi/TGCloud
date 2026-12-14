@@ -19,7 +19,10 @@ from tgcloud.domain.naming import (
     video_extension,
     video_file_name,
 )
+from tgcloud.domain.planning import fields
 from tgcloud.domain.states import FAILED_STATES
+from tgcloud.persistence.quotas import QuotaExceeded
+from tgcloud.telegram import planning
 from tgcloud.telegram.views import format_bytes
 
 
@@ -137,7 +140,6 @@ class TelegramHandlers:
         for message, kind, extension in zip(messages, kinds, extensions):
             file = message.file
             name = None
-            from tgcloud.domain.planning import fields
             tokens = fields((file.name or "") + " " + self._media_caption(message)) if file else {}
             if title and kind and file and not (tokens.get("episode") or tokens.get("chapter")):
                 numbers[kind] += 1
@@ -178,10 +180,8 @@ class TelegramHandlers:
             await self._handle_command(event, text)
             return
 
-        if not downloadable:
-            from tgcloud.telegram.planning import text as planning_text
-            if await planning_text(self, event, text):
-                return
+        if not downloadable and await planning.text(self, event, text):
+            return
 
         if not message.media or not message.file:
             await event.reply("这条消息没有可下载的文件。请转发视频或文档。")
@@ -212,11 +212,9 @@ class TelegramHandlers:
                 self.log.warning("媒体标题识别失败，使用原有文件命名；未影响任务接收。")
         if album_name:
             file_name = album_name
-        from tgcloud.persistence.quotas import QuotaExceeded
         try:
-            from tgcloud.telegram.planning import manual
-            if await manual(self, event, message, file_name, created_at=created_at,
-                            classification_options=classification_options):
+            if await planning.manual(self, event, message, file_name, created_at=created_at,
+                                    classification_options=classification_options):
                 return
             task, created = self.db.create_task(
                 chat_id=int(event.chat_id),

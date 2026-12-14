@@ -10,54 +10,30 @@ import re
 import secrets
 import shutil
 import stat
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli.presentation import terminal_text
 from tgcloud.compose.access import ACCESS_FILE, choose_access, next_steps, read_access
+from tgcloud.compose.fs import validate_resources
+from tgcloud.compose.releases import (
+    ComposeError,
+    metadata,
+    regular,
+    verify_tools,
+)
 from tgcloud.config import Settings
 from tgcloud.deployment import configuration
 from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.deployment.resources import GIB, storage_defaults
+from tgcloud.deployment.ui.presentation import terminal_text
+from tgcloud.deployment.ui.terminal import Terminal
 from tgcloud.persistence.bundle import pack
 from tgcloud.version import VERSION
 
 MARKER = "tgcloud-compose.json"
-
-
-class ComposeError(ValueError):
-    """Fixed operator-facing messages, never configuration values."""
-
-
-def regular(root: Path, name: str) -> Path:
-    path = root / name
-    if path.is_symlink() or path.resolve() != path.absolute() or not path.is_file():
-        raise ComposeError("必要文件缺失或经过链接；停止")
-    return path
-
-
-def metadata(root: Path, *, expected_version: str | None = VERSION) -> dict:
-    from tgcloud.compose import packaging, releases
-    regular(root, "docker-compose.yml")
-    path = regular(root, "compose-bundle.json")
-    if path.stat().st_size > 512 * 1024:
-        raise ComposeError("部署包元数据过大")
-    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=releases.unique_pairs)
-    fields = {"format", "https_tools", "mode", "edition", "version", "image", "source_sha256", "project", "files"}
-    if (not isinstance(value, dict) or set(value) != fields
-            or type(value.get("format")) is not int or value["format"] != 4
-            or type(value.get("https_tools")) is not int or value["https_tools"] != 1
-            or value.get("mode") != "compose" or value.get("edition") != "clouddrive2"
-            or value.get("project") != packaging.PROJECT_ID
-            or not isinstance(value.get("version"), str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value["version"])
-            or expected_version is not None and value["version"] != expected_version
-            or not isinstance(value.get("source_sha256"), str) or not re.fullmatch(r"[a-f0-9]{64}", value["source_sha256"])
-            or value.get("image") != packaging.image_name(value["source_sha256"])
-            or not isinstance(value.get("files"), dict)):
-        raise ComposeError("需要完整的 TGCloud CloudDrive2 本地源码 Compose format4 部署包")
-    releases.verify_contents(root, value)
-    return value
 
 
 def lan_address(value: str) -> str:
@@ -69,14 +45,15 @@ def lan_address(value: str) -> str:
     raise ComposeError("请输入回环或内网 IPv4，不开放公网监听")
 
 
-def checked(pattern, value):
+def checked(pattern: str, value: str) -> str:
     if not re.fullmatch(pattern, value):
         raise ComposeError("输入格式无效")
     return value
 
 
-def collect(ui, product, access_plan=None, *, disk=None):
+def collect(ui: Any, product: Any, access_plan: dict[str, Any] | None = None, *, disk: Any = None) -> dict[str, str]:
     from tgcloud.domain.classification import safe_directory
+
     def reserve(value):
         configuration.size_gb(value)
         if float(value) < 8:
@@ -117,7 +94,7 @@ def collect(ui, product, access_plan=None, *, disk=None):
 
 
 @contextmanager
-def environment(config):
+def environment(config: dict[str, str]) -> Iterator[None]:
     previous = dict(os.environ)
     try:
         os.environ.clear()
@@ -128,8 +105,7 @@ def environment(config):
         os.environ.update(previous)
 
 
-def validate_config(root, config, edition):
-    from tgcloud.compose.maintenance import validate_resources
+def validate_config(root: Path, config: dict[str, str], edition: str) -> Settings:
     validate_resources(config)
     if (config.get("TGCLOUD_INSTALL_MODE") != "compose"
             or config.get("TGCLOUD_STORAGE_BACKEND") != edition):
@@ -142,13 +118,13 @@ def validate_config(root, config, edition):
     return settings
 
 
-def private_config_file(path):
+def private_config_file(path: Path) -> None:
     info = path.stat()
     if os.name == "posix" and (info.st_uid != 0 or info.st_mode & 0o077):
         raise ComposeError("私有配置必须归 root 所有且权限为 600")
 
 
-def saved_config(root, edition):
+def saved_config(root: Path, edition: str) -> dict[str, str]:
     marker = regular(root, MARKER)
     if marker.stat().st_size > 8192:
         raise ComposeError("实例标记无效")
@@ -170,7 +146,7 @@ def saved_config(root, edition):
     return config
 
 
-def write_exclusive(path, content):
+def write_exclusive(path: Path, content: bytes) -> None:
     descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         with os.fdopen(descriptor, "wb") as handle:
@@ -182,7 +158,7 @@ def write_exclusive(path, content):
         raise
 
 
-def own_directory(path, uid):
+def own_directory(path: Path, uid: int) -> None:
     if path.is_symlink() or path.resolve() != path.absolute():
         raise ComposeError("数据目录经过链接；停止")
     if path.exists() and any(child.is_symlink() or not child.is_dir() for child in path.iterdir()):
@@ -193,7 +169,7 @@ def own_directory(path, uid):
         os.chown(path, uid, uid)
 
 
-def setup(root, ui):
+def setup(root: Path, ui: Any) -> bool:
     info = metadata(root)
     product = PRODUCTS[info["edition"]]
     if (root / ".env").exists() or (root / MARKER).exists():
@@ -204,7 +180,6 @@ def setup(root, ui):
     for name in ("app", "remote_install.sh", "manage.sh", "tgcloud-release.json"):
         if (root / name).exists() or (root / name).is_symlink():
             if name == "manage.sh" and info["format"] == 4:
-                from tgcloud.compose.releases import verify_tools
                 verify_tools(root)
                 continue
             raise ComposeError("发现脚本安装或未知部署文件；不自动接管")
@@ -258,7 +233,7 @@ def setup(root, ui):
     return True
 
 
-def credentials(ui, product, config):
+def credentials(ui: Any, product: Any, config: dict[str, str]) -> None:
     if not ui.confirm("是否仅在当前私有终端显示后台需填写的账号信息"):
         return
     for key, label in (("USERNAME", "WebDAV 用户名"), ("PASSWORD", "WebDAV 密码")):
@@ -266,7 +241,7 @@ def credentials(ui, product, config):
 
 
 @contextmanager
-def operation_lock(root):
+def operation_lock(root: Path) -> Iterator[None]:
     import fcntl
     path = root / ".tgcloud-compose.lock"
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -280,7 +255,7 @@ def operation_lock(root):
         os.close(descriptor)
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="TGCloud Compose 交互初始化与离线维护")
     parser.add_argument("action", choices=("setup", "check", "credentials", "backup"))
     parser.add_argument("--offline-confirmed", action="store_true",
@@ -295,7 +270,6 @@ def main(argv=None):
         with operation_lock(root):
             info = metadata(root)
             if args.action in {"setup", "credentials"}:
-                from tgcloud.cli.terminal import Terminal
                 ui = Terminal()
                 ui.friendly = True
                 try:

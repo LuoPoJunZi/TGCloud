@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import configparser
 import io
 import json
@@ -13,9 +14,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 from tgcloud.config import Settings
+from tgcloud.domain.classification import safe_directory
 from tgcloud.domain.errors import STAGING_PATTERN, StagingScan, safe_failure
+from tgcloud.domain.ports import DestinationProbe
 from tgcloud.persistence.private import private_file
-from tgcloud.transfer.ports import DestinationProbe
 
 
 class RcloneError(RuntimeError):
@@ -104,7 +106,7 @@ async def _read_process_tail(
 class RcloneUploadStream:
     """Async file-like sink that applies subprocess backpressure to Telethon."""
 
-    def __init__(self, process: asyncio.subprocess.Process):
+    def __init__(self, process: asyncio.subprocess.Process) -> None:
         if process.stdin is None:
             raise RuntimeError("rclone 流式进程没有标准输入")
         self.process = process
@@ -178,7 +180,7 @@ class RcloneUploadStream:
 
 
 class RcloneClient:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.log = logging.getLogger("tgcloud.rclone")
         self._config_lock = asyncio.Lock()
@@ -350,7 +352,6 @@ class RcloneClient:
         await self._run("lsd", self.remote(), "--max-depth", "1", timeout=45)
 
     async def ensure_directory(self, relative_path: str) -> None:
-        from tgcloud.domain.classification import safe_directory
         safe_directory(relative_path)
         await self.ensure_config()
         await self._run("mkdir", self.remote(relative_path), timeout=45)
@@ -446,8 +447,6 @@ class RcloneClient:
 
     @staticmethod
     async def _read_staging(process: asyncio.subprocess.Process, scan: StagingScan) -> None:
-        import codecs
-
         decoder = codecs.getincrementaldecoder("utf-8")()
         parser = json.JSONDecoder()
         buffer, phase = "", "start"

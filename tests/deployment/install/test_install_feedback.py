@@ -16,16 +16,16 @@ from unittest.mock import Mock, patch
 from tests.fixtures import ROOT
 from tests.fixtures.local_project import source
 from tgcloud.cli import vps
-from tgcloud.cli.presentation import (
-    InstallerLog,
-    OperationReport,
-    classify_install_line,
-)
 from tgcloud.deployment import configuration, instances, releases
 from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.lifecycle import install, lan
 from tgcloud.deployment.ops import readiness
 from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.ui.presentation import (
+    InstallerLog,
+    OperationReport,
+    classify_install_line,
+)
 from tgcloud.version import VERSION
 
 RELEASE = source()
@@ -257,7 +257,7 @@ class ExecutionSummaryTests(unittest.TestCase):
         # 1. Public HTTPS upgrade continues through entry check and reports add-on sync warning separately.
         plan = self.plan()
         with (
-            patch.object(install.runtime, "install_release", return_value=cli_ok),
+            patch.object(install.runtime_installer, "install_release", return_value=cli_ok),
             patch.object(install.runtime, "sync_installed_addons", side_effect=ValueError("外部 WebDAV 离线目录含未知资源")),
         ):
             self.run_plan(plan, install_manager=True)
@@ -278,7 +278,7 @@ class ExecutionSummaryTests(unittest.TestCase):
             patch.object(install.upgrade, "recheck_plan", return_value=self.instance),
             patch.object(lan, "native_entry", side_effect=[{"saved": {"install_dir": str(self.root)}, "running": True}, True, True]),
             patch.object(lan.preflight, "resource_check"),
-            patch.object(lan.runtime, "install_release", return_value=cli_ok),
+            patch.object(lan.runtime_installer, "install_release", return_value=cli_ok),
             patch.object(install, "apply_base"),
             patch.object(install.runtime, "sync_installed_addons", side_effect=ValueError("外部 WebDAV 离线目录含未知资源")),
             patch.object(lan, "validate_environment"),
@@ -298,7 +298,7 @@ class ExecutionSummaryTests(unittest.TestCase):
         self.messages.clear()
         interrupted_plan = self.plan()
         with (
-            patch.object(install.runtime, "install_release", return_value=cli_ok),
+            patch.object(install.runtime_installer, "install_release", return_value=cli_ok),
             patch.object(install.runtime, "sync_installed_addons", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
         ):
@@ -513,7 +513,7 @@ class ExecutionSummaryTests(unittest.TestCase):
                     (install, "make_plan", plan), (vps, "LocalSession", session),
                     (releases, "ReleaseClient", client), (vps.terminal, "Terminal", ui),
                     (vps, "SafeLog", SafeLog(self.messages.append)), (install, "edition_lock", nullcontext()),
-                    (vps.runtime, "check_destination", None), (vps.runtime, "install_release", None),
+                    (vps.runtime, "check_destination", None), (vps.runtime_installer, "install_release", None),
                     (vps.runtime, "lifecycle_lock", nullcontext()),
                 ):
                     stack.enter_context(patch.object(target, name, return_value=value))
@@ -524,7 +524,7 @@ class ExecutionSummaryTests(unittest.TestCase):
                 self.assertEqual(len(writes), int(verify and confirmation is True))
 
     def test_friendly_marker_recognizes_https_ok_marker(self):
-        from tgcloud.cli.presentation import friendly_marker
+        from tgcloud.deployment.ui.presentation import friendly_marker
         self.assertEqual(friendly_marker("TGCLOUD_HTTPS=OK"), "HTTPS 入口配置：通过")
         self.assertNotIn("未识别", friendly_marker("TGCLOUD_HTTPS=OK"))
 

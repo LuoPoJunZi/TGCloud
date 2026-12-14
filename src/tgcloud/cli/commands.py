@@ -5,12 +5,11 @@ import argparse
 import signal
 import sys
 
-
-def interrupted(_signal, _frame):
-    raise KeyboardInterrupt
+from tgcloud.deployment.ui import interrupted
 
 
 def main(argv: list[str] | None = None) -> int:
+    from tgcloud.cli.wiring import ensure_host_plugins
     from tgcloud.version import VERSION
 
     parser = argparse.ArgumentParser(prog="tgcloud", description="TGCloud Linux 安装与维护入口")
@@ -23,6 +22,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, interrupted)
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, interrupted)
+    ensure_host_plugins()
     if args.command in {"install", "lan"} and not remaining:
         from .management import main as management
         return management([], mode_hint="public" if args.command == "install" else "lan")

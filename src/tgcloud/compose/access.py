@@ -5,10 +5,11 @@ import json
 import os
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli.presentation import terminal_text
 from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.deployment.proxy.state import validate_domain, validate_email
+from tgcloud.deployment.ui.presentation import terminal_text
 
 ACCESS_FILE = "compose-access.json"
 OWNER = "tgcloud.compose.access"
@@ -66,7 +67,7 @@ def read_access(root: Path, edition: str, *, private_check: Callable[[Path], Non
         raise ValueError("Compose 访问方案无法解析；不会覆盖") from None
 
 
-def choose_access(ui, edition: str, current: dict | None = None) -> dict:
+def choose_access(ui: Any, edition: str, current: dict[str, Any] | None = None) -> dict[str, Any]:
     if edition not in PRODUCTS:
         raise ValueError("未知实例")
     current = validate_access(current, edition) if current is not None else None

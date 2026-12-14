@@ -63,6 +63,8 @@ def helpers_in_tree(files: set[str]) -> set[str]:
             "domain/__init__.py", "domain/naming.py"))
     if "src/tgcloud/persistence/paths.py" in files:
         result.add("src/tgcloud/persistence/paths.py")
+    if "src/tgcloud/domain/readiness_schema.py" in files:
+        result.add("src/tgcloud/domain/readiness_schema.py")
     if "src/tgcloud/compose/management.py" in files:
         result.update(path for path in files if path.startswith("src/tgcloud/compose/") and path.endswith(".py"))
         result.add("packaging/compose/docker-compose.clouddrive2.yml")

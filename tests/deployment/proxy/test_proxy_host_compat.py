@@ -19,7 +19,6 @@ from unittest.mock import Mock, patch
 
 from tests.fixtures import ROOT
 from tests.fixtures.shell import BASH
-from tgcloud.cli import terminal
 from tgcloud.deployment import instances, preflight, releases
 from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.lifecycle import install
@@ -28,6 +27,8 @@ from tgcloud.deployment.proxy import certificates
 from tgcloud.deployment.proxy import maintenance as backups
 from tgcloud.deployment.proxy import manager as proxy
 from tgcloud.deployment.proxy import state as proxy_state
+from tgcloud.deployment.proxy.selection import confirm_nat_public_ipv4
+from tgcloud.deployment.ui import terminal
 
 
 class HostCompatibilityTests(unittest.TestCase):
@@ -259,14 +260,14 @@ class NatProxyTests(unittest.TestCase):
                 ui = Mock()
                 ui.ask.return_value = answer
                 ui.confirm.return_value = accepted
-                result = terminal.confirm_nat_public_ipv4(ui, self.DOMAIN, self.ENVIRONMENT, Mock())
+                result = confirm_nat_public_ipv4(ui, self.DOMAIN, self.ENVIRONMENT, Mock())
                 self.assertEqual(result, self.PUBLIC if answer and accepted else "")
                 self.assertNotIn("default", ui.ask.call_args.kwargs)
                 if not answer:
                     ui.confirm.assert_not_called()
         ui.ask.return_value = "8.8.8.8"
         with self.assertRaisesRegex(ValueError, "不一致"):
-            terminal.confirm_nat_public_ipv4(ui, self.DOMAIN, self.ENVIRONMENT, Mock())
+            confirm_nat_public_ipv4(ui, self.DOMAIN, self.ENVIRONMENT, Mock())
 
     def test_configure_rechecks_and_never_prompts_inside_write_lock(self):
         manager, prompt = self.manager()
@@ -344,8 +345,8 @@ class NatProxyTests(unittest.TestCase):
         manager.installer_source = Path("/opt/source")
         state = {"version": 1, "project": "tgcloud", "domains": {"clouddrive2": {"domain": self.DOMAIN, "backend_port": 19798}}}
         manager._entry_state = state
-        with (patch("tgcloud.cli.host_cli.supports", return_value=True),
-              patch("tgcloud.cli.host_cli.invoke", return_value=(1, "proxy down"))):
+        with (patch("tgcloud.deployment.host_cli.supports", return_value=True),
+              patch("tgcloud.deployment.host_cli.invoke", return_value=(1, "proxy down"))):
             report = manager.status(state)
         self.assertEqual(report.state, "running_error")
         self.assertEqual(report.domain, self.DOMAIN)
@@ -354,7 +355,7 @@ class NatProxyTests(unittest.TestCase):
         manager, _ = self.manager()
         manager._entry_state = proxy.empty_state()
         manager.detect(self.DOMAIN)
-        with (patch("tgcloud.cli.host_cli.supports", return_value=False),
+        with (patch("tgcloud.deployment.host_cli.supports", return_value=False),
               patch.object(manager, "read_state", return_value=proxy.empty_state()) as read_state,
               patch.object(manager, "_validate_environment") as validate):
             manager.recheck_install_entry(self.DOMAIN, present=True, configure=True)

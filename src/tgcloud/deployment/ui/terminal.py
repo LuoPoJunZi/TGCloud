@@ -4,19 +4,16 @@ import base64
 import re
 import secrets
 import string
+from collections.abc import Callable
 from contextlib import ExitStack
+from typing import Any
 from zoneinfo import ZoneInfoNotFoundError
 
 from tgcloud.deployment import configuration, releases
 from tgcloud.deployment.host import SafeLog
-from tgcloud.deployment.lifecycle import install
 from tgcloud.deployment.profiles import ProductProfile
-from tgcloud.deployment.proxy.state import (
-    ProxyEnvironment,
-    dns_diagnostic,
-    validate_public_ipv4,
-)
 from tgcloud.deployment.resources import SMALL_DISK_STORAGE_GIB
+from tgcloud.deployment.ui.presentation import terminal_text
 
 
 class Terminal:
@@ -51,13 +48,12 @@ class Terminal:
             raise ValueError("输入过长，请分项填写。")
         return line.decode("utf-8", errors="replace")
 
-    def ask(self, prompt: str, *, default: str = "", secret: bool = False, validate=configuration.plain) -> str:
+    def ask(self, prompt: str, *, default: str = "", secret: bool = False, validate: Callable[[str], Any] = configuration.plain) -> str:
         import termios
 
         while True:
             previous = termios.tcgetattr(self.tty.fileno())
             active = previous.copy()
-            # Recover normal-field echo even if the caller inherited echo-off.
             # Keep password newlines private too; restore all flags on failure.
             active[0] &= ~(getattr(termios, "IGNCR", 0) | getattr(termios, "INLCR", 0))
             active[0] |= getattr(termios, "ICRNL", 0)
@@ -67,7 +63,6 @@ class Terminal:
             try:
                 termios.tcsetattr(self.tty.fileno(), termios.TCSANOW, active)
                 suffix = (f"（回车默认 {default}）" if self.friendly is True else f" [{default}]") if default and not secret and "回车默认" not in prompt else ""
-                from tgcloud.cli.presentation import terminal_text
                 self.output.write((terminal_text(prompt + suffix) if self.friendly else prompt + suffix) + ": ")
                 self.output.flush()
                 line = self.read_line()
@@ -106,22 +101,6 @@ class Terminal:
         if self.confirm("是否仅在当前终端显示" + label + "？请确保没有旁观/录屏"):
             self.output.write(label + ": " + value + "\n")
             self.output.flush()
-
-
-def confirm_nat_public_ipv4(ui: Terminal, domain: str, environment: ProxyEnvironment, log: SafeLog) -> str:
-    """Ask the operator for an independent console value; never prefill DNS."""
-    log("域名 " + domain + " 未匹配本机网卡，可能使用公网 NAT。")
-    log(dns_diagnostic(environment, "127.0.0.1"))
-    address = ui.ask("云控制台分配给本机的公网 IPv4（留空取消）",
-                     validate=lambda value: validate_public_ipv4(value) if value else "")
-    if not address:
-        return ""
-    if address not in environment.dns_a:
-        raise ValueError("云控制台公网 IPv4 与域名 A 记录不一致，请核对 DNS；未放行 HTTPS。")
-    if not ui.confirm("确认该公网 IPv4 直接映射到本机，且已配置 80/443 入站规则？"):
-        return ""
-    log("本次已人工确认 NAT 公网 IPv4；公网入站仍须通过证书签发及后续外部验收。")
-    return address
 
 
 def show_credentials(ui: Terminal, product: ProductProfile, config: dict[str, str], log: SafeLog) -> None:
@@ -208,7 +187,7 @@ def collect_config(
     return configuration.new_config(product, values)
 
 
-def preview(plan: install.Plan, release: releases.Release, log: SafeLog) -> None:
+def preview(plan: Any, release: releases.Release, log: SafeLog) -> None:
     instance = plan.instance
     labels = {"install": "首次安装", "upgrade": "保留配置升级", "current": "已是最新，不重建", "newer": "高于 latest，不降级"}
     log(f"TGCloud：{labels[plan.action]}；{instance.version or '未安装'} → {release.version}")

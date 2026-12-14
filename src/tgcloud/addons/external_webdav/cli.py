@@ -6,11 +6,18 @@ import os
 import signal
 import subprocess  # nosec B404
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli.presentation import numbered_menu
-from tgcloud.cli.terminal import Terminal
 from tgcloud.deployment.configuration import plain
+from tgcloud.deployment.ui.presentation import (
+    choose_numbered as choose,
+)
+from tgcloud.deployment.ui.presentation import (
+    numbered_menu,  # noqa: F401 - re-exported for users/menu compatibility
+)
+from tgcloud.deployment.ui.terminal import Terminal
 
 ACTIONS = ("install", "status", "check", "enable", "disable", "configure", "uninstall", "upgrade", "print-config", "users")
 ACTION_LABELS = (
@@ -22,7 +29,7 @@ ACTION_LABELS = (
 class WebDAVTerminal(Terminal):
     """Add-on-only password hints/display; leave main installer prompts intact."""
 
-    def ask(self, prompt: str, *, default: str = "", secret: bool = False, validate=plain) -> str:
+    def ask(self, prompt: str, *, default: str = "", secret: bool = False, validate: Callable[[str], Any] = plain) -> str:
         from tgcloud.addons.external_webdav.config import (
             INPUT_ERROR,
             PUBLIC_INPUT_ERRORS,
@@ -54,28 +61,6 @@ class WebDAVTerminal(Terminal):
         return self.ask(prompt + " [y/N]", validate=lambda value: value.strip().lower()) == "y"
 
 
-def choose(ui, log, title: str, choices: tuple[tuple[str, str], ...], *, default: str = "", exit_label: str = "退出") -> str:
-    if title:
-        log(title)
-    numbers = {}
-    for index, (key, label) in enumerate(choices, 1):
-        numbers[str(index)] = key
-    log(numbered_menu((*((index, label) for index, (_, label) in enumerate(choices, 1)), (0, exit_label))))
-
-    def selected(value: str) -> str:
-        value = value.strip()
-        if value == "0":
-            return ""
-        if value in numbers:
-            return numbers[value]
-        if value in numbers.values():
-            return value  # Existing interactive names remain accepted.
-        raise ValueError("请选择菜单中的序号。")
-
-    prompt = "输入序号" + (f"（回车默认为 {default}）" if default else "")
-    return ui.ask(prompt, default=default, validate=selected)
-
-
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description="TGCloud 外部 WebDAV：独立只读 HTTPS 附加功能（不安装 Bot）")
     result.add_argument("action", nargs="?", choices=ACTIONS)
@@ -97,9 +82,9 @@ def source_identity(root: Path) -> dict:
             "version": releases.core.source_version(root), "origin": releases.source_identity(root)}
 
 
-def perform(service, args) -> None:
+def perform(service: Any, args: argparse.Namespace) -> None:
     """One operation; explicit subcommands keep their one-shot behavior."""
-    from tgcloud.cli.presentation import page_heading
+    from tgcloud.deployment.ui.presentation import page_heading
     from tgcloud.version import VERSION
 
     log, ui = service.log, service.ui
@@ -166,9 +151,9 @@ def perform(service, args) -> None:
         service.maintain(args.action, sample_file=args.sample_file)
 
 
-def interactive(service, args, *, operation=None) -> None:
+def interactive(service: Any, args: argparse.Namespace, *, operation: Callable[[Any, argparse.Namespace], None] | None = None) -> None:
     """Result pages stay visible; refreshing never repeats a mutation."""
-    from tgcloud.cli.presentation import page_heading
+    from tgcloud.deployment.ui.presentation import page_heading
     from tgcloud.version import VERSION
 
     while True:
@@ -199,7 +184,7 @@ def interactive(service, args, *, operation=None) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     os.umask(0o077)
-    from tgcloud.cli.commands import interrupted
+    from tgcloud.deployment.ui import interrupted
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), interrupted)
@@ -264,6 +249,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    from tgcloud.cli.commands import interrupted
+    from tgcloud.deployment.ui import interrupted
     signal.signal(signal.SIGTERM, interrupted)
     raise SystemExit(main())

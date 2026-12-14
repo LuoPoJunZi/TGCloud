@@ -17,6 +17,7 @@ import tempfile
 import uuid
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from tgcloud.deployment import runtime
 from tgcloud.persistence import bundle
@@ -50,7 +51,7 @@ def active_tasks(directory: Path) -> int:
         return conn.execute("SELECT count(*) FROM tasks WHERE state IN (?, ?, ?, ?, ?, ?, ?)", ACTIVE).fetchone()[0]
 
 
-def selected_files(instance) -> dict[str, Path]:
+def selected_files(instance: Any) -> dict[str, Path]:
     root = instance.directory
     if root.resolve() != root:
         raise ValueError("实例路径经过链接")
@@ -107,7 +108,7 @@ def selected_files(instance) -> dict[str, Path]:
     return files
 
 
-def container(session, name: str) -> dict:
+def container(session: Any, name: str) -> dict[str, Any]:
     template = '{"id":{{json .Id}},"running":{{json .State.Running}}}'
     code, output = session.run("docker inspect --format " + shlex.quote(template) + " " + shlex.quote(name), timeout=15)
     try:
@@ -133,7 +134,7 @@ def snapshot_bytes(files: dict[str, Path]) -> int:
     return total
 
 
-def output_directory(path: Path, instance, *, create=False) -> Path:
+def output_directory(path: Path, instance: Any, *, create: bool = False) -> Path:
     if not path.is_absolute():
         raise ValueError("备份目录必须使用绝对路径")
     runtime.safe_path(path, private=True)
@@ -149,7 +150,7 @@ def output_directory(path: Path, instance, *, create=False) -> Path:
     return path
 
 
-def create(instance, session, destination: Path) -> Path:
+def create(instance: Any, session: Any, destination: Path) -> Path:
     """Maintenance-window backup, called only after explicit operator confirmation."""
     destination = output_directory(destination, instance)
     if instance.config.get("DATA_DIR", "/data") != "/data":

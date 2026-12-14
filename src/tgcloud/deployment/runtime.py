@@ -12,15 +12,24 @@ import shlex
 import stat
 import subprocess  # nosec B404
 import sys
-import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 ROOT = Path("/opt/tgcloud-cli")
 COMMAND = Path("/usr/local/bin/tgcloud")
 LOCK_ROOT = Path("/opt/tgcloud-cli-locks")
 HEADER = "#!/bin/sh\n# CloudDrive2 standalone manager managed v1\n"
+
 HOST_CLI = "tgcloud-host"
 HOST_CLI_LIMIT = 8 * 1024 * 1024
+_ADDON_SYNC_CALLBACK = None
+
+
+def register_addon_sync(callback: Callable[..., bool] | None) -> None:
+    """Register the add-on runtime synchronization callback from the CLI composition root."""
+    global _ADDON_SYNC_CALLBACK
+    _ADDON_SYNC_CALLBACK = callback
 
 
 def packaged_host_cli(source: Path) -> tuple[str, bytes] | None:
@@ -33,7 +42,7 @@ def packaged_host_cli(source: Path) -> tuple[str, bytes] | None:
     candidate = source / name
     if not candidate.exists() and not candidate.is_symlink():
         return None
-    from tgcloud.deployment.local_source import regular_bytes
+    from tgcloud.deployment.path_guard import regular_bytes
     try:
         body = regular_bytes(candidate, limit=HOST_CLI_LIMIT)
     except (ValueError, OSError):
@@ -49,7 +58,7 @@ def packaged_host_cli(source: Path) -> tuple[str, bytes] | None:
     return name, body
 
 
-def lifecycle_lock():
+def lifecycle_lock() -> Any:
     """Serialize confirmed manager installation with last-instance cleanup."""
     from tgcloud.deployment.host import edition_lock
     return edition_lock(LOCK_ROOT / "manager-lifecycle.lock")
@@ -60,29 +69,41 @@ def publication_lock_path(root: Path) -> Path:
     return LOCK_ROOT / "manager-code.lock" if root == ROOT else root.parent / (root.name + "-code.lock")
 
 
-def publication_lock(root: Path):
+def publication_lock(root: Path) -> Any:
     from tgcloud.deployment.host import edition_lock
     return edition_lock(publication_lock_path(root))
 
 
-def safe_path(path: Path, *, private: bool = False) -> None:
+def safe_path(
+    path: Path, *, private: bool = False, verified_parents: set[Path] | None = None
+) -> None:
     # runtime.py is executed directly via `python3 -I -S -B` before src/ is added
     # to sys.path; keep path verification stdlib-only so bootstrap verify() works.
     if not path.is_absolute() or path.resolve() != path or path.is_symlink():
         raise ValueError("本地管理路径经过链接或不是绝对路径")
+    checked_parents: list[Path] = []
     for parent in path.parents:
+        if verified_parents is not None and parent in verified_parents:
+            break
         if parent.is_symlink():
             raise ValueError("本地管理路径经过链接")
+        checked_parents.append(parent)
     if os.name != "posix":
+        if verified_parents is not None:
+            verified_parents.update(checked_parents)
         return
     uid = os.getuid()
     for item in (path, *path.parents):
+        if item != path and verified_parents is not None and item in verified_parents:
+            break
         if not item.exists():
             continue
         info = item.stat()
         sticky = item != path and stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
         if info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not sticky):
             raise ValueError("本地管理路径的所有者/写入权限不安全")
+    if verified_parents is not None:
+        verified_parents.update(checked_parents)
     if private and path.exists():
         info = path.stat()
         if info.st_uid != uid or info.st_mode & 0o077:
@@ -102,6 +123,8 @@ def file_names(source: Path) -> tuple[str, ...]:
     # Explicit optional helper preserves verification of historical bundles.
     if (source / "src/tgcloud/persistence/paths.py").is_file():
         names.append("src/tgcloud/persistence/paths.py")
+    if (source / "src/tgcloud/domain/readiness_schema.py").is_file():
+        names.append("src/tgcloud/domain/readiness_schema.py")
     for directory in ("cli", "deployment", "addons"):
         names.extend(p.relative_to(source).as_posix() for p in (source / "src/tgcloud" / directory).rglob("*.py"))
     if (source / "src/tgcloud/compose/management.py").is_file():
@@ -125,9 +148,10 @@ def files(source: Path) -> dict[str, bytes]:
 
 
 def verify(bundle: Path) -> dict:
-    safe_path(bundle, private=True)
+    verified_parents: set[Path] = set()
+    safe_path(bundle, private=True, verified_parents=verified_parents)
     marker = bundle / "installation.json"
-    safe_path(marker)
+    safe_path(marker, verified_parents=verified_parents)
     if not marker.is_file() or marker.stat().st_size > 128 * 1024:
         raise ValueError("本地管理运行清单缺失/过大")
     data = json.loads(marker.read_text(encoding="utf-8"))
@@ -153,7 +177,7 @@ def verify(bundle: Path) -> dict:
             # The optional executable is verified separately so its loss or
             # corruption cannot disable the Python management entry.
             continue
-        safe_path(path)
+        safe_path(path, verified_parents=verified_parents)
         if path.is_file() and path.relative_to(bundle).as_posix() not in expected:
             raise ValueError("本地管理目录含未知文件")
         if not path.is_file() and not path.is_dir():
@@ -220,14 +244,6 @@ def check_destination(*, root: Path = ROOT, command: Path = COMMAND) -> dict | N
     return None
 
 
-def check_install_destination() -> None:
-    from tgcloud.cli import host_cli
-
-    output = host_cli.read_install_check("manager-runtime", "check", str(ROOT), str(COMMAND))
-    if output is None:
-        check_destination()
-
-
 def probe_bundle(bundle: Path, marker: dict, target: str) -> dict:
     from tgcloud.deployment.releases import source_version
 
@@ -269,128 +285,13 @@ def installed_status(target: str, *, root: Path | None = None, command: Path | N
     return result
 
 
-def native_install_release(source: Path, release) -> dict | None:
-    from tgcloud.cli import host_cli
-    from tgcloud.deployment.local_source import source_names
-
-    executable = host_cli.deployment_tool("manager-runtime", source)
-    if executable is None:
-        return None
-    selection = {"files": source_names(source)}
-    packaged = packaged_host_cli(source)
-    if packaged is not None:
-        name, body = packaged
-        selection.update(tool=name, tool_sha256=hashlib.sha256(body).hexdigest())
-    output = host_cli.checked_output("manager-runtime", "publish", str(ROOT), str(COMMAND),
-                                     str(publication_lock_path(ROOT)), str(source), release.version, release.digest,
-                                     input_text=json.dumps(selection, ensure_ascii=False), executable=executable)
-    if output is None:
-        return None
-    result = json.loads(output)
-    if (not isinstance(result, dict) or result.get("version") != release.version
-            or result.get("commands") != {"version": "ok", "listen": "ok"}
-            or result.get("matches") is not True or not isinstance(result.get("state"), str)):
-        raise ValueError("Go 返回的管理工具发布结果无法核实")
-    return result
-
-
-def sync_installed_addons(source: Path, release, log, *, instance_dir: Path | None = None) -> bool:
+def sync_installed_addons(source: Path, release: Any, log: Callable[[str], None], *, instance_dir: Path | None = None) -> bool:
     """Sync already-installed optional host add-ons after main/base verification."""
-    from tgcloud.addons.external_webdav import entry as webdav_entry
-
-    return webdav_entry.sync_installed_runtime(
+    if _ADDON_SYNC_CALLBACK is None:
+        return False
+    return _ADDON_SYNC_CALLBACK(
         source, release.version, log, instance_dir=instance_dir, allow_newer_installed=True,
     )
-
-
-def install_release(source: Path, release, log, *, sync_addons: bool = True,
-                    instance_dir: Path | None = None) -> dict:
-    """Install the offline manager from verified TGCloud source."""
-    result = native_install_release(source, release)
-    if result is None:
-        install(source=source, target_version=release.version)
-        result = {"version": release.version, "matches": True, "state": "ok", "commands": {"version": "ok", "listen": "ok"}}
-    label = "v" + result["version"] if result["version"] else "未核实"
-    log("本地管理工具：" + label + "；目标 v" + release.version)
-    if result["state"] != "ok":
-        raise RuntimeError("管理工具版本或命令核验未通过；未开始升级 Bot，请重新运行可信安装入口")
-    log("本地管理命令已安装：tgcloud · v" + result["version"] + "（与目标一致；版本查询、监听入口通过）")
-    if sync_addons:
-        sync_installed_addons(source, release, log, instance_dir=instance_dir)
-    return result
-
-
-def install(*, source: Path | None = None, root: Path = ROOT, command: Path = COMMAND, release=None,
-            target_version: str | None = None) -> dict:
-    from tgcloud.deployment.releases import source_version
-
-    source = source or Path(__file__).resolve().parents[3]
-    version = source_version(source)
-    content = files(source)
-    from tgcloud.deployment import local_source
-    if release is not None:
-        raise ValueError("新项目在线发布源尚未配置，请使用完整本地源码")
-    if (source / "installation.json").is_file():
-        origin = verify(source)["origin"]
-    else:
-        origin = {"kind": "local-source", "project": local_source.PROJECT_ID,
-                  "source_sha256": local_source.digest(local_source.content(source))}
-    metadata = {"schema": 1, "owner": "tgcloud.cli", "version": version, "origin": origin,
-                "files": {name: hashlib.sha256(body).hexdigest() for name, body in content.items()}}
-    host_cli = packaged_host_cli(source)
-    optional = {}
-    if host_cli is not None:
-        _, body = host_cli
-        metadata["host_cli_sha256"] = hashlib.sha256(body).hexdigest()
-        optional[HOST_CLI] = body
-    manifest = (json.dumps(metadata, sort_keys=True, ensure_ascii=True) + "\n").encode()
-    key = hashlib.sha256(manifest).hexdigest()
-    check_destination(root=root, command=command)
-    root.mkdir(mode=0o700, exist_ok=True)
-    with publication_lock(root):
-        target_root = root / "runtime"
-        target_root.mkdir(mode=0o700, exist_ok=True)
-        # A power loss before the command switch can leave a complete, unused
-        # immutable bundle. Reuse only after full validation.
-        check_destination(root=root, command=command)
-        bundle = target_root / key
-        if not bundle.exists():
-            with tempfile.TemporaryDirectory(prefix=".candidate-", dir=root) as private:
-                candidate = Path(private) / "bundle"
-                candidate.mkdir(mode=0o700)
-                for name, body in {**content, **optional, "installation.json": manifest}.items():
-                    path = candidate / name
-                    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    with path.open("xb") as writer:
-                        path.chmod(0o700 if name == HOST_CLI else 0o600)
-                        writer.write(body)
-                        writer.flush()
-                        os.fsync(writer.fileno())
-                verify(candidate)
-                candidate.rename(bundle)
-        if verify(bundle) != metadata:
-            raise ValueError("本地维护候选清单不一致")
-        if optional and verified_host_cli(bundle, metadata["host_cli_sha256"]) is None:
-            with tempfile.TemporaryDirectory(prefix=".host-cli-", dir=root) as private:
-                candidate = Path(private) / HOST_CLI
-                candidate.write_bytes(optional[HOST_CLI])
-                candidate.chmod(0o700)
-                candidate.replace(bundle / HOST_CLI)
-        if target_version is not None and probe_bundle(bundle, metadata, target_version)["state"] != "ok":
-            raise RuntimeError("管理工具版本或命令核验未通过；未开始升级 Bot")
-        command.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        descriptor, name = tempfile.mkstemp(prefix=".tgcloud-", dir=command.parent)
-        temporary = Path(name)
-        try:
-            with os.fdopen(descriptor, "wb") as writer:
-                os.fchmod(writer.fileno(), 0o700) if hasattr(os, "fchmod") else temporary.chmod(0o700)
-                writer.write(launcher(bundle).encode())
-                writer.flush()
-                os.fsync(writer.fileno())
-            temporary.replace(command)
-        finally:
-            temporary.unlink(missing_ok=True)
-    return metadata
 
 
 def remove(*, root: Path = ROOT, command: Path = COMMAND) -> bool:

@@ -65,7 +65,7 @@ def folder_name(title: str, chat: int, suffix: str = "") -> str:
 
 
 def media_directory(
-    config: dict, *, kind="", mime="", extension="", base=None
+    config: dict, *, kind: str = "", mime: str = "", extension: str = "", base: str | None = None
 ) -> str | None:
     if config.get("directory_mode", "legacy") != "source_type":
         return None

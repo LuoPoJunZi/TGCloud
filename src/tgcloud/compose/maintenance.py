@@ -2,41 +2,38 @@
 from __future__ import annotations
 
 import json
-import math
 import os
-import re
 import secrets
 import shutil
 import subprocess  # nosec B404
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli.management import choose
-from tgcloud.cli.presentation import numbered_menu
 from tgcloud.compose import runtime
-from tgcloud.compose.https import owned_file
+from tgcloud.compose.fs import (
+    owned_file,
+    scheduler_state,
+    validate_resources,
+)
 from tgcloud.deployment.host import edition_lock
 from tgcloud.deployment.lifecycle import backup
+from tgcloud.deployment.ops.diagnostics import (
+    inspect_container_logs,
+    log_rotation_lines,
+)
+from tgcloud.deployment.ops.readiness import (
+    admission_lines,
+    transfer_lines,
+    waiting_lines,
+)
+from tgcloud.deployment.ui import choose
+from tgcloud.deployment.ui.presentation import numbered_menu
 from tgcloud.persistence import bundle
 
 
-def validate_resources(config):
-    memory = config.get("TGCLOUD_BOT_MEMORY_LIMIT", "0")
-    if not re.fullmatch(r"0|[1-9][0-9]{0,7}[mMgG]", memory):
-        raise ValueError("内存限制使用 0 或正整数加 M/G；0 表示不限制")
-    if memory != "0":
-        amount = int(memory[:-1]) * (1024 if memory[-1].lower() == "g" else 1)
-        if amount < int(config.get("MEMORY_HARD_MIN_MB", "512")) + 256:
-            raise ValueError("容器内存上限至少高于下载保护门槛 256MiB；请勿降低保护来迁就过小限制")
-    pids = config.get("TGCLOUD_BOT_PIDS_LIMIT", "256")
-    if not re.fullmatch(r"[1-9][0-9]{1,4}", pids) or not 32 <= int(pids) <= 65536:
-        raise ValueError("Bot 进程数限制须为 32～65536")
-    cpu = float(config.get("TGCLOUD_BOT_CPUS", "0"))
-    if not math.isfinite(cpu) or not 0 <= cpu <= 1024:
-        raise ValueError("CPU 配额须为 0～1024 的有限数字；0 表示不限制")
-
-
-def verify_resource_limits(manager, config):
+def verify_resource_limits(manager: Any, config: dict[str, str]) -> None:
     """Read only three non-secret Docker fields; do not inspect Config.Env."""
     output = manager.checked_run("docker inspect --format "
         + "'{{json .HostConfig.Memory}} {{json .HostConfig.NanoCpus}} {{json .HostConfig.PidsLimit}}' "
@@ -52,7 +49,7 @@ def verify_resource_limits(manager, config):
         raise ValueError("容器实际限额未与配置对应；保留旧配置备份，请核对，不标记已生效") from None
 
 
-def replace_private(path: Path, content: bytes, *, expected: bytes):
+def replace_private(path: Path, content: bytes, *, expected: bytes) -> None:
     if owned_file(path, private=True) != expected:
         raise ValueError("确认后私有配置发生变化；不会覆盖")
     staged = path.with_name("." + path.name + "-" + secrets.token_hex(16))
@@ -65,13 +62,7 @@ def replace_private(path: Path, content: bytes, *, expected: bytes):
         staged.unlink(missing_ok=True)
 
 
-def _log_resource_diagnostics(log, raw_output: str) -> None:
-    from tgcloud.deployment.ops.readiness import (
-        admission_lines,
-        transfer_lines,
-        waiting_lines,
-    )
-
+def _log_resource_diagnostics(log: Callable[[str], None], raw_output: str) -> None:
     try:
         value = json.loads(raw_output)
     except (ValueError, TypeError):
@@ -86,12 +77,8 @@ def _log_resource_diagnostics(log, raw_output: str) -> None:
         log(label + "：" + (f"{amount / 1024**3:.2f} GB" if type(amount) is int and 0 <= amount <= 2**60 else "未核实"))
 
 
-def resources(manager, instance):
+def resources(manager: Any, instance: Any) -> bool:
     manager.heading("资源安全配置", instance)
-    from tgcloud.deployment.ops.diagnostics import (
-        inspect_container_logs,
-        log_rotation_lines,
-    )
     manager.log("\n".join(log_rotation_lines(inspect_container_logs(instance, manager.session))))
     manager.log("内存保护会参考容器 cgroup；暂存预算不限制网关全部缓存。")
     manager.log(numbered_menu(((1, "查看放行条件"), (2, "设置资源限额"), (3, "检查容器端口"), (0, "返回上级"))))
@@ -130,7 +117,6 @@ def resources(manager, instance):
             return False
         with edition_lock(Path("/opt/tgcloud-cli-locks") / (manager.product.key + ".lock")), runtime.operation_lock(manager.root):
             manager.recheck(instance)
-            from tgcloud.compose.lifecycle import scheduler_state
             paused, active = scheduler_state(manager.root)
             if active or instance.running and not paused:
                 raise ValueError("先暂停新任务并等待活动任务结束；不修改配置或重建 Bot")
@@ -150,7 +136,7 @@ def resources(manager, instance):
     return True
 
 
-def encrypt_archive(source: Path, destination: Path, password: str):
+def encrypt_archive(source: Path, destination: Path, password: str) -> None:
     """Optional authenticated GnuPG backup; no passphrase in argv/env/logs."""
     gpg, gpgconf = shutil.which("gpg"), shutil.which("gpgconf")
     if not gpg or not gpgconf:
@@ -194,7 +180,7 @@ def encrypt_archive(source: Path, destination: Path, password: str):
                            stderr=subprocess.DEVNULL, timeout=15, check=False)  # nosec B603
 
 
-def backups(manager, instance):
+def backups(manager: Any, instance: Any) -> bool:
     manager.heading("数据备份管理", instance)
     manager.log(numbered_menu(((1, "创建实例备份"), (2, "隔离恢复预检"), (3, "加密现有备份"), (4, "备份共享代理"), (0, "返回上级"))))
     action = choose(manager.ui, "选择操作", ("0", "1", "2", "3", "4"), "0")

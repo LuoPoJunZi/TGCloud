@@ -7,12 +7,13 @@ import uuid
 from collections.abc import Callable
 
 from tgcloud.config import Settings
+from tgcloud.domain.errors import redact_text
 from tgcloud.storage.policies import policy_for
 from tgcloud.storage.rclone import MoveUncertainError, RcloneClient
 
 
 class DestinationVerificationError(RuntimeError):
-    def __init__(self, stage: str, message: str):
+    def __init__(self, stage: str, message: str) -> None:
         super().__init__(message)
         self.stage = stage
 
@@ -103,7 +104,6 @@ async def verify_destination(
                 try:
                     await rclone.remove(remote_path)
                 except Exception as exc:  # noqa: BLE001 - best-effort cleanup
-                    from tgcloud.domain.errors import redact_text
                     print(
                         f"TGCLOUD_CLEANUP_WARNING={remote_path}: {redact_text(str(exc), settings)}",
                         file=sys.stderr,
@@ -120,7 +120,6 @@ async def async_main(settings: Settings | None = None) -> int:
 
 
 def main() -> int:
-    from tgcloud.domain.errors import redact_text
     settings = None
     try:
         settings = Settings.from_env()

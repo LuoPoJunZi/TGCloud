@@ -4,7 +4,50 @@ from __future__ import annotations
 import os
 import stat
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+
+MAX_FILE = 2 * 1024**2
+
+
+def regular_bytes(
+    path: Path, *, limit: int = MAX_FILE, verified_parents: set[Path] | None = None
+) -> bytes:
+    path = path.absolute()
+    if path.resolve() != path or path.is_symlink():
+        raise ValueError("源码或清单路径经过链接")
+    checked_parents: list[Path] = []
+    for parent in path.parents:
+        if verified_parents is not None and parent in verified_parents:
+            break
+        if parent.is_symlink():
+            raise ValueError("源码或清单路径经过链接")
+        checked_parents.append(parent)
+    if verified_parents is not None:
+        verified_parents.update(checked_parents)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
+        raise ValueError("源码或清单不是有界的普通独立文件")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    try:
+        opened = os.fstat(descriptor)
+
+        def identity(value):
+            # Windows stat/fstat expose different legacy ctime semantics; birthtime
+            # identifies creation there. Linux keeps ctime to detect metadata races.
+            changed = getattr(value, "st_birthtime_ns", value.st_ctime_ns) if os.name == "nt" else value.st_ctime_ns
+            return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, changed
+
+        if identity(opened) != identity(before):
+            raise ValueError("读取期间文件发生变化")
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            body = stream.read(limit + 1)
+        if (len(body) > limit or identity(os.fstat(descriptor)) != identity(opened)
+                or identity(path.lstat()) != identity(opened) or path.resolve() != path):
+            raise ValueError("读取期间文件发生变化")
+        return body
+    finally:
+        os.close(descriptor)
 
 
 def ensure_canonical_path(
@@ -14,12 +57,19 @@ def ensure_canonical_path(
     parent_error: str | None = None,
     require_regular_or_dir: bool = False,
     type_error: str = "受管文件类型不安全。",
+    verified_parents: set[Path] | None = None,
 ) -> None:
     if not path.is_absolute() or path.resolve() != path or path.is_symlink():
         raise ValueError(link_error)
+    checked_parents: list[Path] = []
     for parent in path.parents:
+        if verified_parents is not None and parent in verified_parents:
+            break
         if parent.is_symlink():
             raise ValueError(parent_error or link_error)
+        checked_parents.append(parent)
+    if verified_parents is not None:
+        verified_parents.update(checked_parents)
     if require_regular_or_dir and path.exists() and not (path.is_file() or path.is_dir()):
         raise ValueError(type_error)
 
@@ -68,7 +118,7 @@ def atomic_write_bytes(
     *,
     mode: int = 0o600,
     gid: int | None = None,
-    chown=None,
+    chown: Callable[[Path], None] | None = None,
     create_parent_mode: int = 0o700,
     prefix: str = ".tgcloud-",
     fsync_dir: bool = True,

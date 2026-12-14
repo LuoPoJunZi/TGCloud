@@ -48,3 +48,26 @@ def private_sqlite(path: Path, *, create: bool = False) -> None:
         private_file(path.with_name(path.name + suffix))
     if create:
         private_file(path, create=True)
+
+
+def safe_private_path(path: Path, *, private: bool = False) -> None:
+    """Validate that a managed persistence path resolves without symlinks and has safe ownership."""
+    if not path.is_absolute() or path.resolve() != path or path.is_symlink():
+        raise ValueError("本地管理路径经过链接或不是绝对路径")
+    for parent in path.parents:
+        if parent.is_symlink():
+            raise ValueError("本地管理路径经过链接")
+    if os.name != "posix":
+        return
+    uid = os.getuid()
+    for item in (path, *path.parents):
+        if not item.exists():
+            continue
+        info = item.stat()
+        sticky = item != path and stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)
+        if info.st_uid not in (0, uid) or (info.st_mode & 0o022 and not sticky):
+            raise ValueError("本地管理路径的所有者/写入权限不安全")
+    if private and path.exists():
+        info = path.stat()
+        if info.st_uid != uid or info.st_mode & 0o077:
+            raise ValueError("本地管理目录必须为私有目录")

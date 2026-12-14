@@ -4,6 +4,7 @@ import re
 import unicodedata
 from itertools import islice
 from pathlib import Path
+from typing import Any
 
 # Local, bounded heuristics, not a dictionary/model or a public-suffix download.
 _TLDS = frozenset({
@@ -141,7 +142,7 @@ _AFFIX_SEPARATORS = " _-—|·"
 _AFFIX_BRACKETS = {"[": "]", "【": "】", "(": ")", "（": "）"}
 
 
-def clean_promotional_affixes(name: str, *, filename=True) -> str:
+def clean_promotional_affixes(name: str, *, filename: bool = True) -> str:
     """Remove only evidenced edge contacts; never guess where a title ends."""
     if not isinstance(name, str):
         return ""
@@ -211,7 +212,7 @@ def _title_path_separators(title: str) -> str:
     return re.sub(r"[/\\]", "_", title).strip("_ ")
 
 
-def explain_media_name(name: str, caption: str, fallback: str, entities=(), *, media_extension: str = "") -> dict[str, str]:
+def explain_media_name(name: str, caption: str, fallback: str, entities: Any = (), *, media_extension: str = "") -> dict[str, str]:
     """Use a visible caption for machine-generated or polluted visual-media names.
 
     Do not infer content, follow URLs, or rename an already descriptive filename.
@@ -253,22 +254,22 @@ def explain_media_name(name: str, caption: str, fallback: str, entities=(), *, m
     return result(original, "original" if name else "fallback", "safe_fallback")
 
 
-def media_file_name(name: str, caption: str, fallback: str, entities=(), *, media_extension: str = "") -> str:
+def media_file_name(name: str, caption: str, fallback: str, entities: Any = (), *, media_extension: str = "") -> str:
     """Stable filename API; explanations use exactly the same selection path."""
     return explain_media_name(name, caption, fallback, entities, media_extension=media_extension)["file_name"]
 
 
-def video_file_name(name: str, caption: str, fallback: str, entities=(), *, media_extension: str = "") -> str:
+def video_file_name(name: str, caption: str, fallback: str, entities: Any = (), *, media_extension: str = "") -> str:
     """Preserve the existing video API while sharing safe caption naming with photos."""
     return media_file_name(name, caption, fallback, entities, media_extension=media_extension)
 
 
-def caption_title(caption: str, entities=()) -> str:
+def caption_title(caption: str, entities: Any = ()) -> str:
     """Prefer substantive visible descriptions, including Telegram block quotes."""
     return caption_candidate(caption, entities)[0]
 
 
-def caption_candidate(caption: str, entities=()) -> tuple[str, int]:
+def caption_candidate(caption: str, entities: Any = ()) -> tuple[str, int]:
     """Shared selection score for one caption and safely associated album text."""
     if not isinstance(caption, str):
         return "", -1

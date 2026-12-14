@@ -10,10 +10,14 @@ import shlex
 import struct
 import subprocess  # nosec B404
 import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-ALIASES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+from tgcloud.deployment import configuration, host_cli
+from tgcloud.deployment.host import LocalSession, SafeLog
+from tgcloud.deployment.profiles import ALIASES
+
 FORBIDDEN_ENV = (
     "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
     "DOCKER_DEFAULT_PLATFORM", "BUILDX_BUILDER", "BUILDKIT_HOST", "COMPOSE_BAKE",
@@ -41,7 +45,7 @@ class NativeHost:
     def docker_platform(self) -> str:
         return "linux/" + self.architecture
 
-    def describe(self, log) -> None:
+    def describe(self, log: Callable[[str], None]) -> None:
         label = self.architecture.upper()
         log("TGCloud 环境检测")
         log("操作系统：" + self.name)
@@ -95,7 +99,7 @@ def require_payload(source: Path) -> None:
             raise ValueError("目标稳定 Release 尚未包含 ARM64 原生部署检查；请等待兼容版本，不安装 main/预发布业务代码")
 
 
-def check_docker(session, *, allow_missing: bool = False) -> dict | None:
+def check_docker(session: LocalSession, *, allow_missing: bool = False) -> dict[str, str] | None:
     check_environment()
     expected = normalize_architecture(platform.machine())
     code, _ = session.run("command -v docker >/dev/null 2>&1", timeout=10)
@@ -126,10 +130,8 @@ def check_docker(session, *, allow_missing: bool = False) -> dict | None:
     return {"architecture": actual, "platform": "linux/" + actual, "version": info.get("version", "")}
 
 
-def check_standalone_docker(session, *, allow_missing: bool = False) -> dict | None:
+def check_standalone_docker(session: LocalSession, *, allow_missing: bool = False) -> dict[str, str] | None:
     """Use the installed helper during standalone planning, never a candidate executable."""
-    from tgcloud.cli import host_cli
-
     check_environment()
     args = ("preflight", "--allow-missing") if allow_missing else ("preflight",)
     try:
@@ -160,7 +162,7 @@ def _reference(value: str) -> str:
     return shlex.quote(value)
 
 
-def check_image(session, reference: str) -> None:
+def check_image(session: LocalSession, reference: str) -> None:
     template = '{"os":{{json .Os}},"arch":{{json .Architecture}}}'
     code, output = session.run("docker image inspect --format " + shlex.quote(template) + " " + _reference(reference), timeout=20)
     try:
@@ -172,7 +174,7 @@ def check_image(session, reference: str) -> None:
         raise ValueError("镜像缺失或不是宿主原生平台；未允许 QEMU/异架构容器启动") from None
 
 
-def ensure_image(session, reference: str) -> None:
+def ensure_image(session: LocalSession, reference: str) -> None:
     """After confirmation only: select the native child of an immutable index."""
     _reference(reference)
     try:
@@ -187,7 +189,7 @@ def ensure_image(session, reference: str) -> None:
     check_image(session, reference)
 
 
-def check_container(session, name: str, *, require_running: bool = False) -> None:
+def check_container(session: LocalSession, name: str, *, require_running: bool = False) -> None:
     template = ('{"image":{{json .Image}},"running":{{json .State.Running}},'
                 '"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}}')
     code, output = session.run("docker container inspect --format " + shlex.quote(template) + " " + _reference(name), timeout=20)
@@ -201,13 +203,12 @@ def check_container(session, name: str, *, require_running: bool = False) -> Non
     check_image(session, info["image"])
 
 
-def prepare_images(session, compose: Path, services: list[str], *, standalone: bool = False) -> None:
+def prepare_images(session: LocalSession, compose: Path, services: list[str], *, standalone: bool = False) -> None:
     """Pull native candidates before stopping any old Bot or touching its data."""
     check_docker(session)
-    from tgcloud.deployment.configuration import parse_config
     # Compose can also consume these overrides from the project's .env, not
     # only its parent process. Never source the file or echo its contents.
-    values = parse_config((compose.parent / ".env").read_bytes())
+    values = configuration.parse_config((compose.parent / ".env").read_bytes())
     if any(values.get(key) for key in FORBIDDEN_ENV):
         raise ValueError("候选 .env 包含 Docker/Compose 平台或构建器覆盖；未替换现有实例")
     code, output = session.run("docker compose -f " + shlex.quote(str(compose)) + " config --format json", timeout=30)
@@ -227,7 +228,6 @@ def prepare_images(session, compose: Path, services: list[str], *, standalone: b
     references = [*base, *images]
     for image in references:
         _reference(image)
-    from tgcloud.cli import host_cli
     use_go = standalone and host_cli.supports("prepare-image")
     for image in references:
         if use_go and re.search(r"@sha256:[a-f0-9]{64}\Z", image):
@@ -239,10 +239,8 @@ def prepare_images(session, compose: Path, services: list[str], *, standalone: b
         ensure_image(session, image)
 
 
-def build_candidate(session, stage: Path, tag: str, host: NativeHost) -> None:
+def build_candidate(session: LocalSession, stage: Path, tag: str, host: NativeHost) -> None:
     """Build and validate the standalone release before starting the upgrade transaction."""
-    from tgcloud.cli import host_cli
-
     _reference(tag)
     stage = stage.absolute()
     if host_cli.supports("build-candidate"):
@@ -269,14 +267,10 @@ def build_candidate(session, stage: Path, tag: str, host: NativeHost) -> None:
 def _install_resource_helper_unsupported(action: str) -> bool:
     if action not in {"check-install-resources", "check-install-host"}:
         return False
-    from tgcloud.cli import host_cli
-
     return not host_cli.supports_capability(host_cli.INSTALL_RESOURCE_CAPABILITY, command=action)
 
 
 def dispatch_standalone_command(command: str, *arguments: str, inherit_output: bool = False) -> int:
-    from tgcloud.cli import host_cli
-
     if host_cli.supports(command):
         result = host_cli.invoke(command, *arguments, inherit_output=inherit_output)
         if result is not None:
@@ -289,16 +283,39 @@ def dispatch_standalone_command(command: str, *arguments: str, inherit_output: b
     return 3
 
 
-def main(argv=None) -> int:
+_ACTION_ERROR_MESSAGES = {
+    "deploy-bot": "正式 Bot 部署执行异常；请核对上方日志和本机 Docker。",
+    "accept-bot": "Bot 验收执行异常；请核对上方日志和本机 Docker。",
+    "report-install": "安装已通过验收，但无法生成部署摘要。",
+    "start-gateway": "CloudDrive2 容器或网络操作异常，请核对本机 Docker。",
+    "cleanup-install": "安装暂存资源清理执行异常。",
+    "prepare-dependencies": "宿主依赖准备执行异常，请核对上方 APT 与 Docker 日志。",
+    "check-install-resources": "安装前资源检查执行异常，请核对内存和安装目录的磁盘信息。",
+    "check-install-host": "宿主复核执行异常，请检查 Docker 状态、端口和磁盘。",
+    "install-layout": "持久化目录或安装配置操作异常，请检查磁盘、路径和权限。",
+    "fresh-install": "新装暂存或发布操作异常，请检查磁盘、路径和权限。",
+    "stage-upgrade": "升级部署包暂存异常，请检查磁盘、路径和权限。",
+    "prepare-install-config": "部署配置或镜像预检执行异常，请核对上方日志。",
+    "preflight-candidate": "部署配置或镜像预检执行异常，请核对上方日志。",
+    "check-install-compose": "部署配置或镜像预检执行异常，请核对上方日志。",
+}
+
+
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="仅核对 Linux AMD64/ARM64 原生部署；不配置 QEMU")
-    parser.add_argument("action", choices=("host", "docker", "image", "container", "prepare", "build-candidate",
-                                           "backup-config", "snapshot-database", "commit-upgrade-backup",
-                                           "quiesce-upgrade", "resume-upgrade", "apply-upgrade", "rollback-upgrade",
-                                           "deploy-bot", "accept-bot", "report-install", "start-gateway",
-                                           "repair-gateway-network", "restore-gateway-network", "cleanup-install",
-                                           "check-install-resources", "prepare-dependencies", "check-install-host", "install-layout",
-                                           "fresh-install", "stage-upgrade", "prepare-install-config",
-                                           "preflight-candidate", "check-install-compose"))
+    parser.add_argument(
+        "action",
+        choices=(
+            "host", "docker", "image", "container", "prepare", "build-candidate",
+            "backup-config", "snapshot-database", "commit-upgrade-backup",
+            "quiesce-upgrade", "resume-upgrade", "apply-upgrade", "rollback-upgrade",
+            "deploy-bot", "accept-bot", "report-install", "start-gateway",
+            "repair-gateway-network", "restore-gateway-network", "cleanup-install",
+            "check-install-resources", "prepare-dependencies", "check-install-host", "install-layout",
+            "fresh-install", "stage-upgrade", "prepare-install-config",
+            "preflight-candidate", "check-install-compose",
+        ),
+    )
     parser.add_argument("reference", nargs="?")
     parser.add_argument("--allow-missing", action="store_true")
     parser.add_argument("--service", action="append", default=[])
@@ -316,7 +333,107 @@ def main(argv=None) -> int:
     parser.add_argument("--check-gateway", action="store_true")
     parser.add_argument("--config-partial", default="")
     parser.add_argument("--database-partial", default="")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _dispatch_action(args: argparse.Namespace, session: LocalSession) -> int:
+    action, ref = args.action, args.reference
+    if action == "docker":
+        check_docker(session, allow_missing=args.allow_missing)
+        return 0
+    if action == "prepare-dependencies" and ref in {"install", "upgrade"}:
+        return dispatch_standalone_command(action, ref, inherit_output=True)
+    if not ref:
+        raise ValueError("缺少受管镜像、容器或候选服务参数")
+    if action == "image":
+        check_image(session, ref)
+        return 0
+    if action == "container":
+        check_container(session, ref, require_running=True)
+        return 0
+    if action == "prepare" and args.service:
+        prepare_images(session, Path(ref), args.service, standalone=args.standalone)
+        return 0
+    if action == "build-candidate" and args.candidate_tag:
+        build_candidate(session, Path(ref), args.candidate_tag, detect_host())
+        return 0
+    return _dispatch_standalone_action(args, action, ref)
+
+
+def _dispatch_standalone_action(args: argparse.Namespace, action: str, ref: str) -> int:
+    if action == "backup-config" and args.backup_path:
+        return dispatch_standalone_command(action, ref, args.backup_path)
+    if (
+        action == "snapshot-database"
+        and args.backup_path
+        and args.candidate_tag
+        and args.snapshot_name
+    ):
+        return dispatch_standalone_command(action, ref, args.candidate_tag, args.snapshot_name, args.backup_path)
+    if action == "commit-upgrade-backup" and args.backup_path:
+        return dispatch_standalone_command(action, ref, args.backup_path, inherit_output=True)
+    if action in {"quiesce-upgrade", "resume-upgrade", "repair-gateway-network", "restore-gateway-network"} and args.stage_path:
+        return dispatch_standalone_command(action, ref, args.stage_path, inherit_output=True)
+    if action == "apply-upgrade" and args.stage_path:
+        return dispatch_standalone_command(action, ref, args.stage_path, args.apply_config)
+    if action == "rollback-upgrade" and args.backup_path:
+        return dispatch_standalone_command(
+            action, ref, args.backup_path, args.restore_db, args.old_image_id, args.old_image_tag
+        )
+    if action in {"deploy-bot", "report-install", "start-gateway", "check-install-resources"}:
+        if _install_resource_helper_unsupported(action):
+            return 3
+        return dispatch_standalone_command(action, ref, inherit_output=True)
+    if action == "accept-bot":
+        gateway = ("--check-gateway",) if args.check_gateway else ()
+        return dispatch_standalone_command(action, ref, *gateway, inherit_output=True)
+    if action == "cleanup-install":
+        return dispatch_standalone_command(
+            action, ref, args.stage_path or "", args.candidate_tag or "",
+            args.config_partial, args.database_partial, args.snapshot_name or "",
+            args.restore_db, inherit_output=True,
+        )
+    if action == "check-install-host" and args.config_path:
+        if _install_resource_helper_unsupported(action):
+            return 3
+        return dispatch_standalone_command(action, ref, args.config_path, inherit_output=True)
+    if action in {"preflight-candidate", "check-install-compose"}:
+        return dispatch_standalone_command(action, ref, inherit_output=True)
+    if action == "prepare-install-config" and args.config_path:
+        return dispatch_standalone_command(action, ref, args.config_path, inherit_output=True)
+    if action == "stage-upgrade" and args.source_path:
+        return dispatch_standalone_command(action, ref, args.source_path, inherit_output=True)
+    if action == "fresh-install":
+        if args.source_path and args.config_path:
+            return dispatch_standalone_command(action, "stage", ref, args.source_path, args.config_path, inherit_output=True)
+        if args.stage_path:
+            return dispatch_standalone_command(action, "publish", ref, args.stage_path, inherit_output=True)
+        raise ValueError("缺少新装部署包、候选目录或配置路径")
+    if action == "install-layout":
+        if args.config_path:
+            if not args.stage_path:
+                raise ValueError("缺少候选配置暂存目录")
+            arguments = ("prepare", ref, args.stage_path, args.config_path)
+        else:
+            arguments = ("finalize", ref, *((args.stage_path,) if args.stage_path else ()))
+        return dispatch_standalone_command(action, *arguments, inherit_output=True)
+    raise ValueError("缺少受管镜像、容器或候选服务参数")
+
+
+def _runtime_error_message(
+    action: str, upgrade_backup: bool, upgrade_program: bool, gateway_network: bool
+) -> str:
+    if gateway_network:
+        return _ACTION_ERROR_MESSAGES["start-gateway"]
+    if action in _ACTION_ERROR_MESSAGES:
+        return _ACTION_ERROR_MESSAGES[action]
+    if upgrade_backup or upgrade_program:
+        return "升级执行异常；请核对磁盘、目录权限和本机 Docker。"
+    return "原生架构检查失败；请核对 64 位用户态、本机 Docker 平台和原生镜像。"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
     upgrade_backup = args.action in {"backup-config", "snapshot-database", "commit-upgrade-backup"}
     upgrade_program = args.action in {"apply-upgrade", "rollback-upgrade", "quiesce-upgrade", "resume-upgrade"}
     gateway_network = args.action in {"repair-gateway-network", "restore-gateway-network"}
@@ -326,113 +443,17 @@ def main(argv=None) -> int:
         if args.action == "host":
             print(host.docker_platform)
             return 0
-        from tgcloud.deployment.host import LocalSession, SafeLog
-        session = LocalSession(SafeLog())
-        if args.action == "docker":
-            check_docker(session, allow_missing=args.allow_missing)
-        elif args.reference and args.action == "image":
-            check_image(session, args.reference)
-        elif args.reference and args.action == "container":
-            check_container(session, args.reference, require_running=True)
-        elif args.reference and args.action == "prepare" and args.service:
-            prepare_images(session, Path(args.reference), args.service, standalone=args.standalone)
-        elif args.reference and args.action == "build-candidate" and args.candidate_tag:
-            build_candidate(session, Path(args.reference), args.candidate_tag, host)
-        elif args.reference and args.backup_path and args.action == "backup-config":
-            return dispatch_standalone_command(args.action, args.reference, args.backup_path)
-        elif (args.reference and args.backup_path and args.action == "snapshot-database"
-              and args.candidate_tag and args.snapshot_name):
-            return dispatch_standalone_command(args.action, args.reference, args.candidate_tag,
-                                              args.snapshot_name, args.backup_path)
-        elif args.reference and args.backup_path and args.action == "commit-upgrade-backup":
-            return dispatch_standalone_command(args.action, args.reference, args.backup_path, inherit_output=True)
-        elif args.reference and args.stage_path and args.action in {"quiesce-upgrade", "resume-upgrade"}:
-            return dispatch_standalone_command(args.action, args.reference, args.stage_path, inherit_output=True)
-        elif args.reference and args.stage_path and args.action == "apply-upgrade":
-            return dispatch_standalone_command(args.action, args.reference, args.stage_path, args.apply_config)
-        elif args.reference and args.backup_path and args.action == "rollback-upgrade":
-            return dispatch_standalone_command(args.action, args.reference, args.backup_path,
-                                              args.restore_db, args.old_image_id, args.old_image_tag)
-        elif args.reference and args.action in {"deploy-bot", "report-install", "start-gateway", "check-install-resources"}:
-            if _install_resource_helper_unsupported(args.action):
-                return 3
-            return dispatch_standalone_command(args.action, args.reference, inherit_output=True)
-        elif args.reference and args.stage_path and gateway_network:
-            return dispatch_standalone_command(args.action, args.reference, args.stage_path, inherit_output=True)
-        elif args.reference and args.action == "accept-bot":
-            gateway = ("--check-gateway",) if args.check_gateway else ()
-            return dispatch_standalone_command(args.action, args.reference, *gateway, inherit_output=True)
-        elif args.reference and args.action == "cleanup-install":
-            return dispatch_standalone_command(args.action, args.reference, args.stage_path or "", args.candidate_tag or "",
-                                              args.config_partial, args.database_partial, args.snapshot_name or "",
-                                              args.restore_db, inherit_output=True)
-        elif args.action == "prepare-dependencies" and args.reference in {"install", "upgrade"}:
-            return dispatch_standalone_command(args.action, args.reference, inherit_output=True)
-        elif args.reference and args.config_path and args.action == "check-install-host":
-            if _install_resource_helper_unsupported(args.action):
-                return 3
-            return dispatch_standalone_command(args.action, args.reference, args.config_path, inherit_output=True)
-        elif args.reference and args.action in {"preflight-candidate", "check-install-compose"}:
-            return dispatch_standalone_command(args.action, args.reference, inherit_output=True)
-        elif args.reference and args.config_path and args.action == "prepare-install-config":
-            return dispatch_standalone_command(args.action, args.reference, args.config_path, inherit_output=True)
-        elif args.reference and args.source_path and args.action == "stage-upgrade":
-            return dispatch_standalone_command(args.action, args.reference, args.source_path, inherit_output=True)
-        elif args.reference and args.action == "fresh-install":
-            if args.source_path and args.config_path:
-                return dispatch_standalone_command(args.action, "stage", args.reference, args.source_path,
-                                                   args.config_path, inherit_output=True)
-            if args.stage_path:
-                return dispatch_standalone_command(args.action, "publish", args.reference, args.stage_path, inherit_output=True)
-            raise ValueError("缺少新装部署包、候选目录或配置路径")
-        elif args.reference and args.action == "install-layout":
-            if args.config_path:
-                if not args.stage_path:
-                    raise ValueError("缺少候选配置暂存目录")
-                arguments = ("prepare", args.reference, args.stage_path, args.config_path)
-            else:
-                arguments = ("finalize", args.reference, *((args.stage_path,) if args.stage_path else ()))
-            return dispatch_standalone_command(args.action, *arguments, inherit_output=True)
-        else:
-            raise ValueError("缺少受管镜像、容器或候选服务参数")
-        return 0
+        return _dispatch_action(args, LocalSession(SafeLog()))
     except ValueError as exc:
-        label = ("升级备份失败" if upgrade_backup else "升级程序操作失败" if upgrade_program else
-                 "原生架构检查失败")
+        label = (
+            "升级备份失败" if upgrade_backup else "升级程序操作失败" if upgrade_program else "原生架构检查失败"
+        )
         print(label + "：" + str(exc), file=sys.stderr)
         return 1
     except (OSError, RuntimeError):
         # The execution boundary's errors can contain command output. Only the
         # validated, static errors above are suitable for a terminal message.
-        if args.action == "deploy-bot":
-            message = "正式 Bot 部署执行异常；请核对上方日志和本机 Docker。"
-        elif args.action == "accept-bot":
-            message = "Bot 验收执行异常；请核对上方日志和本机 Docker。"
-        elif args.action == "report-install":
-            message = "安装已通过验收，但无法生成部署摘要。"
-        elif args.action == "start-gateway" or gateway_network:
-            message = "CloudDrive2 容器或网络操作异常，请核对本机 Docker。"
-        elif args.action == "cleanup-install":
-            message = "安装暂存资源清理执行异常。"
-        elif args.action == "prepare-dependencies":
-            message = "宿主依赖准备执行异常，请核对上方 APT 与 Docker 日志。"
-        elif args.action == "check-install-resources":
-            message = "安装前资源检查执行异常，请核对内存和安装目录的磁盘信息。"
-        elif args.action == "check-install-host":
-            message = "宿主复核执行异常，请检查 Docker 状态、端口和磁盘。"
-        elif args.action == "install-layout":
-            message = "持久化目录或安装配置操作异常，请检查磁盘、路径和权限。"
-        elif args.action == "fresh-install":
-            message = "新装暂存或发布操作异常，请检查磁盘、路径和权限。"
-        elif args.action == "stage-upgrade":
-            message = "升级部署包暂存异常，请检查磁盘、路径和权限。"
-        elif args.action in {"prepare-install-config", "preflight-candidate", "check-install-compose"}:
-            message = "部署配置或镜像预检执行异常，请核对上方日志。"
-        elif upgrade_backup or upgrade_program:
-            message = "升级执行异常；请核对磁盘、目录权限和本机 Docker。"
-        else:
-            message = "原生架构检查失败；请核对 64 位用户态、本机 Docker 平台和原生镜像。"
-        print(message, file=sys.stderr)
+        print(_runtime_error_message(args.action, upgrade_backup, upgrade_program, gateway_network), file=sys.stderr)
         return 1
 
 

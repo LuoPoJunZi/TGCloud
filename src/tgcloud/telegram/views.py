@@ -6,6 +6,7 @@ from typing import Any
 
 from telethon import Button
 
+from tgcloud.domain.actors import current_user
 from tgcloud.domain.errors import (
     needs_review,
     safe_failure,
@@ -325,8 +326,6 @@ class TaskViews:
         return f"🟢 正常运行 · {destination}"
 
     def _format_status(self) -> str:
-        from tgcloud.domain.actors import current_user
-
         actor = current_user(self.settings.allowed_user_id)
         member = actor != self.settings.allowed_user_id
         if member:

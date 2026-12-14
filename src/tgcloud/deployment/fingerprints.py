@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import stat
 from pathlib import Path
 
 V2_PREFIX = "tgcloud-code-v2:sha256:"
@@ -12,14 +14,26 @@ def source_files(root: Path) -> tuple[Path, ...]:
     root = root.resolve()
     if not root.is_dir():
         raise ValueError("managed source directory missing")
-    paths = []
-    for path in root.rglob("*"):
-        if path.is_symlink() or not path.resolve().is_relative_to(root):
-            raise ValueError("managed source contains links")
-        if path.suffix == ".py":
-            if not path.is_file():
-                raise ValueError("managed source is not a regular file")
-            paths.append(path)
+    paths: list[Path] = []
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as entries:
+            for entry in entries:
+                entry_path = Path(entry.path)
+                if entry.is_symlink() or entry_path.is_symlink():
+                    raise ValueError("managed source contains links")
+                info = entry.stat(follow_symlinks=False)
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+                    raise ValueError("managed source contains links")
+                if stat.S_ISDIR(info.st_mode):
+                    if entry_path.suffix == ".py":
+                        raise ValueError("managed source is not a regular file")
+                    stack.append(entry_path)
+                elif entry_path.suffix == ".py":
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError("managed source is not a regular file")
+                    paths.append(entry_path)
     if not paths:
         raise ValueError("managed source is empty")
     return tuple(sorted(paths, key=lambda path: path.relative_to(root).as_posix()))

@@ -9,6 +9,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import IO, Any
 
 from tgcloud.deployment.versioning import literal_version
 
@@ -21,7 +22,7 @@ MAX_ARCHIVE = 100 * 1024 * 1024
 class ReleaseLookupError(RuntimeError):
     """Classified public lookup error; never include a remote response body."""
 
-    def __init__(self, message: str, *, status: int | None = None):
+    def __init__(self, message: str, *, status: int | None = None) -> None:
         super().__init__(message)
         self.status = status
 
@@ -35,12 +36,12 @@ def validate_public_url(url: str) -> None:
 
 
 class PublicRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, response, code, message, headers, new_url):
+    def redirect_request(self, request: Any, response: Any, code: int, message: str, headers: Any, new_url: str) -> Any:
         validate_public_url(new_url)
         return super().redirect_request(request, response, code, message, headers, new_url)
 
 
-def open_public(url: str, *, timeout: float):
+def open_public(url: str, *, timeout: float) -> IO[bytes]:
     validate_public_url(url)
     request = urllib.request.Request(url, headers={
         "Accept": "application/vnd.github+json", "User-Agent": "TGCloud-VPS-installer",

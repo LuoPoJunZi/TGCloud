@@ -5,9 +5,12 @@ import json
 import re
 import shlex
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli.presentation import numbered_menu, page_heading
 from tgcloud.deployment.host import edition_lock
+from tgcloud.deployment.ops import feature_settings
+from tgcloud.deployment.ui import choose
+from tgcloud.deployment.ui.presentation import numbered_menu, page_heading
 
 
 def numeric_id(value: str) -> str:
@@ -16,7 +19,7 @@ def numeric_id(value: str) -> str:
     return value
 
 
-def request(session, product, admin: int, **values) -> dict:
+def request(session: Any, product: Any, admin: int, **values: Any) -> dict[str, Any]:
     payload = json.dumps({"admin_id": admin, **values}, ensure_ascii=True)
     command = ("printf %s " + shlex.quote(payload) + " | docker exec -i "
                + shlex.quote(product.bot_container) + " python -B -m tgcloud.persistence.users")
@@ -45,10 +48,8 @@ def request(session, product, admin: int, **values) -> dict:
         raise ValueError("Bot 返回的家庭授权协议无法确认；不继续操作。") from None
 
 
-def manage(manager, instance) -> None:
+def manage(manager: Any, instance: Any) -> None:
     """No restart, dotenv writes, native account changes or task deletions."""
-    from tgcloud.cli.management import choose
-
     if not instance.running:
         raise ValueError("请先启动 Bot；不直接修改离线数据库。")
     admin = int(numeric_id(instance.config.get("ALLOWED_USER_ID", "")))
@@ -88,9 +89,8 @@ def manage(manager, instance) -> None:
         if member_id == admin:
             raise ValueError("不能通过家庭成员管理修改管理员。")
         if action.startswith("quota-"):
-            from tgcloud.deployment.ops.feature_settings import member_quota
             ui.private("操作对象", f"{name} · {member_id}")
-            member_quota(manager, instance, record, member_id, action=action.removeprefix("quota-"))
+            feature_settings.member_quota(manager, instance, record, member_id, action=action.removeprefix("quota-"))
             continue
         ui.private("操作对象", f"{name} · {member_id}")
         log("仅变更 Bot 授权；已接收任务继续处理，不删除任务或文件，不开通/撤销外部 WebDAV 账号。")

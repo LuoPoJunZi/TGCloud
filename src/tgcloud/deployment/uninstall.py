@@ -1,10 +1,11 @@
 """Module entry point for the host uninstall command."""
+from __future__ import annotations
 
 import signal
 
-from tgcloud.deployment.lifecycle.uninstall import main
-
 if __name__ == "__main__":
+    from tgcloud.deployment.lifecycle.uninstall import main
+
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt
 

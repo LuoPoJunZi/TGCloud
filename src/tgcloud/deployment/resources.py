@@ -7,7 +7,7 @@ import re
 import shlex
 from dataclasses import dataclass, replace
 
-from tgcloud.deployment.architecture import ALIASES
+from tgcloud.deployment.profiles import ALIASES
 
 GIB = 1024**3
 MINIMUM_INSTALL_MEMORY_MIB = 864

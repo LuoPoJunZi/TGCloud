@@ -15,8 +15,10 @@ import shutil
 import sqlite3
 import tarfile
 import tempfile
+from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path, PurePosixPath
+from typing import IO, Any
 
 from tgcloud.persistence.paths import (
     DATABASE_NAME,
@@ -30,7 +32,7 @@ MAX_FILES = 20000
 MIN_FREE = 256 * 1024**2
 
 
-def checksum(handle):
+def checksum(handle: IO[bytes]) -> str:
     value = hashlib.sha256()
     while chunk := handle.read(1024 * 1024):
         value.update(chunk)
@@ -139,7 +141,7 @@ def pack(snapshot: Path, archive: Path, edition: str, source_version: str) -> No
 
 
 @contextmanager
-def verified_snapshot(archive: Path, scratch: Path, edition: str, target_version: str):
+def verified_snapshot(archive: Path, scratch: Path, edition: str, target_version: str) -> Iterator[tuple[Path, dict[str, Any]]]:
     """Expose only a fully verified private copy; remove it even on interruption."""
     required(edition)
     target = version(target_version)

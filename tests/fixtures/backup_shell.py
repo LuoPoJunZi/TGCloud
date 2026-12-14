@@ -22,6 +22,9 @@ INSTALL_SCRIPT = (ROOT / "packaging/hooks/clouddrive2/remote_install.sh").read_t
 
 
 PREFIX = INSTALL_SCRIPT.split('[[ "$(id -u)" -eq 0 ]]', 1)[0]
+SPACE_POLICY = INSTALL_SCRIPT[
+    INSTALL_SCRIPT.index("install_disk_floor_gib() {"):INSTALL_SCRIPT.index("if native_check check-install-resources")
+]
 
 
 CANDIDATE_BUILD = 'native_check build-candidate "$RELEASE_STAGE" --candidate-tag "$CANDIDATE_TAG"'
@@ -30,7 +33,7 @@ UPGRADE_START = INSTALL_SCRIPT.index(
     INSTALL_SCRIPT.index(CANDIDATE_BUILD),
 )
 UPGRADE_END = INSTALL_SCRIPT.index('\nlog "提交已预检的程序和配置"', UPGRADE_START)
-UPGRADE = "ROLLBACK_ARMED=false" + INSTALL_SCRIPT[UPGRADE_START:UPGRADE_END]
+UPGRADE = SPACE_POLICY + "\nROLLBACK_ARMED=false" + INSTALL_SCRIPT[UPGRADE_START:UPGRADE_END]
 
 
 DIGEST = "tgcloud-local@sha256:" + "a" * 64

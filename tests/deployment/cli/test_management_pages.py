@@ -8,11 +8,13 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from tgcloud.cli import management
-from tgcloud.cli.presentation import page_heading, terminal_report
+from tgcloud.deployment import instances
 from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.instances import Instance
+from tgcloud.deployment.lifecycle import management as ops_management
 from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.deployment.proxy.state import ProxyReport
+from tgcloud.deployment.ui.presentation import page_heading, terminal_report
 
 
 class ManagementPagesTests(unittest.TestCase):
@@ -35,7 +37,7 @@ class ManagementPagesTests(unittest.TestCase):
                         patch.object(self.manager, "proxy", return_value=self.proxy),
                         patch.object(self.manager, "discover", return_value=self.instance),
                         patch.object(self.manager, "recheck", side_effect=lambda value: value),
-                        patch.object(management, "edition_lock", side_effect=lambda _: nullcontext())):
+                        patch.object(ops_management, "edition_lock", side_effect=lambda _: nullcontext())):
             context.__enter__()
             self.addCleanup(context.__exit__, None, None, None)
 
@@ -104,7 +106,7 @@ class ManagementPagesTests(unittest.TestCase):
     def test_lan_status_has_no_certificate_fields_or_public_proxy_calls(self):
         from tgcloud.deployment.proxy import lan
         self.manager.mode.return_value = {"bind_ip": "192.168.1.9"}
-        with patch.object(management.instances, "docker_inventory", return_value=set()), \
+        with patch.object(instances, "docker_inventory", return_value=set()), \
                 patch.object(lan, "inspect_lan", return_value={"running": True}), patch.object(lan, "check_entry"):
             self.manager.status(self.instance)
         self.assertIn("访问模式：内网 HTTP", self.text())

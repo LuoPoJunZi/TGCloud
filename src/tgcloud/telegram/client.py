@@ -1,4 +1,6 @@
 """Telegram connection construction; no client is created at import time."""
+from __future__ import annotations
+
 from telethon import TelegramClient
 
 from tgcloud.config import Settings

@@ -7,8 +7,9 @@ import math
 import sqlite3
 import time
 from collections import deque
+from typing import Any
 
-from tgcloud.deployment.ops.readiness import (
+from tgcloud.domain.readiness_schema import (
     EVENT_LABELS,
     PER_KIND,
     listener_line,
@@ -31,7 +32,7 @@ __all__ = [
 WINDOW = 86400
 
 
-def listener_observation(service, *, now=None):
+def listener_observation(service: Any, *, now: float | None = None) -> dict[str, Any]:
     now = time.time() if now is None else now
     value = unknown_listener()
     try:
@@ -87,7 +88,7 @@ def listener_observation(service, *, now=None):
         return unknown_listener()
 
 
-def record_event(service, kind):
+def record_event(service: Any, kind: str) -> None:
     if kind not in EVENT_LABELS:
         return
     records = getattr(service, "_diagnostic_events", None)
@@ -99,7 +100,7 @@ def record_event(service, kind):
     entry["times"].append(time.time())
 
 
-def recent_events(service, *, now=None):
+def recent_events(service: Any, *, now: float | None = None) -> dict[str, Any]:
     now = time.time() if now is None else now
     result = {}
     for key, entry in getattr(service, "_diagnostic_events", {}).items():

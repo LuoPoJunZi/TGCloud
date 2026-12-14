@@ -13,16 +13,16 @@ from unittest.mock import Mock, patch
 from tests.fixtures import ROOT
 from tests.fixtures.shell import BASH
 from tgcloud.cli import management
-from tgcloud.cli.presentation import (
+from tgcloud.compose import management as compose_management
+from tgcloud.deployment.host import SafeLog
+from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.ui.presentation import (
     InstallerLog,
     display_width,
     page_heading,
     status_rows,
     terminal_text,
 )
-from tgcloud.compose import management as compose_management
-from tgcloud.deployment.host import SafeLog
-from tgcloud.deployment.profiles import PRODUCTS
 from tgcloud.version import VERSION
 
 
@@ -128,7 +128,7 @@ class TerminalLayoutTests(unittest.TestCase):
         self.assertIn("[REDACTED]", "\n".join(messages))
 
     def test_secret_redaction_does_not_discard_warning_classification(self):
-        from tgcloud.cli.presentation import OperationReport
+        from tgcloud.deployment.ui.presentation import OperationReport
         messages = []
         log = InstallerLog(SafeLog(messages.append))
         log.register({"PASSWORD": "FAKE_PRIVATE_LAYOUT_PASSWORD"})

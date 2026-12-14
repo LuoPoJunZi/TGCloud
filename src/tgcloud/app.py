@@ -4,7 +4,10 @@ import asyncio
 import signal
 
 from tgcloud.config import Settings
+from tgcloud.domain.ports import Destination, MediaSource
+from tgcloud.listening.service import Listener
 from tgcloud.logging_setup import setup_logging
+from tgcloud.monitoring import notifications
 from tgcloud.monitoring.resources import (
     ResourceMonitor,
 )
@@ -15,13 +18,12 @@ from tgcloud.telegram.client import create_client
 from tgcloud.telegram.commands import CommandHandlers
 from tgcloud.telegram.handlers import TelegramHandlers
 from tgcloud.telegram.views import TaskViews
-from tgcloud.transfer.ports import Destination, MediaSource
 from tgcloud.transfer.service import TaskService
 
 
 class TransferService(TaskService, TelegramHandlers, CommandHandlers, TaskViews):
     def __init__(self, settings: Settings, *, source: MediaSource | None = None,
-                 destination: Destination | None = None):
+                 destination: Destination | None = None) -> None:
         database = database_path(settings.data_dir)
         setup_logging(settings)
         client = create_client(settings)
@@ -30,7 +32,6 @@ class TransferService(TaskService, TelegramHandlers, CommandHandlers, TaskViews)
                          destination=destination or RcloneClient(settings),
                          monitor=ResourceMonitor(settings.download_dir, 数据库=settings.data_dir,
                                                  日志=settings.log_dir, 配置=settings.rclone_config_path.parent))
-        from tgcloud.listening.service import Listener
         self.listener = Listener(self)
         self._register_handlers()
 
@@ -41,10 +42,9 @@ class TransferService(TaskService, TelegramHandlers, CommandHandlers, TaskViews)
         me = await self.client.get_me()
         self.log.info("Telegram Bot 已登录：@%s", me.username)
         await self._register_bot_menu()
-        from tgcloud.monitoring.notifications import run as notifications
         self._background = [
             asyncio.create_task(self.listener.run(), name="optional-listener"),
-            asyncio.create_task(notifications(self), name="optional-notifications"),
+            asyncio.create_task(notifications.run(self), name="optional-notifications"),
             asyncio.create_task(self._resource_loop(), name="resource-loop"),
             asyncio.create_task(self._destination_loop(), name="destination-loop"),
             asyncio.create_task(self._scheduler_loop(), name="scheduler-loop"),

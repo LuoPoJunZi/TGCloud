@@ -3,10 +3,11 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
-from tgcloud.cli import host_cli
 from tgcloud.deployment import (
     architecture,
+    host_cli,
     instances,
     local_source,
     payload,
@@ -16,8 +17,7 @@ from tgcloud.deployment import (
 
 
 def assert_unmodified(instance: instances.Instance, old_source: Path) -> None:
-    from tgcloud.deployment.local_source import verify_installed
-    identity = verify_installed(instance.directory, expected_version=instance.version)
+    identity = local_source.verify_installed(instance.directory, expected_version=instance.version)
     if identity["source_sha256"] != instance.source_digest:
         raise ValueError("实例来源在预检后发生变化；停止覆盖")
 
@@ -35,7 +35,7 @@ def action_for(instance: instances.Instance, release: releases.Release) -> str:
     return "upgrade"
 
 
-def native_plan(instance: instances.Instance, release, source: Path) -> str | None:
+def native_plan(instance: instances.Instance, release: Any, source: Path) -> str | None:
     digest = getattr(release, "digest", None)
     if not isinstance(digest, str):
         return None
@@ -54,7 +54,7 @@ def native_plan(instance: instances.Instance, release, source: Path) -> str | No
     return action
 
 
-def prepare_plan(instance: instances.Instance, release, source: Path, baseline: Path | None, session) -> str:
+def prepare_plan(instance: instances.Instance, release: Any, source: Path, baseline: Path | None, session: Any) -> str:
     selected = native_plan(instance, release, source)
     action = selected if selected is not None else action_for(instance, release)
     if action in {"install", "upgrade"}:
@@ -72,8 +72,8 @@ def prepare_plan(instance: instances.Instance, release, source: Path, baseline: 
     return action
 
 
-def recheck_plan(instance: instances.Instance, action: str, release, source: Path,
-                 baseline: Path | None, session, log, *, install_dir: str | None = None) -> instances.Instance:
+def recheck_plan(instance: instances.Instance, action: str, release: Any, source: Path,
+                 baseline: Path | None, session: Any, log: Any, *, install_dir: str | None = None) -> instances.Instance:
     selected = native_plan(instance, release, source)
     if selected is not None:
         if selected != action:
@@ -93,7 +93,7 @@ def recheck_plan(instance: instances.Instance, action: str, release, source: Pat
     return current
 
 
-def verify_snapshot(source: Path, release) -> None:
+def verify_snapshot(source: Path, release: Any) -> None:
     local_source.verify_digest(source, release.digest)
 
 
@@ -106,9 +106,8 @@ def verify_confirmed_source(release: local_source.LocalSource, original: Path) -
 
 def record_release(directory: Path, release: releases.Release) -> None:
     """Activate the candidate identity only after successful installation."""
-    from tgcloud.deployment.local_source import verify_installed, write_marker
-    value = verify_installed(directory, expected_version=release.version, allow_pending=True)
+    value = local_source.verify_installed(directory, expected_version=release.version, allow_pending=True)
     if value["source_sha256"] != release.digest:
         raise ValueError("安装来源与预检快照不一致")
     value["state"] = "ready"
-    write_marker(directory, value)
+    local_source.write_marker(directory, value)

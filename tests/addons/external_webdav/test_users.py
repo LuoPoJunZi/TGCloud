@@ -10,10 +10,11 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from tgcloud.addons.external_webdav import config, users, verification
+from tgcloud.addons.external_webdav import config, users
 from tgcloud.addons.external_webdav.service import Service
 from tgcloud.deployment.host import SafeLog
 from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.proxy import webdav_probe as verification
 from tgcloud.deployment.resources import validate_install_dir
 
 from .test_feature import SECRET, env, route, shared

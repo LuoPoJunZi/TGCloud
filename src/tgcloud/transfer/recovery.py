@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from tgcloud.domain.actors import current_user
+from tgcloud.domain.classification import check_scope
 from tgcloud.domain.errors import (
     RemoteReviewRequired,
     local_copy_complete,
@@ -14,15 +15,15 @@ from tgcloud.domain.errors import (
     unfinished_staging_path,
 )
 from tgcloud.domain.states import FAILED_STATES
-from tgcloud.transfer.watchdog import DownloadGuard
+from tgcloud.listening import service as listening_service
+from tgcloud.monitoring.watchdog import DownloadGuard
 
 
 async def _resume_remote(
-    self, task_id: int, task: dict[str, Any], local_path: Path | None,
+    self: Any, task_id: int, task: dict[str, Any], local_path: Path | None,
     safe_name: str,
 ) -> tuple[bool, str | None]:
     current = self.db.get(task_id) or task
-    from tgcloud.domain.classification import check_scope
     try:
         check_scope(current, self.settings)
     except ValueError as exc:
@@ -77,9 +78,7 @@ def _local_digest(path: Path) -> bytes:
     return digest.digest()
 
 
-async def _release_retained_copy(self, task: dict[str, Any]) -> None:
-    from tgcloud.listening.service import task_source
-
+async def _release_retained_copy(self: Any, task: dict[str, Any]) -> None:
     task_id = task["id"]
     reason = "三次补传失败，Telegram 原附件无法确认可重新下载；已保留 VPS 副本"
     try:
@@ -95,7 +94,7 @@ async def _release_retained_copy(self, task: dict[str, Any]) -> None:
             if not local_copy_complete(task, self.settings.download_dir):
                 raise ValueError("暂存文件无法核验")
             guard = DownloadGuard(self, task_id)
-            source = task_source(self, task)
+            source = listening_service.task_source(self, task)
             message = await guard.run(source.get_messages(task["chat_id"], ids=task["message_id"]))
             if not message or not message.media:
                 raise ValueError("Telegram 原附件不可读")
@@ -129,10 +128,10 @@ async def _release_retained_copy(self, task: dict[str, Any]) -> None:
     await self._notify(f"任务 #{task_id} 的 VPS 暂存已清理，可用 /retry {task_id} 重新下载。")
 
 
-def _local_complete(self, task: dict[str, Any]) -> bool:
+def _local_complete(self: Any, task: dict[str, Any]) -> bool:
     return local_copy_complete(task, self.settings.download_dir)
 
-def _retry_task(self, task: dict[str, Any]) -> bool:
+def _retry_task(self: Any, task: dict[str, Any]) -> bool:
     task_id = int(task["id"])
     if (task_id in getattr(self, "_cancelling", set())
             or task_id in self.download_tasks or task_id in self.upload_tasks):

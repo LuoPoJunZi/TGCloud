@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 
 from tests.fixtures.telegram import callback_data, event, message
 from tests.fixtures.transfer import FakeRclone, make_service, make_settings
+from tgcloud.domain import rules
 from tgcloud.domain.actors import user_scope
 from tgcloud.domain.classification import safe_directory
 from tgcloud.domain.planning import name_plan
@@ -26,7 +27,7 @@ from tgcloud.domain.source_directories import (
     folder_name,
     media_directory,
 )
-from tgcloud.listening import account, rules
+from tgcloud.listening import account
 from tgcloud.listening.service import (
     CheckedSource,
     Listener,

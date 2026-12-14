@@ -4,13 +4,19 @@ from __future__ import annotations
 import json
 import re
 import shlex
+from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePosixPath
+from typing import Any
+
+from tgcloud.deployment import architecture
+from tgcloud.deployment.path_guard import ensure_safe_managed_path
 
 from .external_config import (
     HEX,
     OWNER,
     absolute_path,
     configuration_files,
+    directives,
     global_digest,
     http_includes,
     identifier,
@@ -25,7 +31,7 @@ TEMPLATE = ('{"id":{{json .Id}},"name":{{json .Name}},"image":{{json .Config.Ima
 
 
 class DockerNginx:
-    def __init__(self, session):
+    def __init__(self, session: Any) -> None:
         self.session = session
 
     def command(self, args: list[str], *, timeout: int = 30, optional: bool = False,
@@ -197,7 +203,7 @@ class DockerNginx:
             raise ValueError("缺少已声明且已连接的本机自定义 bridge 网络。")
         return min(candidates, key=lambda entry: entry["name"])
 
-    def compose_config(self, item):
+    def compose_config(self, item: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
         labels = item.get("labels") or {}
         project = labels.get("com.docker.compose.project", "")
         service = labels.get("com.docker.compose.service", "")
@@ -217,7 +223,7 @@ class DockerNginx:
             raise ValueError("原 Compose 中缺少实际服务。")  # noqa: TRY004 - invalid external configuration, not a Python argument type
         return project, service, config
 
-    def persistent_mount(self, item, mount):
+    def persistent_mount(self, item: dict[str, Any], mount: dict[str, Any]) -> None:
         if not (item.get("labels") or {}).get("com.docker.compose.project"):
             return  # Non-Compose host recreation is rejected separately.
         project, name, config = self.compose_config(item)
@@ -281,7 +287,6 @@ class DockerNginx:
         return min(matches, key=lambda entry: (-len(entry["destination"]), entry["conf_dir"]))
 
     def plan(self, name: str, *, owned: set[str] | None = None) -> dict:
-        from tgcloud.deployment import architecture
         architecture.check_docker(self.session)
         security = json.loads(self.command(["docker", "info", "--format", "{{json .SecurityOptions}}"]))
         if not isinstance(security, list) or any("userns" in str(option).lower() for option in security):
@@ -303,7 +308,7 @@ class DockerNginx:
         return {"mode": "external_docker", "owner": OWNER, "identity": identity, "mount": mount,
                 "network": network, "files": {}, "certificates": {}, "revision": "0" * 32}
 
-    def revalidate(self, saved: dict, *, extra_owned=()) -> tuple[dict, dict]:
+    def revalidate(self, saved: dict[str, Any], *, extra_owned: Iterable[str] = ()) -> tuple[dict[str, Any], dict[str, Any]]:
         owned = {saved["mount"]["conf_dir"] + "/" + name for name in set(saved["files"]) | set(extra_owned)}
         fresh = self.plan(saved["identity"]["name"], owned=owned)
         for field in ("image", "image_id", "project", "service", "working_dir", "config_files", "config_digest"):
@@ -316,13 +321,11 @@ class DockerNginx:
         return self.inspect(fresh["identity"]["container_id"]), fresh
 
 
-def _directives(text):
-    from .external_config import directives
+def _directives(text: str) -> Iterator[tuple[tuple[str, ...], tuple[str, ...]]]:
     return directives(text)
 
 
 def safe_host_path(path: Path, *, directory: bool = True) -> None:
-    from tgcloud.deployment.path_guard import ensure_safe_managed_path
     ensure_safe_managed_path(
         path,
         allowed_uids=(0,),

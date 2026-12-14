@@ -6,6 +6,7 @@ import fnmatch
 import json
 import unicodedata
 from pathlib import Path
+from typing import Any
 
 from tgcloud.domain.classification import media_type
 from tgcloud.domain.planning import PlanningError
@@ -17,7 +18,7 @@ def norm(value: str) -> str:
     return unicodedata.normalize("NFKC", value).casefold()
 
 
-def strings(value, limit=20):
+def strings(value: Any, limit: int = 20) -> list[str]:
     if (
         not isinstance(value, list)
         or len(value) > limit
@@ -126,7 +127,7 @@ def defaults() -> dict:
     })
 
 
-def facts(message, caption: str | None = None) -> dict:
+def facts(message: Any, caption: str | None = None) -> dict[str, Any]:
     file = getattr(message, "file", None)
     document = getattr(message, "document", None)
     photo = getattr(message, "photo", None)
@@ -217,7 +218,6 @@ def evaluate(config: dict, item: dict, *, source_allowed: bool) -> tuple[bool, s
         if config["all_attachments"] and not config["groups"]
         else (False, "类型、名称或关键词不符")
     )
-
 
 
 def explain(config: dict, item: dict, *, source_allowed: bool) -> tuple[bool, str]:

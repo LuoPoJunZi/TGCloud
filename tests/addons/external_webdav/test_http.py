@@ -6,7 +6,7 @@ import http.server
 import threading
 import unittest
 
-from tgcloud.addons.external_webdav import verification
+from tgcloud.deployment.proxy import webdav_probe as verification
 
 from .test_feature import SECRET, XML
 

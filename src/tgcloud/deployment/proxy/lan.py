@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 from tgcloud.deployment import configuration, instances
 from tgcloud.deployment.host import LocalSession, SafeLog
@@ -275,7 +276,7 @@ def check_backend(instance: instances.Instance, session: LocalSession, log: Safe
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, response, code, message, headers, new_url):
+    def redirect_request(self, request: Any, response: Any, code: int, message: str, headers: Any, new_url: str) -> Any:
         return None
 
 
@@ -317,17 +318,3 @@ def wait_for_entry(product: ProductProfile, address: str) -> None:
 def compose_command(product: ProductProfile, arguments: str) -> str:
     directory = shlex.quote(str(LAN_ROOT / product.key))
     return "cd " + directory + " && docker compose -p " + container_name(product) + " -f compose.json " + arguments
-
-
-if __name__ == "__main__":
-    import signal
-
-    from tgcloud.deployment.lifecycle.lan import main
-
-    def interrupted(_signal, _frame):
-        raise KeyboardInterrupt
-
-    for _name in ("SIGTERM", "SIGHUP"):
-        if hasattr(signal, _name):
-            signal.signal(getattr(signal, _name), interrupted)
-    raise SystemExit(main())

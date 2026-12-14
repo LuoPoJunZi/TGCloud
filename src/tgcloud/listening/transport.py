@@ -13,6 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from math import ceil
 from time import monotonic
+from typing import Any
 
 from telethon import TelegramClient
 from telethon.errors import FloodPremiumWaitError, FloodWaitError
@@ -25,7 +26,7 @@ MAX_CHUNK_WAIT_SECONDS = 60
 
 @dataclass(frozen=True)
 class _DownloadScope:
-    task: asyncio.Task
+    task: asyncio.Task[Any] | None
     validate: Callable[[], None]
     waiting: Callable[[int], None]
 
@@ -34,7 +35,7 @@ _scope: ContextVar[_DownloadScope | None] = ContextVar("listener_download", defa
 
 
 @contextmanager
-def download_scope(validate, waiting):
+def download_scope(validate: Callable[[], None], waiting: Callable[[int], None]) -> Any:
     token = _scope.set(_DownloadScope(asyncio.current_task(), validate, waiting))
     try:
         yield
@@ -43,7 +44,13 @@ def download_scope(validate, waiting):
 
 
 class ListeningClient(TelegramClient):
-    async def _call(self, sender, request, ordered=False, flood_sleep_threshold=None):
+    async def _call(
+        self,
+        sender: Any,
+        request: Any,
+        ordered: bool = False,
+        flood_sleep_threshold: int | None = None,
+    ) -> Any:
         # Telethon's iter_download calls _call with the exported DC/CDN sender.
         # Overriding __call__ would miss that path. The pinned SDK is exercised
         # offline with its real download_media iterator in the regression suite.
@@ -94,12 +101,12 @@ class DownloadBackoff:
     REDUCE_INTERVAL = 30
     RECOVER_INTERVAL = 60
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.cap = None
         self._last_reduction = None
         self._recover_after = 0.0
 
-    def limited(self, total_window: int):
+    def limited(self, total_window: int) -> None:
         now = monotonic()
         self._recover_after = now + self.RECOVER_INTERVAL
         # Concurrent chunks report the same wait. Do not halve once per task.

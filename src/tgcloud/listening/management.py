@@ -6,13 +6,14 @@ import copy
 import json
 import secrets
 import time
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
-from tgcloud.domain.classification import directory as classified_directory
+from tgcloud.domain import rules
 from tgcloud.domain.errors import needs_review
 from tgcloud.domain.planning import PlanningError
-from tgcloud.domain.source_directories import media_directory
-from tgcloud.listening import account, rules
+from tgcloud.listening import account
 from tgcloud.listening.service import (
     AUTH_ERRORS,
     FLOOD_WAITS,
@@ -22,7 +23,10 @@ from tgcloud.listening.service import (
     source_error,
     verified_chat,
 )
-from tgcloud.persistence.plans import Plans
+from tgcloud.listening.source_reader import (
+    destination,  # noqa: F401 - re-exported for callers/tests
+    repository,
+)
 
 MAX_TEMPLATES = 8
 RECOVERY_BATCH = 5
@@ -30,20 +34,19 @@ HISTORY_LIMIT = 100
 HISTORY_TIMEOUT = 20
 
 
-def repository(owner, actor):
-    repo = Plans(owner.db, owner.settings.allowed_user_id)
-    repo.authorize(actor, admin=True)
-    return repo
-
-
-def live(owner, actor, source_id, revision=None, client=None):
+def live(owner: Any, actor: int, source_id: int, revision: int | None = None, client: Any = None) -> dict[str, Any]:
     repo = repository(owner, actor)
     source = repo.source(actor, source_id)
     state = account.state(owner.db)
     current = owner.listener.client
-    if (source["deleted"] or not source["enabled"] or not state.get("enabled")
-            or source["account"] != state.get("account") or not current
-            or client is not None and current is not client):
+    if (
+        source["deleted"]
+        or not source["enabled"]
+        or not state.get("enabled")
+        or source["account"] != state.get("account")
+        or not current
+        or client is not None and current is not client
+    ):
         raise PlanningError("监听账号、来源或连接已变化；请先启用来源并重新打开。")
     if revision is not None and source["revision"] != revision:
         raise PlanningError("来源规则已变化，请重新预览。")
@@ -52,20 +55,7 @@ def live(owner, actor, source_id, revision=None, client=None):
     return source
 
 
-def destination(owner, actor, source, *, kind="视频", mime="video/mp4", extension=".mp4"):
-    repo = repository(owner, actor)
-    cfg = source["config"]
-    relative = media_directory(cfg, kind=kind, mime=mime, extension=extension,
-                               base=owner.settings.cd2_target)
-    if relative is None:
-        relative = (repo.directory(actor, cfg["directory"])
-                    or cfg["profile"]["directory"]
-                    or classified_directory(owner.db.feature_settings(), time.time(),
-                                            kind=kind, mime=mime, extension=extension))
-    return "Bot 保存目录" + ("/" + relative if relative else "（无附加子目录）")
-
-
-def template_store(repo, actor):
+def template_store(repo: Any, actor: int) -> tuple[str, dict[str, Any]]:
     repo.authorize(actor, admin=True)
     key = f"listener_rule_templates:{actor}"
     row = repo.c.execute("SELECT value FROM service_meta WHERE key=?", (key,)).fetchone()
@@ -79,7 +69,7 @@ def template_store(repo, actor):
     return key, value
 
 
-def save_template(owner, actor, source_id, revision, name):
+def save_template(owner: Any, actor: int, source_id: int, revision: int, name: str) -> dict[str, Any]:
     repo = repository(owner, actor)
     name = name.strip()
     if not 1 <= len(name) <= 32 or any(ord(c) < 32 for c in name):
@@ -98,7 +88,7 @@ def save_template(owner, actor, source_id, revision, name):
     return value
 
 
-def apply_template(owner, actor, identity, store_revision, targets):
+def apply_template(owner: Any, actor: int, identity: str, store_revision: int, targets: list[tuple[int, int]]) -> int:
     repo = repository(owner, actor)
     if not targets or len(targets) > 8 or len({sid for sid, _ in targets}) != len(targets):
         raise PlanningError("请选择 1～8 个来源，不能重复。")
@@ -120,7 +110,7 @@ def apply_template(owner, actor, identity, store_revision, targets):
     return len(targets)
 
 
-def delete_template(owner, actor, identity, revision):
+def delete_template(owner: Any, actor: int, identity: str, revision: int) -> None:
     repo = repository(owner, actor)
     with repo.transaction(actor, admin=True):
         key, value = template_store(repo, actor)
@@ -131,7 +121,7 @@ def delete_template(owner, actor, identity, revision):
         repo.c.execute("INSERT OR REPLACE INTO service_meta VALUES(?,?)", (key, json.dumps(value)))
 
 
-def recovery_reason(task):
+def recovery_reason(task: dict[str, Any]) -> str:
     if (task["state"] != "download_failed" or task.get("cancel_requested") or needs_review(task)
             or any(task.get(k) for k in ("remote_path", "remote_temp_path", "remote_final_path"))):
         return "需要单独核对任务和远端状态"
@@ -143,7 +133,7 @@ def recovery_reason(task):
     return "请先核对来源授权或具体失败原因"
 
 
-def failed_page(owner, actor, source_id, before=0):
+def failed_page(owner: Any, actor: int, source_id: int, before: int = 0) -> list[dict[str, Any]]:
     repo = repository(owner, actor)
     repo.source(actor, source_id)
     with owner.db._lock:
@@ -153,7 +143,7 @@ def failed_page(owner, actor, source_id, before=0):
             "AND (?=0 OR id<?) ORDER BY id DESC LIMIT 6", (actor, source_id, before, before))]
 
 
-async def retry_confirmed(owner, actor, source_id, revision, snapshots):
+async def retry_confirmed(owner: Any, actor: int, source_id: int, revision: int, snapshots: Iterable[tuple[int, float]]) -> int:
     if not snapshots or len(snapshots) > RECOVERY_BATCH or len({tid for tid, _ in snapshots}) != len(snapshots):
         raise PlanningError("一次确认最多恢复 5 项，不能重复。")
     source = live(owner, actor, source_id, revision)
@@ -185,7 +175,7 @@ async def retry_confirmed(owner, actor, source_id, revision, snapshots):
     return count
 
 
-def duplicate(owner, source, item):
+def duplicate(owner: Any, source: dict[str, Any], item: dict[str, Any]) -> str:
     with owner.db._lock:
         c = owner.db._conn
         if item["media_key"] and c.execute("SELECT 1 FROM tasks WHERE sender_id=? AND media_key=?",
@@ -197,7 +187,7 @@ def duplicate(owner, source, item):
     return ""
 
 
-async def history_preview(owner, actor, source_id, hours):
+async def history_preview(owner: Any, actor: int, source_id: int, hours: int) -> dict[str, Any]:
     if type(hours) is not int or hours not in {1, 6, 24}:
         raise PlanningError("补拉仅支持最近 1、6、24 小时。")
     source = live(owner, actor, source_id)
@@ -249,7 +239,7 @@ async def history_preview(owner, actor, source_id, hours):
             "found": len(candidates), "skips": counts}
 
 
-async def register_history(owner, actor, preview):
+async def register_history(owner: Any, actor: int, preview: dict[str, Any]) -> int:
     if preview["expires"] < time.monotonic() or preview["base"] != owner.settings.cd2_target:
         raise PlanningError("补拉预览已过期或保存根目录变化，请重新预览。")
     if not isinstance(preview["candidates"], list) or len(preview["candidates"]) > RECOVERY_BATCH:

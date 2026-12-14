@@ -1,52 +1,34 @@
 """Bounded local-source snapshots and installed-file identity, without Git or downloads."""
 from __future__ import annotations
 
+import argparse
 import ast
 import hashlib
 import json
 import os
 import re
-import stat
 import tempfile
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import Any
+
+from tgcloud.deployment import host_cli as go_cli
+from tgcloud.deployment import payload, runtime
+from tgcloud.deployment.path_guard import (
+    MAX_FILE,  # noqa: F401 - re-exported for callers/tests
+    regular_bytes,
+)
+from tgcloud.deployment.profiles import CLOUDDRIVE2_PRODUCT
 
 PROJECT_ID = "tgcloud"
 MARKER = "tgcloud-source.json"
 OWNER = "tgcloud.local-source"
-MAX_FILE = 2 * 1024**2
 MAX_TOTAL = 32 * 1024**2
 MAX_FILES = 1000
 LEGACY_NOTICE = "THIRD_PARTY_NOTICES.md"
 SHA = re.compile(r"[0-9a-f]{64}")
-
-
-def regular_bytes(path: Path, *, limit: int = MAX_FILE) -> bytes:
-    path = path.absolute()
-    if path.resolve() != path or any(parent.is_symlink() for parent in (path, *path.parents)):
-        raise ValueError("源码或清单路径经过链接")
-    before = path.lstat()
-    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
-        raise ValueError("源码或清单不是有界的普通独立文件")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-    try:
-        opened = os.fstat(descriptor)
-        def identity(value):
-            # Windows stat/fstat expose different legacy ctime semantics; birthtime
-            # identifies creation there. Linux keeps ctime to detect metadata races.
-            changed = getattr(value, "st_birthtime_ns", value.st_ctime_ns) if os.name == "nt" else value.st_ctime_ns
-            return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, changed
-        if identity(opened) != identity(before):
-            raise ValueError("读取期间文件发生变化")
-        with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            body = stream.read(limit + 1)
-        if (len(body) > limit or identity(os.fstat(descriptor)) != identity(opened)
-                or identity(path.lstat()) != identity(opened) or path.resolve() != path):
-            raise ValueError("读取期间文件发生变化")
-        return body
-    finally:
-        os.close(descriptor)
 
 
 def source_version(root: Path) -> str:
@@ -70,15 +52,11 @@ def digest(values: dict[str, bytes]) -> str:
 
 def source_names(root: Path) -> tuple[str, ...]:
     """Select public build inputs only; never recurse into the workspace root."""
-    from tgcloud.deployment.payload import payload_sources
-    from tgcloud.deployment.profiles import CLOUDDRIVE2_PRODUCT
-    from tgcloud.deployment.runtime import file_names
-
     root = root.absolute()
     if root.resolve() != root or not root.is_dir():
         raise ValueError("完整源码目录不存在或经过链接")
-    selected = {path.relative_to(root).as_posix() for path in payload_sources(root, CLOUDDRIVE2_PRODUCT).values()}
-    selected.update(file_names(root))
+    selected = {path.relative_to(root).as_posix() for path in payload.payload_sources(root, CLOUDDRIVE2_PRODUCT).values()}
+    selected.update(runtime.file_names(root))
     selected.update(("LICENSE", "README.md", "docs/compose-guide.md", "docs/install.md", "packaging/compose-https.sh",
                      "packaging/external-webdav.json", "packaging/runtime-manifest.json",
                      "packaging/bootstrap-manifest.json"))
@@ -94,7 +72,11 @@ def source_names(root: Path) -> tuple[str, ...]:
 
 
 def content(root: Path) -> dict[str, bytes]:
-    result = {name: regular_bytes(root / name) for name in source_names(root)}
+    verified_parents: set[Path] = set()
+    result = {
+        name: regular_bytes(root / name, verified_parents=verified_parents)
+        for name in source_names(root)
+    }
     if sum(map(len, result.values())) > MAX_TOTAL:
         raise ValueError("源码大小超过安全上限")
     return result
@@ -117,9 +99,8 @@ class LocalSource:
 
 
 def native_source(operation: str, *args: str, selection: dict | None = None) -> str | bool | None:
-    from tgcloud.cli import host_cli
-    output = host_cli.checked_output("install-source", operation, *args,
-                                     input_text=None if selection is None else json.dumps(selection, ensure_ascii=False))
+    output = go_cli.checked_output("install-source", operation, *args,
+                                   input_text=None if selection is None else json.dumps(selection, ensure_ascii=False))
     if output is None:
         return None
     try:
@@ -133,10 +114,8 @@ def native_source(operation: str, *args: str, selection: dict | None = None) -> 
 
 
 def native_snapshot(original: Path, target: Path) -> LocalSource | None:
-    from tgcloud.deployment.runtime import packaged_host_cli
-
     names = source_names(original)
-    optional = packaged_host_cli(original)
+    optional = runtime.packaged_host_cli(original)
     selection = {"files": names}
     if optional is not None:
         name, body = optional
@@ -146,15 +125,16 @@ def native_snapshot(original: Path, target: Path) -> LocalSource | None:
         return None
     if source_names(original) != names or source_names(target) != names:
         raise ValueError("生成快照期间源码文件清单发生变化，请重新检查")
-    if packaged_host_cli(original) != optional or packaged_host_cli(target) != optional:
+    if (
+        runtime.packaged_host_cli(original) != optional
+        or runtime.packaged_host_cli(target) != optional
+    ):
         raise ValueError("生成快照期间 Go 管理工具发生变化，请重新检查")
     return LocalSource(target, source_version(target), result)
 
 
 def verify_digest(root: Path, expected: str) -> None:
-    from tgcloud.cli import host_cli
-
-    if host_cli.supports("install-source"):
+    if go_cli.supports("install-source"):
         root = root.absolute()
         names = source_names(root)
         result = native_source("verify", str(root), expected, selection={"files": names})
@@ -167,22 +147,16 @@ def verify_digest(root: Path, expected: str) -> None:
 
 
 @contextmanager
-def snapshot(root: Path, *, host_cli: bool = False):
+def snapshot(root: Path, *, host_cli: bool = False) -> Iterator[LocalSource]:
     original = root.absolute()
-    if host_cli:
-        from tgcloud.cli import host_cli as go
-        if go.supports("install-source"):
-            with tempfile.TemporaryDirectory(prefix="tgcloud-local-source-") as temporary:
-                frozen = native_snapshot(original, Path(temporary).resolve() / "source")
-                if frozen is not None:
-                    yield frozen
-                    return
+    if host_cli and go_cli.supports("install-source"):
+        with tempfile.TemporaryDirectory(prefix="tgcloud-local-source-") as temporary:
+            frozen = native_snapshot(original, Path(temporary).resolve() / "source")
+            if frozen is not None:
+                yield frozen
+                return
     values = content(original)
-    if host_cli:
-        from tgcloud.deployment.runtime import packaged_host_cli
-        optional = packaged_host_cli(original)
-    else:
-        optional = None
+    optional = runtime.packaged_host_cli(original) if host_cli else None
     with tempfile.TemporaryDirectory(prefix="tgcloud-local-source-") as temporary:
         target = Path(temporary).resolve()
         target.chmod(0o700)
@@ -198,7 +172,7 @@ def snapshot(root: Path, *, host_cli: bool = False):
                 stream.write(body)
         if content(original) != values or content(target) != values:
             raise ValueError("生成快照期间源码发生变化，请重新检查")
-        if host_cli and (packaged_host_cli(original) != optional or packaged_host_cli(target) != optional):
+        if host_cli and (runtime.packaged_host_cli(original) != optional or runtime.packaged_host_cli(target) != optional):
             raise ValueError("生成快照期间 Go 管理工具发生变化，请重新检查")
         yield LocalSource(target, source_version(target), digest(values))
 
@@ -288,8 +262,28 @@ def verify_installed(directory: Path, *, mode: str = "shell", expected_version: 
     return value
 
 
-def main(argv=None) -> int:
-    import argparse
+def build_install_payload(root: Path, product: Any, destination: Path, digest: str) -> bool:
+    """Use the native generator only for one-click deployments."""
+    if go_cli.supports("install-source"):
+        root = root.absolute()
+        names = source_names(root)
+        mapping = {
+            name: path.relative_to(root).as_posix()
+            for name, path in payload.payload_sources(root, product).items()
+        }
+        mapping.update({name: name for name in ("LICENSE", "NOTICE", "README.md") if name in names})
+        result = native_source(
+            "payload", str(root), str(destination), digest, selection={"files": names, "payload": mapping}
+        )
+        if result is not None:
+            if source_names(root) != names:
+                raise ValueError("生成部署包期间源码文件清单发生变化，请重新检查")
+            return True
+    payload.build_payload(root, product, destination)
+    return False
+
+
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate the local deployment source without reading credentials")
     parser.add_argument("directory", type=Path)
     parser.add_argument("--activate", action="store_true")

@@ -19,7 +19,7 @@ class RemoteReviewRequired(RuntimeError):
 class DownloadStalledError(TimeoutError):
     """Only raised after the idle source operation has actually terminated."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__("Telegram 下载长时间无数据进度；本次尝试已安全回收，按现有次数限制重试")
 
 class SourceAttachmentMissing(RuntimeError):
@@ -33,7 +33,7 @@ class SourceTemporaryError(ConnectionError):
         "network": "Telegram 连接失败或请求超时；已保留任务信息供有限重试",
     }
 
-    def __init__(self, kind: str):
+    def __init__(self, kind: str) -> None:
         if kind not in self.MESSAGES:
             raise ValueError("未知临时来源错误类别")
         self.kind = kind
@@ -111,7 +111,7 @@ def local_copy_complete(task: dict[str, Any], download_dir: Path) -> bool:
         return False
 
 
-def redact_text(text: str, settings) -> str:
+def redact_text(text: str, settings: Any) -> str:
     # Mask labelled values before exact replacement can obscure the label itself.
     text = re.sub(r"https?://[^\s\"'<>]+", "[URL]", text)
     text = re.sub(

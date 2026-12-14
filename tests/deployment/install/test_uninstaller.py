@@ -16,8 +16,8 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import tgcloud.cli.terminal as tgdep_terminal
 import tgcloud.deployment.preflight as tgdep_preflight
+import tgcloud.deployment.ui.terminal as tgdep_terminal
 from tests.fixtures import ROOT
 from tests.fixtures.docker import identifier, proxy_container
 from tgcloud.deployment import local_source

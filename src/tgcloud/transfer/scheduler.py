@@ -4,33 +4,37 @@ import asyncio
 import shutil
 import time
 from collections import deque
+from collections.abc import Iterator
+from typing import Any
 
 from tgcloud.domain.states import SCHEDULING_STATES
+from tgcloud.listening import account as listener_account
+from tgcloud.monitoring import readiness
 
 
-def _sample_fresh(self) -> bool:
+def _sample_fresh(self: Any) -> bool:
     return bool(self.snapshot and 0 <= time.time() - self.snapshot.sampled_at
                 <= max(10, self.settings.control_interval * 3))
 
 
-def _destination_ready(self) -> bool:
+def _destination_ready(self: Any) -> bool:
     return (self.destination_healthy and 0 <= time.time() - self.destination_last_checked
             <= self.settings.remote_health_interval + 45)
 
 
-def _stream_count(self) -> int:
+def _stream_count(self: Any) -> int:
     return sum(1 for task_id in self.download_tasks
                if (self.db.get(task_id) or {}).get("transfer_mode") == "stream")
 
 
-def _errors_in_last_minute(self, errors: deque[float]) -> int:
+def _errors_in_last_minute(self: Any, errors: deque[float]) -> int:
     cutoff = time.time() - 60
     while errors and errors[0] < cutoff:
         errors.popleft()
     return len(errors)
 
 
-async def _enforce_disk_emergency(self) -> None:
+async def _enforce_disk_emergency(self: Any) -> None:
     if (
         not self.snapshot
         or self.snapshot.disk_free > self.settings.min_free_disk_bytes
@@ -65,7 +69,7 @@ async def _enforce_disk_emergency(self) -> None:
         )
 
 
-async def _resource_loop(self) -> None:
+async def _resource_loop(self: Any) -> None:
     while not self._stop.is_set():
         try:
             self.snapshot = self.monitor.sample()
@@ -113,8 +117,7 @@ async def _resource_loop(self) -> None:
             )
             (self.settings.data_dir / "resource-heartbeat").touch()
             try:
-                from tgcloud.monitoring.readiness import publish
-                publish(self, counts, used_local_bytes=used_local_bytes)
+                readiness.publish(self, counts, used_local_bytes=used_local_bytes)
             except Exception:  # noqa: BLE001 - optional diagnostics must not change scheduling decisions
                 # A diagnostic export must never change scheduling decisions.
                 if not getattr(self, "_readiness_warning", False):
@@ -128,7 +131,7 @@ async def _resource_loop(self) -> None:
         await asyncio.sleep(self.settings.control_interval)
 
 
-async def _scheduler_loop(self) -> None:
+async def _scheduler_loop(self: Any) -> None:
     while not self._stop.is_set():
         try:
             # Drain retained files first; streaming also consumes upload slots.
@@ -140,7 +143,7 @@ async def _scheduler_loop(self) -> None:
         await asyncio.sleep(1)
 
 
-def _queued_batches(self, states: tuple[str, ...]):
+def _queued_batches(self: Any, states: tuple[str, ...]) -> Iterator[list[dict[str, Any]]]:
     after_id = 0
     while True:
         batch = self.db.list_states(
@@ -157,7 +160,7 @@ def _queued_batches(self, states: tuple[str, ...]):
         yield sorted(batch, key=lambda task: (task.get("read_identity", "bot") != "bot", task["id"]))
 
 
-async def _start_downloads(self) -> None:
+async def _start_downloads(self: Any) -> None:
     if not self.destination_healthy or not self._sample_fresh() or not self._destination_ready():
         self._resource_pause_reason = "等待目的端检查或资源采样就绪；未开始下载"
         return
@@ -188,9 +191,8 @@ async def _start_downloads(self) -> None:
             if task_id in self.download_tasks:
                 continue
             if task.get("read_identity", "bot") != "bot":
-                from tgcloud.listening.account import state as listener_state
                 listener = getattr(self, "listener", None)
-                account_state = listener_state(self.db)
+                account_state = listener_account.state(self.db)
                 if (listener is None or listener.client is None or not account_state["enabled"]
                         or account_state.get("cooldown_until", 0) > time.time()):
                     self.db.set_wait_reason(task_id, "等待监听账号授权、连接或冷却结束；手动任务继续调度", states=("queued",))
@@ -230,14 +232,14 @@ async def _start_downloads(self) -> None:
             available_slots -= 1
 
 
-def _launch_upload(self, task_id: int) -> None:
+def _launch_upload(self: Any, task_id: int) -> None:
     task = asyncio.create_task(self._upload_one(task_id), name=f"upload-{task_id}")
     self.upload_tasks[task_id] = task
     task.add_done_callback(lambda _: self.upload_tasks.pop(task_id, None))
     task.add_done_callback(lambda _: self._progress.pop(task_id, None))
 
 
-async def _start_uploads(self) -> None:
+async def _start_uploads(self: Any) -> None:
     if not self._sample_fresh():
         return
     destination_ready = self.destination_healthy and self._destination_ready()

@@ -2,30 +2,32 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 
-from tgcloud.addons.external_webdav import cli, config, discovery
+from tgcloud.addons.external_webdav import cli, config, discovery, users
 from tgcloud.addons.external_webdav.service import Service
 from tgcloud.compose.releases import verify_tools
 
 
 class ComposeWebDAV(Service):
-    def __init__(self, manager):
+    def __init__(self, manager: Any) -> None:
         self.compose_manager = manager
         super().__init__(manager.product, manager.session, manager.log, manager.ui,
                          instance_provider=self.selected, proxy_manager=manager.proxy())
 
-    def selected(self, product, directory, session, log, *, require_running=True):
+    def selected(self, product: Any, directory: str | None, session: Any, log: Callable[[str], None], *, require_running: bool = True) -> Any:
         manager = self.compose_manager
         if product.key != manager.product.key or directory is not None and directory != str(manager.root):
             raise ValueError("外部 WebDAV 不属于此 Compose 实例")
         self.manager.guard(require_running=require_running)
         return manager.discover()
 
-    def management_hint(self, *, check=False):
+    def management_hint(self, *, check: bool = False) -> None:
         self.log("外部 WebDAV 后续管理：在当前 Compose 部署目录运行 bash manage.sh，选择“外部 WebDAV”。")
 
-    def operation(self, service, args):
+    def operation(self, service: Any, args: Any) -> None:
         if args.action in {"install", "configure"}:
             self.configure(install_dir=str(self.compose_manager.root), install=args.action == "install",
                            sample_file=args.sample_file, prepare_runtime=lambda: verify_tools(self.compose_manager.root))
@@ -34,13 +36,12 @@ class ComposeWebDAV(Service):
             # manifest; never install the script-only WebDAV launcher over it.
             self.compose_manager.upgrade(self.compose_manager.discover())
         elif args.action == "users":
-            from tgcloud.addons.external_webdav.users import menu
-            menu(self, sample_file=args.sample_file)
+            users.menu(self, sample_file=args.sample_file)
         else:
             self.maintain(args.action, sample_file=args.sample_file)
 
 
-def open_menu(manager, instance):
+def open_menu(manager: Any, instance: Any) -> None:
     discovery.host(manager.session, log=manager.log)
     service = ComposeWebDAV(manager)
     record = service.record()

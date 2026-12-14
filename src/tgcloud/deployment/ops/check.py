@@ -5,9 +5,9 @@ import json
 import os
 import sys
 
-from tgcloud import __version__
 from tgcloud.config import Settings
 from tgcloud.deployment.fingerprints import code_fingerprint
+from tgcloud.version import VERSION as __version__
 
 __all__ = ["code_fingerprint", "main", "mismatched_keys"]
 

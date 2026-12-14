@@ -306,6 +306,69 @@ install_disk_floor_gib() {
   ' "$1"
 }
 
+existing_ancestor_path() {
+  local path="$1" parent
+  while [[ ! -e "$path" && "$path" != / ]]; do
+    parent="$(dirname -- "$path")"
+    [[ "$parent" != "$path" ]] || break
+    path="$parent"
+  done
+  [[ -e "$path" ]] || path=/
+  printf '%s\n' "$path"
+}
+
+SPACE_RESERVE_INSTALL_KB=0
+SPACE_RESERVE_DATA_KB=0
+SPACE_RESERVE_BACKUP_KB=0
+SPACE_RESERVE_BACKUP_PROBE=""
+
+compute_upgrade_space_reserve() {
+  local install_probe_path="$1" config_buffer_bytes="$2"
+  local db_bytes=0 db_file db_size backup_probe install_dev data_dev backup_dev
+  local install_bytes=0 data_bytes=0 backup_bytes=0 backup_copy_bytes
+  SPACE_RESERVE_INSTALL_KB=0
+  SPACE_RESERVE_DATA_KB=0
+  SPACE_RESERVE_BACKUP_KB=0
+  SPACE_RESERVE_BACKUP_PROBE=""
+  [[ -d "${INSTALL_DIR:-}/data" && ! -L "${INSTALL_DIR:-}/data" ]] || return 0
+  for db_file in "$INSTALL_DIR/data/tgcloud.db" "$INSTALL_DIR/data/tgcloud.db-wal" "$INSTALL_DIR/data/tgcloud.db-journal"; do
+    if [[ -f "$db_file" && ! -L "$db_file" ]]; then
+      db_size="$(stat -c %s -- "$db_file" 2>/dev/null)" || db_size=0
+      db_bytes=$((db_bytes + db_size))
+    fi
+  done
+  [[ "$db_bytes" -gt 0 ]] || return 0
+  backup_probe="$(existing_ancestor_path "${BACKUP_DIR:-/opt/tgcloud-backups}")"
+  SPACE_RESERVE_BACKUP_PROBE="$backup_probe"
+  install_dev="$(stat -c %d -- "$install_probe_path")"
+  data_dev="$(stat -c %d -- "$INSTALL_DIR/data")"
+  backup_dev="$(stat -c %d -- "$backup_probe")"
+  backup_copy_bytes=$((db_bytes + config_buffer_bytes))
+  if [[ "$data_dev" == "$install_dev" ]]; then
+    install_bytes=$((install_bytes + db_bytes))
+  else
+    data_bytes=$((data_bytes + db_bytes))
+  fi
+  if [[ "$backup_dev" == "$install_dev" ]]; then
+    install_bytes=$((install_bytes + backup_copy_bytes))
+  elif [[ "$backup_dev" == "$data_dev" ]]; then
+    data_bytes=$((data_bytes + backup_copy_bytes))
+  else
+    backup_bytes="$backup_copy_bytes"
+  fi
+  SPACE_RESERVE_INSTALL_KB=$(((install_bytes + 1023) / 1024))
+  SPACE_RESERVE_DATA_KB=$(((data_bytes + 1023) / 1024))
+  SPACE_RESERVE_BACKUP_KB=$(((backup_bytes + 1023) / 1024))
+}
+
+check_separate_fs_space() {
+  local needed_kb="$1" target_path="$2" fail_message="$3" free_kb
+  if [[ "$needed_kb" -gt 0 ]]; then
+    free_kb="$(df -Pk -- "$target_path" | awk 'NR==2 {print $4}')"
+    [[ "$free_kb" -ge "$needed_kb" ]] || fail "$fail_message"
+  fi
+}
+
 if native_check check-install-resources "$INSTALL_DIR"; then
   :
 elif [[ $? -eq 3 ]]; then
@@ -320,43 +383,13 @@ elif [[ $? -eq 3 ]]; then
   PRECHECK_EXTRA_KB=0
   PRECHECK_DATA_EXTRA_KB=0
   PRECHECK_BACKUP_EXTRA_KB=0
-  if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" && -d "${INSTALL_DIR:-}/data" && ! -L "${INSTALL_DIR:-}/data" ]]; then
-    PRECHECK_DB_BYTES=0
-    for db_file in "$INSTALL_DIR/data/tgcloud.db" "$INSTALL_DIR/data/tgcloud.db-wal" "$INSTALL_DIR/data/tgcloud.db-journal"; do
-      if [[ -f "$db_file" && ! -L "$db_file" ]]; then
-        db_size="$(stat -c %s -- "$db_file" 2>/dev/null)" || db_size=0
-        PRECHECK_DB_BYTES=$((PRECHECK_DB_BYTES + db_size))
-      fi
-    done
-    if [[ "$PRECHECK_DB_BYTES" -gt 0 ]]; then
-      PRECHECK_BACKUP_PROBE="${BACKUP_DIR:-/opt/tgcloud-backups}"
-      while [[ ! -e "$PRECHECK_BACKUP_PROBE" && "$PRECHECK_BACKUP_PROBE" != / ]]; do
-        PRECHECK_BACKUP_PROBE="$(dirname -- "$PRECHECK_BACKUP_PROBE")"
-      done
-      [[ -e "$PRECHECK_BACKUP_PROBE" ]] || PRECHECK_BACKUP_PROBE=/
-      PRECHECK_INSTALL_DEV="$(stat -c %d -- "$INSTALL_PROBE_PATH")"
-      PRECHECK_DATA_DEV="$(stat -c %d -- "$INSTALL_DIR/data")"
-      PRECHECK_BACKUP_DEV="$(stat -c %d -- "$PRECHECK_BACKUP_PROBE")"
-      PRECHECK_INSTALL_BYTES=0
-      PRECHECK_DATA_BYTES=0
-      PRECHECK_BACKUP_BYTES=0
-      PRECHECK_BACKUP_COPY_BYTES=$((PRECHECK_DB_BYTES + 67108864))
-      if [[ "$PRECHECK_DATA_DEV" == "$PRECHECK_INSTALL_DEV" ]]; then
-        PRECHECK_INSTALL_BYTES=$((PRECHECK_INSTALL_BYTES + PRECHECK_DB_BYTES))
-      else
-        PRECHECK_DATA_BYTES=$((PRECHECK_DATA_BYTES + PRECHECK_DB_BYTES))
-      fi
-      if [[ "$PRECHECK_BACKUP_DEV" == "$PRECHECK_INSTALL_DEV" ]]; then
-        PRECHECK_INSTALL_BYTES=$((PRECHECK_INSTALL_BYTES + PRECHECK_BACKUP_COPY_BYTES))
-      elif [[ "$PRECHECK_BACKUP_DEV" == "$PRECHECK_DATA_DEV" ]]; then
-        PRECHECK_DATA_BYTES=$((PRECHECK_DATA_BYTES + PRECHECK_BACKUP_COPY_BYTES))
-      else
-        PRECHECK_BACKUP_BYTES="$PRECHECK_BACKUP_COPY_BYTES"
-      fi
-      PRECHECK_EXTRA_KB=$(((PRECHECK_INSTALL_BYTES + 1023) / 1024))
-      PRECHECK_DATA_EXTRA_KB=$(((PRECHECK_DATA_BYTES + 1023) / 1024))
-      PRECHECK_BACKUP_EXTRA_KB=$(((PRECHECK_BACKUP_BYTES + 1023) / 1024))
-    fi
+  PRECHECK_BACKUP_PROBE=""
+  if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" ]]; then
+    compute_upgrade_space_reserve "$INSTALL_PROBE_PATH" 67108864
+    PRECHECK_EXTRA_KB="$SPACE_RESERVE_INSTALL_KB"
+    PRECHECK_DATA_EXTRA_KB="$SPACE_RESERVE_DATA_KB"
+    PRECHECK_BACKUP_EXTRA_KB="$SPACE_RESERVE_BACKUP_KB"
+    PRECHECK_BACKUP_PROBE="$SPACE_RESERVE_BACKUP_PROBE"
   fi
   if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" ]] && install_disk_floor_gib "${INSTALL_DIR:-}/.env" upgrade >/dev/null; then
     [[ "$INSTALL_FREE_KB" -ge $((5 * 1024 * 1024 + PRECHECK_EXTRA_KB)) ]] \
@@ -367,16 +400,8 @@ elif [[ $? -eq 3 ]]; then
       || fail "安装文件系统可用空间不足 8GB 及升级备份预留，无法安全升级"
   fi
   if [[ -f "${INSTALL_DIR:-}/docker-compose.yml" ]]; then
-    if [[ "$PRECHECK_DATA_EXTRA_KB" -gt 0 ]]; then
-      DATA_FREE_KB="$(df -Pk -- "$INSTALL_DIR/data" | awk 'NR==2 {print $4}')"
-      [[ "$DATA_FREE_KB" -ge "$PRECHECK_DATA_EXTRA_KB" ]] \
-        || fail "数据文件系统可用空间不足，无法安全创建升级前数据库快照"
-    fi
-    if [[ "$PRECHECK_BACKUP_EXTRA_KB" -gt 0 ]]; then
-      BACKUP_FREE_KB="$(df -Pk -- "$PRECHECK_BACKUP_PROBE" | awk 'NR==2 {print $4}')"
-      [[ "$BACKUP_FREE_KB" -ge "$PRECHECK_BACKUP_EXTRA_KB" ]] \
-        || fail "备份文件系统可用空间不足，无法安全保存升级前数据库快照"
-    fi
+    check_separate_fs_space "$PRECHECK_DATA_EXTRA_KB" "$INSTALL_DIR/data" "数据文件系统可用空间不足，无法安全创建升级前数据库快照"
+    check_separate_fs_space "$PRECHECK_BACKUP_EXTRA_KB" "$PRECHECK_BACKUP_PROBE" "备份文件系统可用空间不足，无法安全保存升级前数据库快照"
   fi
 else
   fail "安装前资源检查未通过，已停止部署"
@@ -529,55 +554,19 @@ elif [[ $? -eq 3 ]]; then
     || fail "无法读取 Docker 数据目录"
   [[ "$DOCKER_ROOT_DIR" == /* && "$DOCKER_ROOT_DIR" != *$'\n'* && "$DOCKER_ROOT_DIR" != *$'\r'* ]] \
     || fail "Docker 数据目录不是安全的绝对路径"
-  DOCKER_PROBE_PATH="$DOCKER_ROOT_DIR"
-  while [[ ! -e "$DOCKER_PROBE_PATH" ]]; do
-    PARENT_PATH="$(dirname -- "$DOCKER_PROBE_PATH")"
-    [[ "$PARENT_PATH" != "$DOCKER_PROBE_PATH" ]] || break
-    DOCKER_PROBE_PATH="$PARENT_PATH"
-  done
-  [[ -e "$DOCKER_PROBE_PATH" ]] || DOCKER_PROBE_PATH=/
+  DOCKER_PROBE_PATH="$(existing_ancestor_path "$DOCKER_ROOT_DIR")"
   INSTALL_PROBE_PATH="$(install_probe_path)"
   INSTALL_FREE_KB="$(df -Pk -- "$INSTALL_PROBE_PATH" | awk 'NR==2 {print $4}')"
   RECHECK_EXTRA_KB=0
   RECHECK_DATA_EXTRA_KB=0
   RECHECK_BACKUP_EXTRA_KB=0
-  if [[ "$DEPENDENCY_MODE" == upgrade && -d "${INSTALL_DIR:-}/data" && ! -L "${INSTALL_DIR:-}/data" ]]; then
-    RECHECK_DB_BYTES=0
-    for db_file in "$INSTALL_DIR/data/tgcloud.db" "$INSTALL_DIR/data/tgcloud.db-wal" "$INSTALL_DIR/data/tgcloud.db-journal"; do
-      if [[ -f "$db_file" && ! -L "$db_file" ]]; then
-        db_size="$(stat -c %s -- "$db_file" 2>/dev/null)" || db_size=0
-        RECHECK_DB_BYTES=$((RECHECK_DB_BYTES + db_size))
-      fi
-    done
-    if [[ "$RECHECK_DB_BYTES" -gt 0 ]]; then
-      RECHECK_BACKUP_PROBE="${BACKUP_DIR:-/opt/tgcloud-backups}"
-      while [[ ! -e "$RECHECK_BACKUP_PROBE" && "$RECHECK_BACKUP_PROBE" != / ]]; do
-        RECHECK_BACKUP_PROBE="$(dirname -- "$RECHECK_BACKUP_PROBE")"
-      done
-      [[ -e "$RECHECK_BACKUP_PROBE" ]] || RECHECK_BACKUP_PROBE=/
-      RECHECK_INSTALL_DEV="$(stat -c %d -- "$INSTALL_PROBE_PATH")"
-      RECHECK_DATA_DEV="$(stat -c %d -- "$INSTALL_DIR/data")"
-      RECHECK_BACKUP_DEV="$(stat -c %d -- "$RECHECK_BACKUP_PROBE")"
-      RECHECK_INSTALL_BYTES=0
-      RECHECK_DATA_BYTES=0
-      RECHECK_BACKUP_BYTES=0
-      RECHECK_BACKUP_COPY_BYTES=$((RECHECK_DB_BYTES + 67108864))
-      if [[ "$RECHECK_DATA_DEV" == "$RECHECK_INSTALL_DEV" ]]; then
-        RECHECK_INSTALL_BYTES=$((RECHECK_INSTALL_BYTES + RECHECK_DB_BYTES))
-      else
-        RECHECK_DATA_BYTES=$((RECHECK_DATA_BYTES + RECHECK_DB_BYTES))
-      fi
-      if [[ "$RECHECK_BACKUP_DEV" == "$RECHECK_INSTALL_DEV" ]]; then
-        RECHECK_INSTALL_BYTES=$((RECHECK_INSTALL_BYTES + RECHECK_BACKUP_COPY_BYTES))
-      elif [[ "$RECHECK_BACKUP_DEV" == "$RECHECK_DATA_DEV" ]]; then
-        RECHECK_DATA_BYTES=$((RECHECK_DATA_BYTES + RECHECK_BACKUP_COPY_BYTES))
-      else
-        RECHECK_BACKUP_BYTES="$RECHECK_BACKUP_COPY_BYTES"
-      fi
-      RECHECK_EXTRA_KB=$(((RECHECK_INSTALL_BYTES + 1023) / 1024))
-      RECHECK_DATA_EXTRA_KB=$(((RECHECK_DATA_BYTES + 1023) / 1024))
-      RECHECK_BACKUP_EXTRA_KB=$(((RECHECK_BACKUP_BYTES + 1023) / 1024))
-    fi
+  RECHECK_BACKUP_PROBE=""
+  if [[ "$DEPENDENCY_MODE" == upgrade ]]; then
+    compute_upgrade_space_reserve "$INSTALL_PROBE_PATH" 67108864
+    RECHECK_EXTRA_KB="$SPACE_RESERVE_INSTALL_KB"
+    RECHECK_DATA_EXTRA_KB="$SPACE_RESERVE_DATA_KB"
+    RECHECK_BACKUP_EXTRA_KB="$SPACE_RESERVE_BACKUP_KB"
+    RECHECK_BACKUP_PROBE="$SPACE_RESERVE_BACKUP_PROBE"
   fi
   if INSTALL_REQUIRED_GIB="$(install_disk_floor_gib "$CONFIG_FILE" "$DEPENDENCY_MODE")"; then
     LC_ALL=C awk -v free="$INSTALL_FREE_KB" -v required="$INSTALL_REQUIRED_GIB" -v extra="$RECHECK_EXTRA_KB" \
@@ -590,16 +579,8 @@ elif [[ $? -eq 3 ]]; then
       || fail "安装 Docker 后安装文件系统可用空间不足 8GB 及升级备份预留，停止部署"
   fi
   if [[ "$DEPENDENCY_MODE" == upgrade ]]; then
-    if [[ "$RECHECK_DATA_EXTRA_KB" -gt 0 ]]; then
-      DATA_FREE_KB="$(df -Pk -- "$INSTALL_DIR/data" | awk 'NR==2 {print $4}')"
-      [[ "$DATA_FREE_KB" -ge "$RECHECK_DATA_EXTRA_KB" ]] \
-        || fail "数据文件系统可用空间不足，停止部署"
-    fi
-    if [[ "$RECHECK_BACKUP_EXTRA_KB" -gt 0 ]]; then
-      BACKUP_FREE_KB="$(df -Pk -- "$RECHECK_BACKUP_PROBE" | awk 'NR==2 {print $4}')"
-      [[ "$BACKUP_FREE_KB" -ge "$RECHECK_BACKUP_EXTRA_KB" ]] \
-        || fail "备份文件系统可用空间不足，停止部署"
-    fi
+    check_separate_fs_space "$RECHECK_DATA_EXTRA_KB" "$INSTALL_DIR/data" "数据文件系统可用空间不足，停止部署"
+    check_separate_fs_space "$RECHECK_BACKUP_EXTRA_KB" "$RECHECK_BACKUP_PROBE" "备份文件系统可用空间不足，停止部署"
   fi
   if [[ "$(stat -c %d -- "$INSTALL_PROBE_PATH")" != "$(stat -c %d -- "$DOCKER_PROBE_PATH")" ]]; then
     DOCKER_FREE_KB="$(df -Pk -- "$DOCKER_PROBE_PATH" | awk 'NR==2 {print $4}')"
@@ -683,57 +664,14 @@ if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then
   check_upgrade_space_before_stop() {
     local config_buffer_bytes="$1"
     local PRESTOP_INSTALL_PROBE PRESTOP_INSTALL_FREE_KB PRESTOP_INSTALL_EXTRA_KB
-    local PRESTOP_DATA_EXTRA_KB PRESTOP_BACKUP_EXTRA_KB PRESTOP_DB_BYTES db_file db_size
-    local PRESTOP_BACKUP_PROBE PRESTOP_INSTALL_DEV PRESTOP_DATA_DEV PRESTOP_BACKUP_DEV
-    local PRESTOP_INSTALL_BYTES PRESTOP_DATA_BYTES PRESTOP_BACKUP_BYTES PRESTOP_BACKUP_COPY_BYTES
-    local PRESTOP_CONFIG_SOURCE PRESTOP_DATA_FREE_KB PRESTOP_BACKUP_FREE_KB
-    PRESTOP_INSTALL_PROBE="$INSTALL_DIR"
-    while [[ ! -e "$PRESTOP_INSTALL_PROBE" && "$PRESTOP_INSTALL_PROBE" != / ]]; do
-      PRESTOP_INSTALL_PROBE="$(dirname -- "$PRESTOP_INSTALL_PROBE")"
-    done
-    [[ -e "$PRESTOP_INSTALL_PROBE" ]] || PRESTOP_INSTALL_PROBE=/
+    local PRESTOP_DATA_EXTRA_KB PRESTOP_BACKUP_EXTRA_KB PRESTOP_BACKUP_PROBE PRESTOP_CONFIG_SOURCE
+    PRESTOP_INSTALL_PROBE="$(existing_ancestor_path "$INSTALL_DIR")"
     PRESTOP_INSTALL_FREE_KB="$(df -Pk -- "$PRESTOP_INSTALL_PROBE" | awk 'NR==2 {print $4}')"
-    PRESTOP_INSTALL_EXTRA_KB=0
-    PRESTOP_DATA_EXTRA_KB=0
-    PRESTOP_BACKUP_EXTRA_KB=0
-    if [[ -d "$INSTALL_DIR/data" && ! -L "$INSTALL_DIR/data" ]]; then
-      PRESTOP_DB_BYTES=0
-      for db_file in "$INSTALL_DIR/data/tgcloud.db" "$INSTALL_DIR/data/tgcloud.db-wal" "$INSTALL_DIR/data/tgcloud.db-journal"; do
-        if [[ -f "$db_file" && ! -L "$db_file" ]]; then
-          db_size="$(stat -c %s -- "$db_file" 2>/dev/null)" || db_size=0
-          PRESTOP_DB_BYTES=$((PRESTOP_DB_BYTES + db_size))
-        fi
-      done
-      if [[ "$PRESTOP_DB_BYTES" -gt 0 ]]; then
-        PRESTOP_BACKUP_PROBE="${BACKUP_DIR:-/opt/tgcloud-backups}"
-        while [[ ! -e "$PRESTOP_BACKUP_PROBE" && "$PRESTOP_BACKUP_PROBE" != / ]]; do
-          PRESTOP_BACKUP_PROBE="$(dirname -- "$PRESTOP_BACKUP_PROBE")"
-        done
-        [[ -e "$PRESTOP_BACKUP_PROBE" ]] || PRESTOP_BACKUP_PROBE=/
-        PRESTOP_INSTALL_DEV="$(stat -c %d -- "$PRESTOP_INSTALL_PROBE")"
-        PRESTOP_DATA_DEV="$(stat -c %d -- "$INSTALL_DIR/data")"
-        PRESTOP_BACKUP_DEV="$(stat -c %d -- "$PRESTOP_BACKUP_PROBE")"
-        PRESTOP_INSTALL_BYTES=0
-        PRESTOP_DATA_BYTES=0
-        PRESTOP_BACKUP_BYTES=0
-        PRESTOP_BACKUP_COPY_BYTES=$((PRESTOP_DB_BYTES + config_buffer_bytes))
-        if [[ "$PRESTOP_DATA_DEV" == "$PRESTOP_INSTALL_DEV" ]]; then
-          PRESTOP_INSTALL_BYTES=$((PRESTOP_INSTALL_BYTES + PRESTOP_DB_BYTES))
-        else
-          PRESTOP_DATA_BYTES=$((PRESTOP_DATA_BYTES + PRESTOP_DB_BYTES))
-        fi
-        if [[ "$PRESTOP_BACKUP_DEV" == "$PRESTOP_INSTALL_DEV" ]]; then
-          PRESTOP_INSTALL_BYTES=$((PRESTOP_INSTALL_BYTES + PRESTOP_BACKUP_COPY_BYTES))
-        elif [[ "$PRESTOP_BACKUP_DEV" == "$PRESTOP_DATA_DEV" ]]; then
-          PRESTOP_DATA_BYTES=$((PRESTOP_DATA_BYTES + PRESTOP_BACKUP_COPY_BYTES))
-        else
-          PRESTOP_BACKUP_BYTES="$PRESTOP_BACKUP_COPY_BYTES"
-        fi
-        PRESTOP_INSTALL_EXTRA_KB=$(((PRESTOP_INSTALL_BYTES + 1023) / 1024))
-        PRESTOP_DATA_EXTRA_KB=$(((PRESTOP_DATA_BYTES + 1023) / 1024))
-        PRESTOP_BACKUP_EXTRA_KB=$(((PRESTOP_BACKUP_BYTES + 1023) / 1024))
-      fi
-    fi
+    compute_upgrade_space_reserve "$PRESTOP_INSTALL_PROBE" "$config_buffer_bytes"
+    PRESTOP_INSTALL_EXTRA_KB="$SPACE_RESERVE_INSTALL_KB"
+    PRESTOP_DATA_EXTRA_KB="$SPACE_RESERVE_DATA_KB"
+    PRESTOP_BACKUP_EXTRA_KB="$SPACE_RESERVE_BACKUP_KB"
+    PRESTOP_BACKUP_PROBE="$SPACE_RESERVE_BACKUP_PROBE"
     PRESTOP_CONFIG_SOURCE="$INSTALL_DIR/.env"
     if [[ "${APPLY_UPGRADE_CONFIG:-false}" == true && -f "${CONFIG_FILE:-}" ]]; then
       PRESTOP_CONFIG_SOURCE="$CONFIG_FILE"
@@ -747,16 +685,8 @@ if [[ -f "$INSTALL_DIR/docker-compose.yml" ]]; then
       [[ "$PRESTOP_INSTALL_FREE_KB" -ge $((8000000 + PRESTOP_INSTALL_EXTRA_KB)) ]] \
         || fail "升级前磁盘空间已不足以容纳 8GB 及数据库备份，尚未停止原 Bot"
     fi
-    if [[ "$PRESTOP_DATA_EXTRA_KB" -gt 0 ]]; then
-      PRESTOP_DATA_FREE_KB="$(df -Pk -- "$INSTALL_DIR/data" | awk 'NR==2 {print $4}')"
-      [[ "$PRESTOP_DATA_FREE_KB" -ge "$PRESTOP_DATA_EXTRA_KB" ]] \
-        || fail "数据文件系统可用空间不足，无法安全创建升级前数据库快照，尚未停止原 Bot"
-    fi
-    if [[ "$PRESTOP_BACKUP_EXTRA_KB" -gt 0 ]]; then
-      PRESTOP_BACKUP_FREE_KB="$(df -Pk -- "$PRESTOP_BACKUP_PROBE" | awk 'NR==2 {print $4}')"
-      [[ "$PRESTOP_BACKUP_FREE_KB" -ge "$PRESTOP_BACKUP_EXTRA_KB" ]] \
-        || fail "备份文件系统可用空间不足，无法安全保存升级前数据库快照，尚未停止原 Bot"
-    fi
+    check_separate_fs_space "$PRESTOP_DATA_EXTRA_KB" "$INSTALL_DIR/data" "数据文件系统可用空间不足，无法安全创建升级前数据库快照，尚未停止原 Bot"
+    check_separate_fs_space "$PRESTOP_BACKUP_EXTRA_KB" "$PRESTOP_BACKUP_PROBE" "备份文件系统可用空间不足，无法安全保存升级前数据库快照，尚未停止原 Bot"
   }
   check_upgrade_space_before_stop 67108864
   CONFIG_BACKUP_PENDING="$(mktemp "$BACKUP_DIR/config-XXXXXXXX.tar.gz.partial")" \

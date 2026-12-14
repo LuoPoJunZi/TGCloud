@@ -12,6 +12,10 @@ import string
 import subprocess  # nosec B404
 from pathlib import Path, PurePosixPath
 
+from tgcloud.deployment import configuration
+from tgcloud.deployment.path_guard import ensure_safe_managed_path
+from tgcloud.deployment.proxy.state import COMPOSE_DEFAULT_ROOT, validate_domain
+
 OWNER = "tgcloud.external_webdav"
 ROOT = Path("/opt/tgcloud-webdav")
 HASH = re.compile(r"\$6\$rounds=200000\$[A-Za-z0-9./]{16}\$[A-Za-z0-9./]{86}")
@@ -100,7 +104,6 @@ def password_hash(value: str, *, existing: str = "", executable: str = "openssl"
 
 
 def canonical(path: Path) -> None:
-    from tgcloud.deployment.path_guard import ensure_safe_managed_path
     ensure_safe_managed_path(
         path,
         allowed_uids=(0, os.geteuid()) if os.name == "posix" else (0,),
@@ -154,12 +157,10 @@ def validate_record(item: dict) -> dict:
             or not re.fullmatch(r"[0-9a-f]{32}", item["revision"])
             or not re.fullmatch(r"[0-9a-f]{64}", item["binding"])):
         raise ValueError("附加功能状态不受支持或归属不符。")
-    from tgcloud.deployment.configuration import checked_directory
-    from tgcloud.deployment.proxy.state import COMPOSE_DEFAULT_ROOT, validate_domain
     if item["instance_dir"] == COMPOSE_DEFAULT_ROOT:
         canonical(Path(item["instance_dir"]))
     else:
-        checked_directory(item["instance_dir"])
+        configuration.checked_directory(item["instance_dir"])
     validate_domain(item["domain"])
     username(item["username"])
     logical_path(item["bot_root"], allow_root=True)

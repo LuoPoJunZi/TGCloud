@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any
 
+from tgcloud.deployment.ui.terminal import Terminal
 from tgcloud.domain.naming import caption_candidate, explain_media_name
 
 REASONS = {"meaningful_original": "原名具有可读语义，保留原名",
@@ -32,7 +35,7 @@ def preview(value: dict) -> dict:
             "scope": "single-media-text-only", "writes": False}
 
 
-def interactive(ui, emit=print):
+def interactive(ui: Any, emit: Callable[[str], None] = print) -> None:
     value = {"file_name": ui.ask("原文件名（留空模拟默认名）"),
              "media_extension": ui.ask("真实媒体扩展名，例如 .mp4（可留空）")}
     emit("粘贴说明文字，单独一行 . 结束；最多 64 行／8192 字。不读取评论、媒体组或隐藏链接实体。")
@@ -48,14 +51,14 @@ def interactive(ui, emit=print):
     show(preview(value), emit)
 
 
-def show(result, emit):
+def show(result: dict[str, Any], emit: Callable[[str], None]) -> None:
     emit("预览文件名：" + result["file_name"])
     emit("选择原因：" + result["reason_text"])
     emit("说明规则评分：" + str(result["caption_score"]) + "（不是 AI 置信度）")
     emit("仅本地预览；不校验远端重名，不修改已登记任务或云端文件。")
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, help="读取本地 JSON 样例；不把说明或秘密放入命令行参数")
     parser.add_argument("--json", action="store_true", help="以 JSON 输出单媒体文字预览结果")
@@ -77,7 +80,6 @@ def main(argv=None):
         else:
             if args.json:
                 raise ValueError("--json 需搭配 --input")
-            from .terminal import Terminal
             ui = Terminal()
             interactive(ui)
         return 0

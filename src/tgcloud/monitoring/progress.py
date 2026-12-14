@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import math
 import time
+from typing import Any
 
 DISPLAY_SAMPLE_TTL = 5
 
 
 def _record_progress(
-    self, task_id: int, stage: str, count: int, speed: float | None = None, *, reset: bool = False,
+    self: Any, task_id: int, stage: str, count: int, speed: float | None = None, *, reset: bool = False,
 ) -> None:
     if not hasattr(self, "_progress"):
         self._progress = {}
@@ -23,7 +24,7 @@ def _record_progress(
     }
 
 
-def _stage_rate(self, stage: str) -> float:
+def _stage_rate(self: Any, stage: str) -> float:
     # Preserve the scheduler's existing numeric API and 20-second observation
     # window. An unavailable display sample must not break resource control.
     return sum(p["speed"] for p in getattr(self, "_progress", {}).values()
@@ -42,7 +43,7 @@ def sample_rate(progress: dict | None, *, now: float | None = None) -> float | N
     return float(speed)
 
 
-def dashboard_rates(service, counts: dict, *, sender_id: int | None = None) -> tuple[float | None, float | None]:
+def dashboard_rates(service: Any, counts: dict[str, Any], *, sender_id: int | None = None) -> tuple[float | None, float | None]:
     """Task rates, not NIC rates. Incomplete active totals stay unknown, not zero."""
     progress = getattr(service, "_progress", {})
     downloads = getattr(service, "download_tasks", {})

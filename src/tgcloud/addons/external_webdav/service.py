@@ -6,22 +6,23 @@ import os
 import secrets
 import shlex
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from tgcloud.addons.external_webdav import (
     config,
     discovery,
-    entry,
+    runtime_bundle,
     scope,
-    verification,
 )
-from tgcloud.addons.external_webdav.entry import HEADER
-from tgcloud.cli.terminal import confirm_nat_public_ipv4
+from tgcloud.addons.external_webdav.runtime_bundle import HEADER
+from tgcloud.deployment import host_cli
 from tgcloud.deployment.host import edition_lock
 from tgcloud.deployment.lifecycle import uninstall
 from tgcloud.deployment.proxy import maintenance
+from tgcloud.deployment.proxy import webdav_probe as verification
 from tgcloud.deployment.proxy.manager import (
     NGINX_IMAGE,
     PROXY_ROOT,
@@ -31,11 +32,26 @@ from tgcloud.deployment.proxy.manager import (
     render_config_set,
 )
 from tgcloud.deployment.proxy.ownership import proxy_identity
-from tgcloud.deployment.proxy.state import certificate_domains
+from tgcloud.deployment.proxy.selection import confirm_nat_public_ipv4
+from tgcloud.deployment.proxy.state import (
+    certificate_domains,
+    validate_domain,
+    validate_email,
+)
 
 
 class Service:
-    def __init__(self, product, session, log, ui, *, root: Path = config.ROOT, instance_provider=None, proxy_manager=None):
+    def __init__(
+        self,
+        product: Any,
+        session: Any,
+        log: Callable[[str], None],
+        ui: Any,
+        *,
+        root: Path = config.ROOT,
+        instance_provider: Any = None,
+        proxy_manager: Any = None,
+    ) -> None:
         self.product, self.session, self.log, self.ui, self.root = product, session, log, ui, root
         self.directory = root / product.key
         self.record_path = self.directory / "config.json"
@@ -49,7 +65,73 @@ class Service:
             if ui is not None else None,
         )
 
-    def preflight(self, directory: str | None, domain: str = "", *, require_running: bool = True):
+    def _verify_auth_files(self, auth_dir: Path, state: dict) -> None:
+        requires_auth = state.get("version") == 2 or (state.get("version") == 3 and state.get("external_webdav"))
+        if requires_auth and not auth_dir.is_dir():
+            raise ValueError("schema 2 代理缺少受管认证目录。")
+        for owner in state.get("external_webdav", {}):
+            if not (auth_dir / (owner + ".htpasswd")).is_file():
+                raise ValueError("活动外部路由缺少认证文件，停止，不猜测密码。")
+        if not auth_dir.exists():
+            return
+        if not auth_dir.is_dir() or {p.name for p in auth_dir.iterdir()} - {"clouddrive2.htpasswd"}:
+            raise ValueError("共享认证目录含未知资源。")
+        for path in auth_dir.iterdir():
+            config.canonical(path)
+            if (
+                not path.is_file()
+                or path.stat().st_size > 16384
+                or (os.name == "posix" and path.stat().st_mode & 0o007)
+            ):
+                raise ValueError("认证文件类型／大小不受支持。")
+            entries = config.auth_entries(path.read_text(encoding="ascii"))
+            if path == self.auth and self.record():
+                record = self.record()
+                allowed = {
+                    record["username"],
+                    *(m["username"] for m in record.get("members", []) if m["phase"] in {"enabled", "pending"}),
+                }
+                if entries.keys() - allowed or (record["phase"] == "disabled" and entries):
+                    raise ValueError("认证文件包含未登记或已撤销的账号；拒绝发布。")
+
+    def _verify_managed_proxy_files(self, root: Path, state: dict) -> None:
+        if (root / "docker-compose.yml").exists():
+            expected = render_compose(certificate_domains(state), external_auth=state.get("version") == 2)
+            if (root / "docker-compose.yml").read_text().replace("\r\n", "\n") != expected:
+                raise ValueError("共享 Compose 与受管清单不一致；不自动接管或覆盖。")
+            files = render_config_set(state)
+            directory_path = root / "nginx/conf.d"
+            if {path.name for path in directory_path.iterdir()} != {
+                Path(name).name for name in files if name.startswith("conf.d/")
+            }:
+                raise ValueError("共享代理含未知或缺失路由文件。")
+            for name, content in files.items():
+                path = root / "nginx" / name
+                config.canonical(path)
+                if not path.is_file() or path.read_text() != content:
+                    raise ValueError("共享 Nginx 文件与状态不一致；先人工恢复受管基线。")
+        elif state["domains"] or state.get("external_webdav"):
+            raise ValueError("共享代理有状态但运行配置缺失。")
+
+    def _verify_external_domain(self, state: dict, domain: str) -> None:
+        existing_domain = next(iter(certificate_domains(state)), "")
+        if domain or existing_domain:
+            environment = self.manager.probe(domain or existing_domain)
+            if not environment.ports_safe:
+                raise ValueError("80/443 存在其他占用或归属不明；不接管任何服务。")
+        if not domain:
+            return
+        if not self._inside_lock:
+            environment = self.manager.confirm_nat(domain, environment)
+        self.manager._validate_environment(environment)
+        for item in state["domains"].values():
+            if item["domain"] == domain:
+                raise ValueError("外部域名不得复用管理域名。")
+        for key, item in state.get("external_webdav", {}).items():
+            if key != self.product.key and item["domain"] == domain:
+                raise ValueError("外部域名已由其他实例占用。")
+
+    def preflight(self, directory: str | None, domain: str = "", *, require_running: bool = True) -> tuple[Any, dict[str, Any]]:
         provider = self.instance_provider or discovery.selected
         instance = provider(self.product, directory, self.session, self.log, require_running=require_running)
         self.manager.prepare()
@@ -67,70 +149,22 @@ class Service:
         external = self.manager.external_entry(state)
         if external:
             external.preflight(domain)
-        if external is None and ((managed and not (root / "docker-compose.yml").is_file()) or (
-                (state["domains"] or state.get("external_webdav")) and len(managed) != 2)):
+        if external is None and (
+            (managed and not (root / "docker-compose.yml").is_file())
+            or ((state["domains"] or state.get("external_webdav")) and len(managed) != 2)
+        ):
             raise ValueError("共享代理只部分存在；不自动修复或接管。")
         config.canonical(root)
         for path in (root / "docker-compose.yml", root / "external-auth"):
             config.canonical(path)
-        auth_dir = root / "external-auth"
-        requires_auth = state.get("version") == 2 or (state.get("version") == 3 and state.get("external_webdav"))
-        if requires_auth and not auth_dir.is_dir():
-            raise ValueError("schema 2 代理缺少受管认证目录。")
-        for owner in state.get("external_webdav", {}):
-            if not (auth_dir / (owner + ".htpasswd")).is_file():
-                raise ValueError("活动外部路由缺少认证文件，停止，不猜测密码。")
-        if auth_dir.exists():
-            if not auth_dir.is_dir() or {p.name for p in auth_dir.iterdir()} - {"clouddrive2.htpasswd"}:
-                raise ValueError("共享认证目录含未知资源。")
-            for path in auth_dir.iterdir():
-                config.canonical(path)
-                if (not path.is_file() or path.stat().st_size > 16384
-                        or (os.name == "posix" and path.stat().st_mode & 0o007)):
-                    raise ValueError("认证文件类型／大小不受支持。")
-                entries = config.auth_entries(path.read_text(encoding="ascii"))
-                if path == self.auth and self.record():
-                    record = self.record()
-                    allowed = {record["username"], *(m["username"] for m in record.get("members", [])
-                                                     if m["phase"] in {"enabled", "pending"})}
-                    if entries.keys() - allowed or (record["phase"] == "disabled" and entries):
-                        raise ValueError("认证文件包含未登记或已撤销的账号；拒绝发布。")
-        if external is not None:
-            pass  # The adapter validates its own site list, mounts and identity.
-        elif (root / "docker-compose.yml").exists():
-            expected = render_compose(certificate_domains(state), external_auth=state.get("version") == 2)
-            if (root / "docker-compose.yml").read_text().replace("\r\n", "\n") != expected:
-                raise ValueError("共享 Compose 与受管清单不一致；不自动接管或覆盖。")
-            files = render_config_set(state)
-            directory_path = root / "nginx/conf.d"
-            if {path.name for path in directory_path.iterdir()} != {Path(name).name for name in files if name.startswith("conf.d/")}:
-                raise ValueError("共享代理含未知或缺失路由文件。")
-            for name, content in files.items():
-                path = root / "nginx" / name
-                config.canonical(path)
-                if not path.is_file() or path.read_text() != content:
-                    raise ValueError("共享 Nginx 文件与状态不一致；先人工恢复受管基线。")
-        elif state["domains"] or state.get("external_webdav"):
-            raise ValueError("共享代理有状态但运行配置缺失。")
-        existing_domain = next(iter(certificate_domains(state)), "")
-        if domain or existing_domain:
-            environment = self.manager.probe(domain or existing_domain)
-            if not environment.ports_safe:
-                raise ValueError("80/443 存在其他占用或归属不明；不接管任何服务。")
-        if domain:
-            if not self._inside_lock:
-                environment = self.manager.confirm_nat(domain, environment)
-            self.manager._validate_environment(environment)
-            for key, item in state["domains"].items():
-                if item["domain"] == domain:
-                    raise ValueError("外部域名不得复用管理域名。")
-            for key, item in state.get("external_webdav", {}).items():
-                if key != self.product.key and item["domain"] == domain:
-                    raise ValueError("外部域名已由其他实例占用。")
+        self._verify_auth_files(root / "external-auth", state)
+        if external is None:
+            self._verify_managed_proxy_files(root, state)
+        self._verify_external_domain(state, domain)
         return instance, state
 
     @contextmanager
-    def locked(self):
+    def locked(self) -> Iterator[None]:
         # Same order as the core uninstaller: Edition first, shared proxy second.
         with (edition_lock(Path("/opt/tgcloud-cli-locks") / (self.product.key + ".lock")),
               self.session.hold_lock(proxy_lock_command())):
@@ -141,7 +175,7 @@ class Service:
             finally:
                 self._inside_lock = previous
 
-    def record(self):
+    def record(self) -> dict[str, Any] | None:
         item = config.read_record(self.record_path)
         if item and item["edition"] != self.product.key:
             raise ValueError("附加功能记录实例与目录不符。")
@@ -179,15 +213,17 @@ class Service:
         if code or not output.strip().isdigit() or not 0 < int(output.strip()) < 65536:
             raise ValueError("不能确认受管 Nginx worker 组，拒绝扩大认证文件权限。")
         gid = int(output.strip())
-        if not external and self.auth == Path(PROXY_ROOT) / "external-auth" / (self.product.key + ".htpasswd"):
-            from tgcloud.cli import host_cli
-            if host_cli.supports("webdav-entry"):
-                res = host_cli.invoke("webdav-entry", "write-auth", self.product.key, str(gid),
-                                      input_text=content.decode("ascii"))
-                if res is not None and res[0] == 0:
-                    return
-                if res is not None:
-                    raise ValueError(res[1].strip() or "Go 外部认证文件写入失败。")
+        if (
+            not external
+            and self.auth == Path(PROXY_ROOT) / "external-auth" / (self.product.key + ".htpasswd")
+            and host_cli.supports("webdav-entry")
+        ):
+            res = host_cli.invoke("webdav-entry", "write-auth", self.product.key, str(gid),
+                                  input_text=content.decode("ascii"))
+            if res is not None and res[0] == 0:
+                return
+            if res is not None:
+                raise ValueError(res[1].strip() or "Go 外部认证文件写入失败。")
         config.canonical(self.auth.parent)
         self.auth.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
         os.chown(self.auth.parent, 0, gid)
@@ -230,7 +266,7 @@ class Service:
         else:
             self.log("请运行 tgcloud-webdav check 复核。" if check else "下次管理，请运行：\ntgcloud-webdav")
 
-    def assert_binding(self, item: dict, instance) -> None:
+    def assert_binding(self, item: dict[str, Any], instance: Any) -> None:
         if (item["instance_dir"] != str(instance.directory) or item["binding"] != config.binding(instance.config)
                 or item["backend_image"] != instance.gateway_image):
             raise ValueError("Bot 目录配置／网关版本已变化；外部范围不自动扩大，请用 configure 显式核对。")
@@ -257,7 +293,6 @@ class Service:
         instance, state = self.preflight(install_dir or (previous or {}).get("instance_dir"))
         self.log("检查通过。")
         management_url = scope.management_address(instance, self.product, state)
-        from tgcloud.deployment.proxy.state import validate_domain, validate_email
         domain = self.ui.ask("外部 HTTPS 域名（不能复用管理域名）", default=(previous or {}).get("domain", ""), validate=validate_domain)
         email = self.ui.ask("Let's Encrypt 邮箱（可留空）", validate=validate_email)
         relative = config.decode(instance.config, "TARGET_PATH").strip("/")
@@ -485,8 +520,8 @@ class Service:
                         verified_origin: dict | None = None) -> None:
         """Install only reviewed host Python, never Bot deps or user configs."""
         if os.name == "posix":
-            with entry._publication_lock(self.root):
-                entry.install_runtime_bundle(source, identity, root=self.root, launcher=launcher, verified_origin=verified_origin)
+            with runtime_bundle._publication_lock(self.root):
+                runtime_bundle.install_runtime_bundle(source, identity, root=self.root, launcher=launcher, verified_origin=verified_origin)
         else:
-            entry.install_runtime_bundle(source, identity, root=self.root, launcher=launcher, verified_origin=verified_origin)
+            runtime_bundle.install_runtime_bundle(source, identity, root=self.root, launcher=launcher, verified_origin=verified_origin)
         self.management_hint()

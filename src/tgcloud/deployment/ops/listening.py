@@ -6,10 +6,18 @@ import argparse
 import os
 import shutil
 import subprocess  # nosec B404
+from collections.abc import Sequence
 from contextlib import ExitStack
+from pathlib import Path
+from typing import Any
+
+from tgcloud.deployment import architecture, host, instances, preflight, runtime
+from tgcloud.deployment.profiles import PRODUCTS
+from tgcloud.deployment.ui import choose
+from tgcloud.deployment.ui.presentation import numbered_menu
 
 
-def main(argv=None):
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="可选监听账号终端授权；不重启 Bot 或网关"
     )
@@ -17,20 +25,13 @@ def main(argv=None):
     parser.add_argument("--edition", choices=("clouddrive2",), default="clouddrive2")
     parser.add_argument("--install-dir")
     args = parser.parse_args(argv)
-    from pathlib import Path
 
-    from tgcloud.deployment import instances, preflight, runtime
-    from tgcloud.deployment.host import LocalSession, SafeLog, edition_lock
-    from tgcloud.deployment.profiles import PRODUCTS
-
-    log = SafeLog()
+    log = host.SafeLog()
     stage = "Linux 与 Docker 环境检查"
     try:
         preflight.validate_host()
         # Do not let root's docker CLI context silently target another host.
-        from tgcloud.deployment.architecture import check_environment
-
-        check_environment()
+        architecture.check_environment()
         root = Path(__file__).resolve().parents[4]
         stage = "本地管理工具完整性检查"
         if (root / "installation.json").exists():
@@ -39,13 +40,11 @@ def main(argv=None):
         if not docker:
             raise ValueError("Docker 不可用")
         product = PRODUCTS[args.edition]
-        session = LocalSession(log)
-        from tgcloud.deployment.architecture import check_docker
-
+        session = host.LocalSession(log)
         stage = "本机 Docker 检查"
-        check_docker(session)
+        architecture.check_docker(session)
         stage = "实例身份与运行版本检查"
-        with edition_lock(Path("/opt/tgcloud-cli-locks") / (product.key + ".lock")):
+        with host.edition_lock(Path("/opt/tgcloud-cli-locks") / (product.key + ".lock")):
             item = instances.discover(
                 product,
                 instances.docker_inventory(session),
@@ -62,7 +61,7 @@ def main(argv=None):
         return 1
 
 
-def account_command(product, action, *, docker=None):
+def account_command(product: Any, action: str, *, docker: str | None = None) -> int:
     """Execute only the personal-account endpoint after caller identity checks."""
     if action not in {"login", "status", "disable"}:
         raise ValueError("未知监听操作")
@@ -81,11 +80,8 @@ def account_command(product, action, *, docker=None):
         return subprocess.run(command, check=False, **options).returncode  # nosec B603
 
 
-def manage(manager, instance):
+def manage(manager: Any, instance: Any) -> None:
     """The selected Edition's terminal menu reuses the verified CLI operations."""
-    from tgcloud.cli.management import choose
-    from tgcloud.cli.presentation import numbered_menu
-
     actions = {"1": "login", "2": "status", "3": "disable"}
     while True:
         instance = manager.recheck(instance)
