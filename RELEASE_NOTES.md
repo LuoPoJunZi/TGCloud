@@ -1,15 +1,14 @@
-## TGCloud v0.2.7
+## TGCloud v0.2.8
 
-- 细化首页异常原因与任务排队提示：保留现有首页排版与按钮，动态显示 WebDAV 认证／权限异常、网关限流冷却剩余秒数、调度已暂停、内存保护与磁盘不足；任务列表与详情明确展示并发位置、资源等待、限流或重试倒计时原因。
-- 优化监听管理与批量配置体验：按账号状态动态显示启用／停用按钮，已登录后隐藏首次登录教程，来源按每页 8 个分页并保留详情返回页码与异常原因；单条添加来源默认保持暂停并弹出直达配置卡，支持多行一次批量添加最多 10 个来源，并支持仅用于管理展示的来源备注。
-- 改进筛选规则测试与编辑效率：规则测试默认检查最近 20 条消息并将规则匹配与文件去重分开归纳统计，关键词与名单类输入同时兼容换行及中英文逗号（保留英文短语内部空格），文件大小支持自然简写，并支持在规则编辑页直接复制已有来源规则及保存后直接返回原页面。
-- 强化任务恢复操作与通知合并：支持从最近任务、搜索结果、待确认列表、批量结果与监听失败列表详情返回时保留原页码；按本地文件实际完整性精准提供重新下载、重新上传、永久保留、二次确认放弃本地副本、换名重传与立即重试按钮；支持单任务进度原地更新及媒体组／批次完成汇总，重复提交提供查看原任务入口，输入过期提供明确提示和重新填写按钮；现有部署方式、数据库版本与运行配置保持不变。
+- 优化 WebDAV 健康探测抗抖动能力：区分确定性故障（401/403/429 仍第 1 次失败即拦截并严格保留原冷却窗口）与瞬时故障（超时、HTTP 5xx/`GeneralFailure`、普通探测失败）；健康状态下首次瞬时异常保持调度窗口就绪并在 5 秒后快速复检，连续 2 次失败才熔断。
+- 加快冷启动与非限流故障恢复速度：启动尚未就绪或已确认非限流故障后，健康探测循环采用 `5s → 10s → 20s → 30s` 渐进退避并在恢复正常时记录日志，停机事件触发时可即时退出。
+- 细化 WebDAV 探测服务端与超时分类：`rclone` 探测支持识别 HTTP 500/502/503/504 与 `GeneralFailure`（接入服务端异常观测）及超时的脱敏日志区分，保持既有命令契约、部署方式与数据库版本不变。
 
 ## 安装与升级
 
-公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.7/docs/install.md)
+公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.8/docs/install.md)
 
-独立 Docker Compose 的下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.7/docs/compose-guide.md)
+独立 Docker Compose 的下载、校验和初始化命令见部署教程。[Compose 部署教程](https://github.com/LuoPoJunZi/TGCloud/blob/v0.2.8/docs/compose-guide.md)
 
 ## 发布附件
 

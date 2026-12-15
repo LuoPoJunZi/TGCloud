@@ -27,7 +27,7 @@
 
 模块间遵循单向无环分层约束：`version`/`config` 位于基础层，`domain` 仅依赖基础层，`persistence`、`storage` 与 `monitoring` 向上承接，`listening`、`transfer`、`telegram` 构成 Bot 运行链路；宿主侧由 `deployment` 向上延伸至 `addons` 与 `compose`，`deployment/` 内部遵循 `<dep_root> -> ui -> proxy -> ops -> lifecycle` 单向分层，且全仓全部 16 个 Python 包内部均已消除模块级循环依赖（含 `deployment/proxy/validation.py`、`telegram/formatting.py`、`compose/fs.py`、`addons/external_webdav/runtime_bundle.py` 与 `deployment/runtime_installer.py` 等底层解耦支撑），并由组合装配根（`cli` 与包根入口 `app.py`）统一注册回调。所有顶层、`deployment/` 内部、全仓各包内零循环依赖约束、`deployment/runtime.py` 顶层纯标准库边界、非分发模块本地导入卫生（`LocalImportHygieneTests`）及生产代码 100% 模块级函数／方法类型注解覆盖与 `from __future__ import annotations` 门禁（`TypeAnnotationCoverageTests`）均由 `tests/repository/test_architecture_layers.py` 通过 AST 静态检查强制验证。
 
-Telegram 事件进入持久化任务和计划，经资源窗口调度下载／流式传输，再由 rclone 写入 CloudDrive2 WebDAV。宿主 CLI 延迟导入，帮助和版本检查不要求 Bot 依赖。Python 版本定义见 `src/tgcloud/version.py`，Go 宿主工具版本定义见 `hostcli/internal/hostutil/version.go`，仓库检查会核对两者一致。当前版本为 0.2.7。
+Telegram 事件进入持久化任务和计划，经资源窗口调度下载／流式传输，再由 rclone 写入 CloudDrive2 WebDAV。宿主 CLI 延迟导入，帮助和版本检查不要求 Bot 依赖。Python 版本定义见 `src/tgcloud/version.py`，Go 宿主工具版本定义见 `hostcli/internal/hostutil/version.go`，仓库检查会核对两者一致。当前版本为 0.2.8。
 
 ## 开发环境
 
