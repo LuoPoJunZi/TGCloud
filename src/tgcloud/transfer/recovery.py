@@ -132,6 +132,14 @@ async def _release_retained_copy(self: Any, task: dict[str, Any]) -> None:
 def _local_complete(self: Any, task: dict[str, Any]) -> bool:
     return local_copy_complete(task, self.settings.download_dir)
 
+
+async def _emit_task_notice(self: Any, task_id: int, stage: str, text: str) -> None:
+    handler = getattr(self, "_notify_task_event", None)
+    if callable(handler):
+        await handler(task_id, stage, text)
+    else:
+        await self._notify(text)
+
 def _retry_task(self: Any, task: dict[str, Any]) -> bool:
     task_id = int(task["id"])
     if (task_id in getattr(self, "_cancelling", set())

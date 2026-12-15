@@ -19,7 +19,7 @@ from tgcloud.domain.naming import (
 )
 from tgcloud.domain.states import FAILED_STATES, RETAINED_UPLOAD_DELAYS, can_transition
 from tgcloud.storage.rclone import MoveUncertainError
-from tgcloud.transfer.recovery import _release_retained_copy
+from tgcloud.transfer.recovery import _emit_task_notice, _release_retained_copy
 
 
 async def _choose_remote_final(self: Any, file_name: str, task_id: int) -> str:
@@ -52,6 +52,14 @@ def _defer_retained_upload(self: Any, task_id: int, error: str, kind: str | None
             or task.get("remote_final_path") or needs_review(task)
             or not local_copy_complete(task, root)):
         return False
+    is_pinned = getattr(self.db, "is_retained_pinned", None)
+    if callable(is_pinned) and is_pinned(task_id):
+        self.db.transition(
+            task_id, "upload_failed_retained",
+            error=error, failure_kind=kind, next_retry_at=0,
+            wait_reason="已永久保留本地副本，不再自动清理",
+        )
+        return True
     attempts = task.get("retained_upload_attempts") or 0
     expired = failed_copy and attempts >= len(RETAINED_UPLOAD_DELAYS)
     delay = RETAINED_UPLOAD_DELAYS[min(attempts, len(RETAINED_UPLOAD_DELAYS) - 1)]
@@ -70,7 +78,10 @@ async def _hold_transfer_failure(self: Any, task_id: int, exc: Exception, *, str
     if kind not in {"remote_conflict", "authentication", "permission", "rate_limited"}:
         return False
     if not stream and _defer_retained_upload(self, task_id, safe_failure(exc), kind):
-        await self._notify(f"⚠️ 任务 #{task_id} 上传暂未完成\n{safe_failure(exc)}\n本地副本已保留，等待自动补传。")
+        await _emit_task_notice(
+            self, task_id, "failed",
+            f"⚠️ 任务 #{task_id} 上传暂未完成\n{safe_failure(exc)}\n本地副本已保留，等待自动补传。",
+        )
         return True
     self.db.transition(
         task_id, "download_failed" if stream else "upload_failed_retained",
@@ -78,7 +89,10 @@ async def _hold_transfer_failure(self: Any, task_id: int, exc: Exception, *, str
         verification_method=None, verified_at=None,
         wait_reason="已停止自动重试；请查看任务详情选择恢复操作", next_retry_at=0,
     )
-    await self._notify(f"⚠️ 任务 #{task_id} 需要处理\n{safe_failure(exc)}\n使用 /task {task_id} 查看详情。")
+    await _emit_task_notice(
+        self, task_id, "failed",
+        f"⚠️ 任务 #{task_id} 需要处理\n{safe_failure(exc)}\n使用 /task {task_id} 查看详情。",
+    )
     return True
 
 
@@ -130,12 +144,18 @@ async def _complete_cloud_receive(
         wait_reason=None,
         next_retry_at=0,
     )
-    await self._notify(
+    unpin = getattr(self.db, "set_retained_pinned", None)
+    if callable(unpin):
+        unpin(task_id, False)
+    await _emit_task_notice(
+        self,
+        task_id,
+        "completed",
         f"✅ Bot 传输已完成，{self.destination_label} 已接收\n"
         f"任务：#{task_id}\n"
         f"文件：{task['file_name']}\n"
         f"{self.destination_label} 路径：{final_remote}\n"
-        "WebDAV 远端大小已经复验，本地临时文件已经清理。"
+        "WebDAV 远端大小已经复验，本地临时文件已经清理。",
     )
 
 
@@ -417,9 +437,12 @@ async def _execute_upload(self: Any, task_id: int, task: dict[str, Any]) -> None
                     verification_method=None, verified_at=None,
                     wait_reason="WebDAV 改名结果未确认；保留本地和远端文件", next_retry_at=0,
                 )
-                await self._notify(
+                await _emit_task_notice(
+                    self,
+                    task_id,
+                    "failed",
                     f"❌ WebDAV 改名结果未确认，任务 #{task_id} 已停止自动重试。"
-                    "本地文件已保留，请先核对远端临时文件与目标文件。"
+                    "本地文件已保留，请先核对远端临时文件与目标文件。",
                 )
                 return
             except Exception as exc:  # noqa: BLE001 - retry external I/O
@@ -439,9 +462,12 @@ async def _execute_upload(self: Any, task_id: int, task: dict[str, Any]) -> None
         if _defer_retained_upload(self, task_id, error, current.get("failure_kind"), failed_copy=started[0]):
             return
         self.db.transition(task_id, "upload_failed_retained", error=error, next_retry_at=0)
-        await self._notify(
+        await _emit_task_notice(
+            self,
+            task_id,
+            "failed",
             f"❌ 上传失败但本地文件已保留\n任务：#{task_id}\n"
-            f"修复 {self.destination_label} 后使用 /retry 重试。"
+            f"修复 {self.destination_label} 后使用 /retry 重试。",
         )
     except asyncio.CancelledError:
         _handle_upload_cancelled(self, task_id, deferred=deferred)

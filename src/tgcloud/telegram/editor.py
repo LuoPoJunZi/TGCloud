@@ -19,7 +19,11 @@ from tgcloud.domain.classification import safe_directory
 from tgcloud.domain.planning import FIELDS, PlanningError, name_plan, profile
 from tgcloud.domain.source_directories import media_directory
 from tgcloud.listening.service import ListenerReadError
-from tgcloud.telegram.listening_tools import test_result
+from tgcloud.persistence.plans import source_display_name
+from tgcloud.telegram.listening_tools import (
+    cache_test_results,
+    test_summary_text,
+)
 
 from .editor_state import (
     FIELD_LABELS,
@@ -71,7 +75,17 @@ __all__ = [
 ]
 
 
-async def start(owner: Any, event: Any, kind: str, source: int | None = None, revision: int | None = None, *, page: str | None = None) -> None:
+async def start(
+    owner: Any,
+    event: Any,
+    kind: str,
+    source: int | None = None,
+    revision: int | None = None,
+    *,
+    page: str | None = None,
+    back_page: int = 1,
+    notice: str = "",
+) -> None:
     actor = current_user(owner.settings.allowed_user_id)
     repo = ui().store(owner)
     repo.authorize(actor, admin=kind != "personal")
@@ -94,6 +108,7 @@ async def start(owner: Any, event: Any, kind: str, source: int | None = None, re
         copy.deepcopy(original),
         source,
         revision,
+        back_page=back_page,
         expires=time.monotonic() + 300,
     )
     if actor not in drafts(owner) and len(drafts(owner)) >= 128:
@@ -116,6 +131,7 @@ async def start(owner: Any, event: Any, kind: str, source: int | None = None, re
             if kind == "aliases"
             else "rules"
         ),
+        notice=notice,
     )
 
 
@@ -139,7 +155,7 @@ async def save(owner: Any, event: Any, d: Draft) -> None:
             except ListenerReadError:
                 drafts(owner).pop(actor, None)
                 ui().interactions(owner).pop(actor, None)
-                await ui().source_card(owner, event, d.source)
+                await ui().source_card(owner, event, d.source, page=d.back_page)
                 return
     elif d.kind == "personal":
         with repo.transaction(actor):
@@ -161,22 +177,14 @@ async def save(owner: Any, event: Any, d: Draft) -> None:
             repo.set_directory(actor, **d.config)
     drafts(owner).pop(actor, None)
     ui().interactions(owner).pop(actor, None)
-    await ui().output(
-        event,
-        "设置已保存，仅作用于新计划；已入队任务保持原名称和目录。"
-        + ("\n目录模式已切换，来源已暂停；核对后点击启用。"
-           if d.source is not None and changed_layout else ""),
-        [
-            [
-                ui().token_button(
-                    owner,
-                    actor,
-                    "返回监听来源" if d.source is not None else "返回转存设置",
-                    ("source", d.source) if d.source is not None else ("settings",),
-                )
-            ]
-        ],
-    )
+    if d.source is not None:
+        note = "✅ 设置已保存（目录模式已切换，来源已暂停；核对后点击启用）。" if changed_layout else "✅ 设置已保存，仅作用于新计划。"
+        await ui().source_card(owner, event, d.source, notice=note, page=d.back_page)
+        return
+    if d.kind == "personal":
+        await ui().settings(owner, event, notice="✅ 设置已保存，仅作用于新计划。")
+        return
+    await start(owner, event, "aliases", back_page=d.back_page, notice="✅ 目录别名已保存。")
 
 
 async def _cancel_draft(owner: Any, event: Any, actor: int, d: Draft) -> None:
@@ -184,7 +192,7 @@ async def _cancel_draft(owner: Any, event: Any, actor: int, d: Draft) -> None:
     drafts(owner).pop(actor, None)
     ui().interactions(owner).pop(actor, None)
     if d.source is not None:
-        await ui().source_card(owner, event, d.source)
+        await ui().source_card(owner, event, d.source, page=d.back_page)
     else:
         await ui().settings(owner, event)
 
@@ -345,9 +353,14 @@ async def _run_editor_preview(owner: Any, event: Any, d: Draft, identity: str, v
     actor = current_user(owner.settings.allowed_user_id)
     results = await owner.listener.test(actor, d.source, config=copy.deepcopy(d.config))
     require(owner, identity, version)
-    text = "草稿最近消息测试（只读，不登记任务）\n" + (
-        "\n".join(test_result(mid, matched, reason, naming) for mid, matched, reason, naming in results)
-        or "没有可测试的最近消息。"
+    source = ui().store(owner).source(actor, d.source)
+    title = source_display_name(source)
+    cache_test_results(owner, actor, title, results)
+    text = test_summary_text(
+        title,
+        results,
+        header="🧪 草稿最近消息测试",
+        footer="仅使用草稿规则做只读测试，未修改原设置也未创建任务。",
     )
     await show(owner, event, d, "sample", text)
 
@@ -392,6 +405,22 @@ async def callback(owner: Any, event: Any, args: tuple[Any, ...]) -> None:
             return
         if operation == "page":
             page = values[0]
+        elif operation == "copy-rules":
+            page = f"copy-rules:{int(values[0])}"
+        elif operation == "copy-rules-apply":
+            target_source = repo.source(actor, int(values[0]))
+            if target_source["deleted"] or target_source["id"] == d.source:
+                raise PlanningError("所选来源不可用，请刷新。")
+            d.config["rules"] = copy.deepcopy(target_source["config"]["rules"])
+            d.group = 0
+            await show(
+                owner,
+                event,
+                d,
+                "rules",
+                f"已复制「{source_display_name(target_source)}」的筛选规则（保存后生效；目录与模式未改变）。",
+            )
+            return
         elif operation == "list":
             page = "list:" + values[0]
         elif operation in {"type", "sample-type", "clear", "remove", "choice", "group", "drop-group", "add-group", "all"}:

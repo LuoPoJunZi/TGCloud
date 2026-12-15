@@ -20,6 +20,7 @@ from tgcloud.listening import service as listening_service
 from tgcloud.monitoring.watchdog import DownloadGuard
 from tgcloud.storage.policies import policy_for
 from tgcloud.storage.rclone import MoveUncertainError
+from tgcloud.transfer.recovery import _emit_task_notice
 
 
 async def _finalize_stream_remote(
@@ -154,9 +155,15 @@ async def _handle_stream_listener_error(self: Any, task_id: int, exc: Any, strea
         task_id, "download_failed", local_path=None, error=str(exc), failure_kind=exc.failure_kind
     )
     if exc.failure_kind == "rate_limited":
-        await self._notify(f"⏳ 任务 #{task_id}：{exc}；流式远端现场已保留，请在冷却后核对恢复。")
+        await _emit_task_notice(
+            self, task_id, "failed",
+            f"⏳ 任务 #{task_id}：{exc}；流式远端现场已保留，请在冷却后核对恢复。",
+        )
     else:
-        await self._notify(f"⚠️ 任务 #{task_id} 未能读取监听附件：{exc}；已有远端现场保留供核对。")
+        await _emit_task_notice(
+            self, task_id, "failed",
+            f"⚠️ 任务 #{task_id} 未能读取监听附件：{exc}；已有远端现场保留供核对。",
+        )
 
 
 async def _handle_stream_move_uncertain(
@@ -172,9 +179,10 @@ async def _handle_stream_move_uncertain(
         verified_at=None,
         wait_reason="WebDAV 改名结果未确认；停止自动重试并保留远端现场",
     )
-    await self._notify(
+    await _emit_task_notice(
+        self, task_id, "failed",
         f"❌ WebDAV 改名结果未确认，任务 #{task_id} 已停止自动重试。"
-        "请先核对远端临时文件与目标文件。"
+        "请先核对远端临时文件与目标文件。",
     )
 
 
@@ -248,9 +256,10 @@ async def _stream_one(self: Any, task_id: int) -> None:
             ),
             wait_reason=None,
         )
-        await self._notify(
+        await _emit_task_notice(
+            self, task_id, "failed",
             f"❌ 流式传输失败\n任务：#{task_id}\n"
-            "大文件不会占用本地任务额度，可使用 /retry 重新开始。"
+            "大文件不会占用本地任务额度，可使用 /retry 重新开始。",
         )
     except asyncio.CancelledError:
         await _handle_stream_cancelled(self, task_id, stream_ref)

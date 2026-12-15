@@ -1,6 +1,7 @@
 """SQLite task database core connection, schema initialization, and coordination."""
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
@@ -183,6 +184,82 @@ class TaskDB(_TaskQueryMixin, _TaskTransitionMixin):
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 ("1" if paused else "0",),
             )
+
+    def _read_pinned_ids_in_tx(self) -> list[int]:
+        row = self._conn.execute(
+            "SELECT value FROM service_meta WHERE key='pinned_retained_tasks'"
+        ).fetchone()
+        if not row or len(row[0]) > 16384:
+            return []
+        try:
+            raw = json.loads(row[0])
+        except (ValueError, TypeError):
+            return []
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if type(item) is int and item > 0][:500]
+
+    def _write_pinned_ids_in_tx(self, ids: list[int]) -> None:
+        unique = list(dict.fromkeys(i for i in ids if type(i) is int and i > 0))[:500]
+        self._conn.execute(
+            "INSERT INTO service_meta(key,value) VALUES('pinned_retained_tasks',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(unique),),
+        )
+
+    def _unpin_retained_in_tx(self, task_id: int) -> None:
+        ids = self._read_pinned_ids_in_tx()
+        if task_id in ids:
+            self._write_pinned_ids_in_tx([item for item in ids if item != task_id])
+
+    def is_retained_pinned(self, task_id: int) -> bool:
+        with self._lock:
+            return task_id in self._read_pinned_ids_in_tx()
+
+    def set_retained_pinned(
+        self, task_id: int, pinned: bool, *, sender_id: int | None = None
+    ) -> bool:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT sender_id, state, cancel_requested, wait_reason FROM tasks WHERE id=?",
+                    (task_id,),
+                ).fetchone()
+                ids = self._read_pinned_ids_in_tx()
+                if not pinned:
+                    if task_id in ids:
+                        self._write_pinned_ids_in_tx([item for item in ids if item != task_id])
+                    if (
+                        row
+                        and row["state"] in {"upload_failed_retained", "verification_failed_retained"}
+                        and row["wait_reason"] == "已永久保留本地副本，不再自动清理"
+                    ):
+                        self._conn.execute(
+                            "UPDATE tasks SET wait_reason=NULL, updated_at=? WHERE id=?",
+                            (time.time(), task_id),
+                        )
+                    self._conn.execute("COMMIT")
+                    return True
+                if (
+                    not row
+                    or (sender_id is not None and row["sender_id"] != sender_id)
+                    or row["cancel_requested"]
+                    or row["state"] not in {"upload_failed_retained", "verification_failed_retained"}
+                ):
+                    self._conn.execute("ROLLBACK")
+                    return False
+                if task_id not in ids:
+                    self._write_pinned_ids_in_tx([*ids, task_id])
+                self._conn.execute(
+                    "UPDATE tasks SET next_retry_at=0, wait_reason=?, updated_at=? WHERE id=?",
+                    ("已永久保留本地副本，不再自动清理", time.time(), task_id),
+                )
+                self._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def events(self, task_id: int, limit: int = 8) -> list[dict[str, Any]]:
         with self._lock:

@@ -17,6 +17,7 @@ from tgcloud.transfer.actions import (
     _cancel_task_command,
     _command_cancel,
     _confirm_orphan_cleanup,
+    _discard_retained_local_copy,
     _find_orphan_staging,
     _is_orphan_staging,
 )
@@ -54,6 +55,7 @@ class TaskService:
     _cancel_task_command = _cancel_task_command
     _command_cancel = _command_cancel
     _confirm_orphan_cleanup = _confirm_orphan_cleanup
+    _discard_retained_local_copy = _discard_retained_local_copy
     _find_orphan_staging = _find_orphan_staging
     _is_orphan_staging = _is_orphan_staging
     def __init__(

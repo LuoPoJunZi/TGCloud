@@ -21,6 +21,7 @@ from tgcloud.telegram.views import (
     ORPHAN_CLEANUP_LIMIT,
     ORPHAN_CLEANUP_TTL_SECONDS,
     TASK_ACTION_TTL_SECONDS,
+    truncate_filename,
 )
 
 RETRY_BATCH_SIZE = 100
@@ -397,13 +398,22 @@ class CommandHandlers(_CallbackMixin):
         count = self.db.retire_missing_sources(actor, plan[2])
         await event.reply(f"已结束 {count} 个缺少源附件的失败任务，保留任务历史。")
 
-    async def _offer_recovery(self, event: Any, task_id: int, *, rename: bool = False,
-                              edit: bool = False, message_id: int | None = None) -> None:
+    async def _offer_recovery(
+        self,
+        event: Any,
+        task_id: int,
+        *,
+        rename: bool = False,
+        edit: bool = False,
+        message_id: int | None = None,
+        page: int = 1,
+    ) -> None:
         task = self.db.get(task_id)
         actor = current_user(self.settings.allowed_user_id)
+        back_data = f"queue:{page}".encode()
         if task and task["sender_id"] != actor:
             if edit:
-                await self._edit_callback(event, "没有找到这个任务。", self._secondary_buttons(b"queue:1"))
+                await self._edit_callback(event, "没有找到这个任务。", self._secondary_buttons(back_data))
             else:
                 await event.reply("没有找到这个任务。")
             return
@@ -411,25 +421,37 @@ class CommandHandlers(_CallbackMixin):
             task["state"] in FAILED_STATES if rename else task["state"] == "cancelled"
         )
         if not valid or task.get("cancel_requested") or task_id in getattr(self, "_cancelling", set()):
-            text, buttons = "任务状态不支持此操作；取消处理中请等待结果。", self._task_buttons(task)
+            text = "任务状态不支持此操作；取消处理中请等待结果。"
+            buttons = self._task_buttons(task, back_data=back_data, page=page)
         else:
             token = secrets.token_hex(6)
             plans = getattr(self, "_recovery_confirmations", {})
-            plans[task_id] = {"token": token, "expires": time.monotonic() + TASK_ACTION_TTL_SECONDS,
-                              "revision": task["updated_at"], "rename": rename, "message_id": message_id,
-                              "actor": actor}
+            plans[task_id] = {
+                "token": token,
+                "expires": time.monotonic() + TASK_ACTION_TTL_SECONDS,
+                "revision": task["updated_at"],
+                "rename": rename,
+                "message_id": message_id,
+                "actor": actor,
+            }
             self._recovery_confirmations = plans
-            text = (f"确认{'换名重传' if rename else '重新转存'} · #{task_id}\n"
-                    "保留历史记录和原远端文件；完整本地副本优先复用，否则重新下载。\n"
-                    "新传输使用不冲突的文件名。请在 5 分钟内确认。")
-            buttons = [[Button.inline("确认恢复", data=f"task:recover_yes:{task_id}:{token}".encode()),
-                        Button.inline("返回详情", data=f"task:view:{task_id}".encode())]]
+            text = (
+                f"确认{'换名重传' if rename else '重新转存'} · #{task_id}\n"
+                "保留历史记录和原远端文件；完整本地副本优先复用，否则重新下载。\n"
+                "新传输使用不冲突的文件名。请在 5 分钟内确认。"
+            )
+            buttons = [[
+                Button.inline("确认恢复", data=f"task:recover_yes:{task_id}:{token}:{page}".encode()),
+                Button.inline("查看详情" if not edit else "返回详情", data=f"task:view:{task_id}:{page}".encode()),
+            ]]
         if edit:
             await self._edit_callback(event, text, buttons)
         else:
             await event.reply(text, buttons=buttons)
 
-    async def _confirm_recovery(self, event: Any, task_id: int, token: str) -> None:
+    async def _confirm_recovery(
+        self, event: Any, task_id: int, token: str, *, page: int = 1
+    ) -> None:
         plans = getattr(self, "_recovery_confirmations", {})
         plan = plans.get(task_id)
         task = self.db.get(task_id)
@@ -448,10 +470,81 @@ class CommandHandlers(_CallbackMixin):
                     fresh_path=True, restart_cancelled=not plan["rename"], message_id=plan["message_id"],
                 )
         text = "已确认恢复；原远端文件保持不变，等待调度。" if updated else "确认已失效、任务状态已改变或个人配额不足；请查看 /quota 并刷新详情。"
-        await self._edit_callback(event, text, self._task_buttons(self.db.get(task_id)))
+        await self._edit_callback(
+            event,
+            text,
+            self._task_buttons(self.db.get(task_id), back_data=f"queue:{page}".encode(), page=page),
+        )
+
+    def _prune_search_sessions(self) -> dict[str, dict[str, Any]]:
+        now = time.monotonic()
+        sessions: dict[str, dict[str, Any]] = {
+            k: v
+            for k, v in vars(self).get("_search_sessions", {}).items()
+            if float(v.get("expires_at", 0)) > now
+        }
+        while len(sessions) >= 16:
+            oldest = next(iter(sessions))
+            sessions.pop(oldest, None)
+        self._search_sessions = sessions
+        return sessions
+
+    def _render_search_page(
+        self, actor: int, token: str, page: int
+    ) -> tuple[str, list[list[Any]]]:
+        sessions = self._prune_search_sessions()
+        session = sessions.get(token)
+        if not session or session.get("actor") != actor:
+            return (
+                "搜索结果已过期，请重新发送 /search 或 /tasks。",
+                [[Button.inline("最近任务", data=b"queue:1"), Button.inline("🔄 刷新菜单", data=b"refresh:home")]],
+            )
+        cursors: list[int] = session["cursors"]
+        page = max(1, min(page, len(cursors)))
+        session["current_page"] = page
+        session["expires_at"] = time.monotonic() + TASK_ACTION_TTL_SECONDS
+        cursor = cursors[page - 1]
+        fetched = self.db.search(
+            sender_id=actor,
+            query=session["query"],
+            state=session["state"],
+            after_id=cursor,
+            limit=6,
+        )
+        tasks = fetched[:5]
+        has_next = len(fetched) > 5
+        if has_next and len(cursors) == page:
+            cursors.append(int(tasks[-1]["id"]))
+        if not tasks:
+            return (
+                "任务查询\n\n没有匹配任务",
+                [[Button.inline("↩️ 返回首页", data=b"menu:home")]],
+            )
+        text = (
+            f"任务查询（第 {page} 页）\n\n"
+            + "\n\n".join(self._format_queue_task(t) for t in tasks)
+        )
+        buttons = [
+            Button.inline(
+                f"#{t['id']} {truncate_filename(str(t['file_name']), 18)}",
+                data=f"task:sv:{t['id']}:{token}".encode(),
+            )
+            for t in tasks
+        ]
+        rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+        nav: list[Any] = []
+        if page > 1:
+            nav.append(Button.inline("上一页", data=f"search:page:{token}:{page - 1}".encode()))
+        if has_next:
+            nav.append(Button.inline("下一页", data=f"search:page:{token}:{page + 1}".encode()))
+        if nav:
+            rows.append(nav)
+        rows.append([Button.inline("↩️ 返回首页", data=b"menu:home")])
+        return text, rows
 
     async def _command_search(self, event: Any, parts: list[str]) -> None:
         state, query, after_id = "", "", 0
+        actor = current_user(self.settings.allowed_user_id)
         try:
             if parts[0].split("@", 1)[0].lower() == "/tasks":
                 if len(parts) not in {2, 3}:
@@ -464,15 +557,21 @@ class CommandHandlers(_CallbackMixin):
                 query = " ".join(parts[1:])[:200]
                 if not query:
                     raise ValueError
-            tasks = self.db.search(sender_id=current_user(self.settings.allowed_user_id), query=query, state=state,
-                                   after_id=after_id)
+            sessions = self._prune_search_sessions()
+            token = secrets.token_hex(4)
+            sessions[token] = {
+                "actor": actor,
+                "query": query,
+                "state": state,
+                "cursors": [after_id],
+                "current_page": 1,
+                "expires_at": time.monotonic() + TASK_ACTION_TTL_SECONDS,
+            }
+            text, buttons = self._render_search_page(actor, token, 1)
         except ValueError:
             await event.reply("用法：/search <文件名> 或 /tasks <状态> [最后编号]；编号查询使用 /task。")
             return
-        text = "任务查询\n\n" + ("\n\n".join(self._format_queue_task(t) for t in tasks[:5]) or "没有匹配任务")
-        if len(tasks) > 5:
-            text += f"\n下一页：/tasks {state} {tasks[4]['id']}" if state else "\n还有更多结果，请缩小文件名范围。"
-        await event.reply(text, buttons=self._queue_buttons(1, tasks[:5], False))
+        await event.reply(text, buttons=buttons)
 
 
 

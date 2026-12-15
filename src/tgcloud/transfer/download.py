@@ -18,6 +18,7 @@ from tgcloud.domain.naming import (
 from tgcloud.domain.states import FAILED_STATES
 from tgcloud.listening import service as listening_service
 from tgcloud.monitoring.watchdog import DownloadGuard
+from tgcloud.transfer.recovery import _emit_task_notice
 
 
 async def _run_download_attempt(
@@ -73,7 +74,10 @@ async def _run_download_attempt(
         wait_reason=None,
         next_retry_at=0,
     )
-    await self._notify(f"⬇️ 下载完成，等待上传\n任务：#{task_id}\n文件：{task['file_name']}")
+    await _emit_task_notice(
+        self, task_id, "downloaded",
+        f"⬇️ 下载完成，等待上传\n任务：#{task_id}\n文件：{task['file_name']}",
+    )
 
 
 async def _handle_download_listener_error(
@@ -100,8 +104,9 @@ async def _handle_download_listener_error(
             part_path.unlink(missing_ok=True)
         except OSError:
             self.log.warning("任务 #%s 冷却已登记；不完整文件清理待下次核对", task_id)
-        await self._notify(
-            f"⏳ 任务 #{task_id} 等待 Telegram 冷却结束后自动恢复；最多两次自动恢复，仍需通过资源与身份检查。"
+        await _emit_task_notice(
+            self, task_id, "queued",
+            f"⏳ 任务 #{task_id} 等待 Telegram 冷却结束后自动恢复；最多两次自动恢复，仍需通过资源与身份检查。",
         )
         return
     live = self.db.get(task_id)
@@ -118,11 +123,12 @@ async def _handle_download_listener_error(
     if part_path.exists():
         part_path.unlink()
     if exc.failure_kind == "rate_limited":
-        await self._notify(
-            f"⏳ 任务 #{task_id}：{exc}；本次自动恢复未执行或已达上限，请在冷却后核对重试。"
+        await _emit_task_notice(
+            self, task_id, "failed",
+            f"⏳ 任务 #{task_id}：{exc}；本次自动恢复未执行或已达上限，请在冷却后核对重试。",
         )
     else:
-        await self._notify(f"⚠️ 任务 #{task_id} 未能读取监听附件：{exc}")
+        await _emit_task_notice(self, task_id, "failed", f"⚠️ 任务 #{task_id} 未能读取监听附件：{exc}")
 
 
 def _handle_download_cancelled(
@@ -197,7 +203,10 @@ async def _download_one(self: Any, task_id: int) -> None:
             error="下载重试次数已经用完" + ("；" + last_failure if last_failure else ""),
             wait_reason=None,
         )
-        await self._notify(f"❌ 下载失败\n任务：#{task_id}\n不完整文件已清理，可使用 /retry 重新排队。")
+        await _emit_task_notice(
+            self, task_id, "failed",
+            f"❌ 下载失败\n任务：#{task_id}\n不完整文件已清理，可使用 /retry 重新排队。",
+        )
     except asyncio.CancelledError:
         _handle_download_cancelled(self, task_id, task, part_path, final_path)
         raise

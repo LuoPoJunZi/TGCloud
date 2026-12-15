@@ -31,7 +31,7 @@ from tgcloud.listening.source_reader import (
 from tgcloud.listening.source_reader import CheckedSource as _BaseCheckedSource
 from tgcloud.listening.transport import FLOOD_WAITS, DownloadBackoff
 from tgcloud.monitoring.observations import record_event
-from tgcloud.persistence.plans import Plans
+from tgcloud.persistence.plans import Plans, source_display_name
 
 __all__ = [
     "AUTH_ERRORS",
@@ -70,6 +70,14 @@ class CheckedSource(_BaseCheckedSource):
         if self._verifier is not None:
             return await self._verifier(client, entity)
         return await verified_chat(client, entity)
+
+
+def _chat_kind_label(entity: Any) -> str:
+    if getattr(entity, "broadcast", False):
+        return "频道"
+    if getattr(entity, "megagroup", False) or type(entity).__name__ == "Chat":
+        return "群组"
+    return "频道/群组"
 
 
 def task_source(owner: Any, task: dict[str, Any]) -> Any:
@@ -196,9 +204,11 @@ class Listener:
                 stack.close()
             raise
 
-    async def add(self, actor: int, reference: str, config: dict[str, Any]) -> dict[str, Any]:
+    async def add_source_detailed(
+        self, actor: int, reference: str, config: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any], bool, str]:
         self.require_admin(actor)
-        self.plans.source_config(actor, config)
+        normalized = self.plans.source_config(actor, config or {})
         if not self.client:
             raise PlanningError("请先在终端登录并启用监听账号")
         try:
@@ -209,16 +219,33 @@ class Listener:
             raise ListenerReadError(source_error(exc)) from None
         from telethon.utils import get_peer_id
 
+        acct = account.state(self.db)["account"]
+        chat_id = get_peer_id(entity)
+        kind_label = _chat_kind_label(entity)
+        for existing in self.plans.sources(actor):
+            if existing["account"] == acct and existing["chat"] == chat_id and not existing["deleted"]:
+                return existing, False, kind_label
+        title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(chat_id)
         source = self.plans.save_source(
-            actor, account=account.state(self.db)["account"], chat=get_peer_id(entity),
-            title=entity.title, cursor=latest[0].id if latest else 0, config=config,
+            actor,
+            account=acct,
+            chat=chat_id,
+            title=str(title),
+            cursor=latest[0].id if latest else 0,
+            config=normalized,
             target_base=self.owner.settings.cd2_target,
         )
         try:
-            return await self.prepare_directory(actor, source)
+            return await self.prepare_directory(actor, source), True, kind_label
         except ListenerReadError:
             # Registration is durable and paused; show the source and a repair button, not a duplicate-add trap.
-            return self.plans.source(actor, source["id"])
+            return self.plans.source(actor, source["id"]), True, kind_label
+
+    async def add(self, actor: int, reference: str, config: dict[str, Any]) -> dict[str, Any]:
+        source, created, _kind = await self.add_source_detailed(actor, reference, config)
+        if not created:
+            raise PlanningError("来源已经登记；请在原来源中修改或恢复")
+        return source
 
     async def prepare_directory(self, actor: int, source: dict[str, Any]) -> dict[str, Any]:
         self.require_admin(actor)
@@ -295,7 +322,9 @@ class Listener:
         )
         return item, matched, reason, naming
 
-    async def test(self, actor: int, source_id: int, *, config: dict[str, Any] | None = None) -> list[tuple[int, bool, str, dict[str, Any]]]:
+    async def test(
+        self, actor: int, source_id: int, *, config: dict[str, Any] | None = None, limit: int = 20
+    ) -> list[tuple[int, bool, str, dict[str, Any]]]:
         self.require_admin(actor)
         source = self.plans.source(actor, source_id)
         if config is not None:
@@ -303,7 +332,8 @@ class Listener:
         if not self.client:
             raise PlanningError("监听账号未连接")
         await verified_chat(self.client, source["chat"])
-        messages = await self.client.get_messages(source["chat"], limit=10)
+        bounded_limit = min(max(int(limit), 1), 20)
+        messages = await self.client.get_messages(source["chat"], limit=bounded_limit)
         result = []
         captions = album_captions(messages)
         for m in messages:
@@ -314,6 +344,8 @@ class Listener:
             naming["effective_destination"] = destination(self.owner, actor, source, kind=item["kind"], mime=item["mime"], extension=item["extension"])
             naming["filter_matched"], naming["filter_reason"] = rules.explain(
                 source["config"]["rules"], item, source_allowed=True)
+            naming["has_attachment"] = bool(item.get("attachment"))
+            naming["duplicate"] = False
             naming["admission_reason"] = "未发现重复，实际入队仍须通过权限、额度与资源检查"
             with self.db._lock:
                 if self.db._conn.execute(
@@ -321,11 +353,13 @@ class Listener:
                     (actor, rules.facts(m)["media_key"]),
                 ).fetchone():
                     matched, reason = False, "重复文件（沿用原有去重规则）"
+                    naming["duplicate"] = True
                 if self.db._conn.execute(
                     "SELECT 1 FROM listener_events WHERE account=? AND chat=? AND message=?",
                     (source["account"], source["chat"], m.id),
                 ).fetchone():
                     matched, reason = False, "重复事件（编辑不自动重处理）"
+                    naming["duplicate"] = True
             if reason.startswith("重复"):
                 naming["admission_reason"] = reason
             result.append((m.id, matched, reason, naming))
@@ -393,7 +427,17 @@ class Listener:
         )
         if not source["config"]["confirmation"]:
             try:
-                self.plans.submit(self.admin, plan["id"], plan["revision"])
+                task, task_created = self.plans.submit(self.admin, plan["id"], plan["revision"])
+                if task_created and task and item.get("group"):
+                    hook = getattr(self.owner, "_register_batch_task", None)
+                    if callable(hook):
+                        hook(
+                            actor=self.admin,
+                            key=f"listen:{source['id']}:{item['group']}",
+                            source_name=source_display_name(source),
+                            task_id=int(task["id"]),
+                            skipped=0,
+                        )
             except (ValueError, RuntimeError):
                 # Persist the exact admission boundary: registered is not the same as queued.
                 with self.plans.transaction(self.admin, admin=True):

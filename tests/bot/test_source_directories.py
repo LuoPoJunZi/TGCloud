@@ -479,8 +479,8 @@ class SourceDirectoryTests(unittest.IsolatedAsyncioTestCase):
             e = event(self.admin)
             await planning.listening(self.owner, e)
             rows = e.reply.await_args.kwargs["buttons"]
-            self.assertEqual(callback_data(rows[2][0]), b"menu:home")
-            self.assertIn("城市旅行", rows[3][0].text)
+            self.assertEqual(callback_data(rows[-1][0]), b"menu:home")
+            self.assertIn("城市旅行", rows[2][0].text)
             planning.interactions(self.owner)[self.admin] = (
                 time.monotonic() + 300,
                 ("add",),

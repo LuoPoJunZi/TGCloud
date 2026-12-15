@@ -34,6 +34,7 @@ class Draft:
     expires: float = 0
     page: str = ""
     group: int = 0
+    back_page: int = 1
     sample: dict = field(
         default_factory=lambda: {
             "original": "示例视频.mp4",

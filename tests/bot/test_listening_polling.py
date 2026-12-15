@@ -404,8 +404,18 @@ class ListenerPollingTests(ListenerTestSupport, unittest.IsolatedAsyncioTestCase
             await planning.callback(self.owner, e)
             await planning.callback(self.owner, e)
         self.assertTrue(e.answer.call_args.kwargs["alert"])
+        before_sources = len(self.repo.sources(self.admin))
         planning.interactions(self.owner)[self.admin] = (time.monotonic() - 1, ("add",))
         with user_scope(self.admin):
+            expired_ev = event(self.admin)
+            self.assertTrue(
+                await planning.text(self.owner, expired_ev, "@example")
+            )
+            self.assertEqual(len(self.repo.sources(self.admin)), before_sources)
+            self.assertIn("过期", expired_ev.reply.await_args.args[0])
+            self.assertEqual(
+                expired_ev.reply.await_args.kwargs["buttons"][0][0].text, "重新填写"
+            )
             self.assertFalse(
                 await planning.text(self.owner, event(self.admin), "@example")
             )

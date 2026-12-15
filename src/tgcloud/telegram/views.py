@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import unicodedata
+from pathlib import Path
 from typing import Any
 
 from telethon import Button
@@ -12,6 +13,7 @@ from tgcloud.domain.errors import (
     safe_failure,
 )
 from tgcloud.domain.states import FAILED_STATES, STATE_LABELS
+from tgcloud.listening import account as listener_account
 from tgcloud.monitoring.progress import dashboard_rates, sample_rate
 
 ORPHAN_CLEANUP_LIMIT = 100
@@ -61,6 +63,22 @@ def format_dashboard_bytes(value: float | None) -> str:
 def format_dashboard_rate(value: float | None) -> str:
     return "--" if value is None else f"{format_dashboard_bytes(value)}/s"
 
+def format_countdown(seconds: float) -> str:
+    remaining = max(1, int(seconds + 0.999))
+    if remaining < 60:
+        return f"{remaining} 秒"
+    minutes, secs = divmod(remaining, 60)
+    return f"{minutes} 分 {secs} 秒" if secs else f"{minutes} 分钟"
+
+def _map_persisted_wait_reason(reason: str) -> str:
+    if reason == "等待个人并发额度":
+        return "等待个人额度恢复"
+    if reason == "等待本地临时空间额度" or "等待真实磁盘空间" in reason:
+        return "磁盘空间不足，等待释放"
+    if reason == "流式任务等待共享上传窗口":
+        return "等待上传位置"
+    return reason
+
 def truncate_display(text: str, max_width: int = 32) -> str:
     """Truncate a Telegram label by approximate rendered character width."""
     if max_width < 2:
@@ -78,6 +96,24 @@ def truncate_display(text: str, max_width: int = 32) -> str:
         result.append(char)
         current += width
     return "".join(result)
+
+
+def truncate_filename(name: str, max_width: int = 32) -> str:
+    """Truncate long file names for compact lists while preserving short extensions."""
+    suffix = Path(name).suffix
+    if not suffix or len(suffix) > 8 or len(suffix) >= len(name):
+        return truncate_display(name, max_width)
+    suffix_width = sum(
+        2 if unicodedata.east_asian_width(c) in {"W", "F"} else 1
+        for c in suffix
+    )
+    if suffix_width + 4 >= max_width:
+        return truncate_display(name, max_width)
+    stem = name[: -len(suffix)]
+    truncated_stem = truncate_display(stem, max_width - suffix_width)
+    if truncated_stem == stem:
+        return name
+    return truncated_stem + suffix
 
 class TaskViews:
     @staticmethod
@@ -136,45 +172,90 @@ class TaskViews:
             ]
         ]
 
-    def _task_buttons(self, task: dict[str, Any] | None) -> list[list[Any]]:
+    def _task_buttons(
+        self,
+        task: dict[str, Any] | None,
+        *,
+        back_label: str = "最近任务",
+        back_data: bytes = b"queue:1",
+        page: int = 1,
+        refresh_data: bytes | None = None,
+    ) -> list[list[Any]]:
         if task is None:
-            return self._secondary_buttons(b"queue:1")
+            return [[Button.inline(back_label, data=back_data), Button.inline("返回菜单", data=b"menu:home")]]
         task_id = int(task["id"])
+        state = str(task.get("state") or "")
+        view_data = refresh_data or f"task:view:{task_id}:{page}".encode()
         rows: list[list[Any]] = [
             [
-                Button.inline("刷新进度", data=f"task:view:{task_id}".encode()),
-                Button.inline("最近任务", data=b"queue:1"),
+                Button.inline("刷新状态", data=view_data),
+                Button.inline(back_label, data=back_data),
             ]
         ]
         actions: list[Any] = []
-        if task["state"] == "cancelled":
-            actions.append(Button.inline("重新转存", data=f"task:restart:{task_id}".encode()))
+        now = time.time()
+        local_complete = bool(callable(getattr(self, "_local_complete", None)) and self._local_complete(task))
+        is_pinned = bool(callable(getattr(self.db, "is_retained_pinned", None)) and self.db.is_retained_pinned(task_id))
+
+        if state == "cancelled":
+            actions.append(Button.inline("重新转存", data=f"task:restart:{task_id}:{page}".encode()))
         elif needs_review(task):
-            actions.append(Button.inline("换名重传", data=f"task:recover:{task_id}".encode()))
-        elif task["state"] in FAILED_STATES or task.get("cancel_requested"):
-            actions.append(
-                Button.inline("重新排队", data=f"task:retry:{task_id}".encode())
-            )
+            actions.append(Button.inline("换名重传", data=f"task:recover:{task_id}:{page}".encode()))
+        elif state == "download_failed":
+            actions.append(Button.inline("重新下载", data=f"task:retry:{task_id}:{page}".encode()))
+        elif state in {"upload_failed_retained", "verification_failed_retained"}:
+            if local_complete:
+                actions.append(Button.inline("重新上传", data=f"task:retry:{task_id}:{page}".encode()))
+                can_retry_now = (
+                    float(task.get("next_retry_at") or 0) > now
+                    and not is_pinned
+                    and hasattr(self, "destination_healthy")
+                    and hasattr(self, "destination_last_checked")
+                    and self._destination_ready()
+                )
+                if can_retry_now:
+                    actions.append(Button.inline("立即重试", data=f"task:retry:{task_id}:{page}".encode()))
+                retain_action = (
+                    Button.inline("取消永久保留", data=f"task:unpin:{task_id}:{page}".encode())
+                    if is_pinned
+                    else Button.inline("永久保留", data=f"task:pin:{task_id}:{page}".encode())
+                )
+                rows.append(actions)
+                actions = [
+                    retain_action,
+                    Button.inline("放弃本地副本", data=f"task:discard:{task_id}:{page}".encode()),
+                ]
+            else:
+                actions.append(Button.inline("重新转存", data=f"task:retry:{task_id}:{page}".encode()))
+        elif state == "upload_failed_released":
+            actions.append(Button.inline("重新转存", data=f"task:retry:{task_id}:{page}".encode()))
+        elif (
+            state == "queued"
+            and float(task.get("next_retry_at") or 0) > now
+            and task.get("failure_kind") != "rate_limited"
+            and not task.get("cancel_requested")
+        ):
+            actions.append(Button.inline("立即重试", data=f"task:retry_now:{task_id}:{page}".encode()))
+        elif task.get("cancel_requested"):
+            actions.append(Button.inline("重新转存", data=f"task:retry:{task_id}:{page}".encode()))
+
         if (
-            task["state"] in {"queued", "download_failed"}
+            state in {"queued", "download_failed"}
             and not task.get("local_path")
             and task.get("transfer_mode") != "stream"
             and not task.get("cancel_requested")
         ):
-            actions.append(
-                Button.inline("切换流式", data=f"task:stream:{task_id}".encode())
-            )
+            actions.append(Button.inline("切换流式", data=f"task:stream:{task_id}:{page}".encode()))
         if actions:
             rows.append(actions)
-        if not needs_review(task) and task["state"] not in {
+        if not needs_review(task) and state not in {
             "completed",
             "confirmed",
             "cleanup_pending",
+            "retained_cleanup_pending",
             "cancelled",
         }:
-            rows.append(
-                [Button.inline("取消任务", data=f"task:cancel:{task_id}".encode())]
-            )
+            rows.append([Button.inline("取消任务", data=f"task:cancel:{task_id}:{page}".encode())])
         rows.append([Button.inline("返回菜单", data=b"menu:home")])
         return rows
 
@@ -210,15 +291,16 @@ class TaskViews:
     ) -> list[list[Any]]:
         task_buttons = [
             Button.inline(
-                f"查看 #{task['id']}", data=f"task:view:{task['id']}".encode()
+                f"#{task['id']} {truncate_filename(str(task['file_name']), 18)}",
+                data=f"task:view:{task['id']}:{page}".encode(),
             )
             for task in tasks
         ]
         rows = [task_buttons[index:index + 2] for index in range(0, len(task_buttons), 2)]
         navigation: list[Any] = []
-        if page > 1:
+        if page > 1 and (tasks or page > 1):
             navigation.append(Button.inline("上一页", data=f"queue:{page - 1}".encode()))
-        if has_next:
+        if has_next and tasks:
             navigation.append(Button.inline("下一页", data=f"queue:{page + 1}".encode()))
         if navigation:
             rows.append(navigation)
@@ -232,21 +314,78 @@ class TaskViews:
         return (f"扫描范围：配置目标目录第一层；已检查 {scan.checked} 项，"
                 f"发现 {scan.found} 项临时文件；{'完整' if scan.complete else '未完成'}\n")
 
+    def _effective_wait_reason(self, task: dict[str, Any]) -> str:
+        state = str(task.get("state") or "")
+        if state not in {"queued", "downloaded", "waiting_upload", "upload_failed_retained"}:
+            return str(task.get("wait_reason") or "")
+        now = time.time()
+        next_retry = float(task.get("next_retry_at") or 0)
+        persisted = str(task.get("wait_reason") or "")
+        is_pinned = bool(callable(getattr(self.db, "is_retained_pinned", None)) and self.db.is_retained_pinned(int(task["id"])))
+        if is_pinned and state == "upload_failed_retained":
+            return "已永久保留本地副本，不再自动清理"
+        if next_retry > now:
+            countdown = format_countdown(next_retry - now)
+            if task.get("failure_kind") == "rate_limited" or "限流" in persisted:
+                return f"Telegram 限流，剩余 {countdown}"
+            return f"等待重试，剩余 {countdown}"
+        if state == "queued" and task.get("read_identity", "bot") != "bot":
+            cooldown = float(listener_account.state(self.db).get("cooldown_until") or 0)
+            if cooldown > now:
+                return f"Telegram 限流，剩余 {format_countdown(cooldown - now)}"
+        is_paused = callable(getattr(self.db, "is_paused", None)) and self.db.is_paused()
+        if is_paused and state in {"queued", "waiting_upload", "downloaded"}:
+            return "任务调度已暂停"
+        if (
+            state in {"queued", "waiting_upload", "downloaded"}
+            and hasattr(self, "destination_healthy")
+            and hasattr(self, "destination_last_checked")
+            and not self._destination_ready()
+        ):
+            if getattr(self, "destination_failure_kind", "") == "rate_limited":
+                left = float(getattr(self, "_destination_next_probe_at", 0.0) or 0.0) - time.monotonic()
+                if left > 0:
+                    return f"等待存储网关冷却（剩余 {format_countdown(left)}）"
+            return "等待存储网关恢复"
+        snap = getattr(self, "snapshot", None)
+        if snap is not None and state == "queued":
+            hard_mem = getattr(self.settings, "memory_hard_min_bytes", 0) or 0
+            min_free = getattr(self.settings, "min_free_disk_bytes", 0) or 0
+            if snap.memory_available < hard_mem:
+                return "可用内存不足，等待恢复"
+            if snap.disk_free <= min_free or any(free <= min_free for _, free in (snap.filesystems or ())):
+                return "磁盘空间不足，等待释放"
+        if persisted:
+            return _map_persisted_wait_reason(persisted)
+        if (
+            state == "queued"
+            and hasattr(self, "download_window")
+            and len(getattr(self, "download_tasks", {})) >= int(self.download_window.value)
+        ):
+            return "等待下载位置"
+        if state in {"waiting_upload", "downloaded"} and hasattr(self, "upload_window"):
+            streams = self._stream_count() if callable(getattr(self, "_stream_count", None)) else 0
+            if len(getattr(self, "upload_tasks", {})) + streams >= int(self.upload_window.value):
+                return "等待上传位置"
+        return ""
+
     def _format_queue_task(self, task: dict[str, Any]) -> str:
         label = self._state_label(task["state"])
         if task.get("transfer_mode") == "stream" and task["state"] in FAILED_STATES:
             label = "流式传输失败"
         text = (
             f"任务编号：#{task['id']}｜{label}｜{format_bytes(task['file_size'])}\n"
-            f"文件名称：{truncate_display(str(task['file_name']))}"
+            f"文件名称：{truncate_filename(str(task['file_name']))}"
         )
         progress = getattr(self, "_progress", {}).get(int(task["id"]))
         if progress and task["state"] in {"downloading", "uploading", "streaming"}:
             speed = sample_rate(progress)
             percent = min(100, 100 * progress["bytes"] / max(1, task["file_size"]))
             text += f"\n传输进度：{percent:.1f}%｜{format_rate(speed)}"
-        elif task.get("wait_reason"):
-            text += f"\n等待原因：{truncate_display(str(task['wait_reason']))}"
+        else:
+            reason = self._effective_wait_reason(task)
+            if reason:
+                text += f"\n等待原因：{truncate_display(reason)}"
         return text
 
     def _format_task(self, task: dict[str, Any], verbose: bool = False) -> str:
@@ -265,12 +404,21 @@ class TaskViews:
             wait_summary = listener.wait_summary(task_id=task["id"])
             if wait_summary:
                 text += "\n" + wait_summary
-        reason = task.get("wait_reason")
+        reason = self._effective_wait_reason(task)
         error = task.get("error")
         if reason:
             text += f"\n等待原因：{reason}"
         if error:
             text += f"\n失败原因：{safe_failure(str(error))}"
+        local_complete = bool(callable(getattr(self, "_local_complete", None)) and self._local_complete(task))
+        if (
+            task["state"] in {"upload_failed_retained", "verification_failed_retained"}
+            and not needs_review(task)
+            and local_complete
+        ):
+            text += "\n本地说明：本地文件已保留，无需重新下载。"
+            if callable(getattr(self.db, "is_retained_pinned", None)) and self.db.is_retained_pinned(int(task["id"])):
+                text += "\n保留策略：已永久保留（不自动清理）"
         text += (
             "\n传输模式：流式传输（不占用本地任务额度）"
             if task.get("transfer_mode") == "stream"
@@ -320,9 +468,27 @@ class TaskViews:
         if not self._sample_fresh():
             return f"🔴 资源状态异常 · {destination}"
         if not self._destination_ready():
+            kind = getattr(self, "destination_failure_kind", "")
+            if kind == "rate_limited":
+                left = float(getattr(self, "_destination_next_probe_at", 0.0) or 0.0) - time.monotonic()
+                if left > 0:
+                    return f"🟡 网关冷却中（剩余 {format_countdown(left)}） · {destination}"
+                return f"🔴 WebDAV 限流异常 · {destination}"
+            if kind == "unauthorized":
+                return f"🔴 WebDAV 认证异常 · {destination}"
+            if kind == "permission":
+                return f"🔴 WebDAV 权限异常 · {destination}"
             return f"🔴 存储连接异常 · {destination}"
         if self.db.is_paused():
             return f"🟡 调度已暂停 · {destination}"
+        hard_mem = getattr(self.settings, "memory_hard_min_bytes", 0) or 0
+        min_free = getattr(self.settings, "min_free_disk_bytes", 0) or 0
+        if self.snapshot.memory_available < hard_mem:
+            return f"🔴 内存保护触发 · {destination}"
+        if self.snapshot.disk_free <= min_free or any(
+            free <= min_free for _, free in (self.snapshot.filesystems or ())
+        ):
+            return f"🔴 磁盘空间不足 · {destination}"
         return f"🟢 正常运行 · {destination}"
 
     def _format_status(self) -> str:

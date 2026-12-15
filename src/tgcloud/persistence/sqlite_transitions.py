@@ -76,6 +76,7 @@ class _TaskTransitionMixin:
                      fresh_path, fresh_path, fresh_path, now,
                      message_id if task.get("read_identity", "bot") == "bot" else None, task_id),
                 )
+                self._unpin_retained_in_tx(task_id)
                 self._conn.execute("COMMIT")
                 return True
             except BaseException:
@@ -467,6 +468,72 @@ class _TaskTransitionMixin:
                 ).fetchone()
                 self._conn.execute("COMMIT")
                 return "updated", dict(updated)
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def release_local_copy(
+        self, task_id: int, *, sender_id: int, expected_updated_at: float,
+    ) -> bool:
+        """CAS-release a retained local copy after failed uploads or verification."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                task = dict(row) if row else None
+                if (
+                    not task
+                    or task["sender_id"] != sender_id
+                    or task["updated_at"] != expected_updated_at
+                    or task["cancel_requested"]
+                    or needs_review(task)
+                    or task["state"] not in {"upload_failed_retained", "verification_failed_retained"}
+                ):
+                    self._conn.execute("ROLLBACK")
+                    return False
+                now = time.time()
+                self._conn.execute(
+                    """UPDATE tasks SET state='upload_failed_released', local_path=NULL,
+                    downloaded_bytes=0, uploaded_bytes=0, retained_upload_attempts=NULL,
+                    failure_kind=NULL, next_retry_at=0,
+                    wait_reason='已放弃本地副本，可使用「重新转存」重新下载', updated_at=?
+                    WHERE id=?""",
+                    (now, task_id),
+                )
+                self._unpin_retained_in_tx(task_id)
+                self._conn.execute("COMMIT")
+                return True
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def retry_now_queued(
+        self, task_id: int, *, sender_id: int, expected_updated_at: float,
+    ) -> bool:
+        """Clear non-rate-limit retry delay for a queued task owned by sender_id."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+                task = dict(row) if row else None
+                now = time.time()
+                if (
+                    not task
+                    or task["sender_id"] != sender_id
+                    or task["updated_at"] != expected_updated_at
+                    or task["cancel_requested"]
+                    or task["state"] != "queued"
+                    or task.get("failure_kind") == "rate_limited"
+                    or float(task.get("next_retry_at") or 0) <= now
+                ):
+                    self._conn.execute("ROLLBACK")
+                    return False
+                self._conn.execute(
+                    "UPDATE tasks SET next_retry_at=0, wait_reason='用户确认立即重试', updated_at=? WHERE id=?",
+                    (now, task_id),
+                )
+                self._conn.execute("COMMIT")
+                return True
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise

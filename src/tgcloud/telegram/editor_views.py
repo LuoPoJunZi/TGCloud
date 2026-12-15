@@ -7,7 +7,8 @@ from typing import Any
 
 from tgcloud.domain.planning import PlanningError
 from tgcloud.domain.source_directories import description
-from tgcloud.telegram.views import format_bytes
+from tgcloud.persistence.plans import source_display_name
+from tgcloud.telegram.views import format_bytes, truncate_display
 
 from .editor_state import (
     FIELD_LABELS,
@@ -29,7 +30,9 @@ from .editor_state import (
 TITLE = "设置草稿（保存后生效，5 分钟无操作过期）\n"
 
 
-def _render_rules_pages(b: Callable[..., Any], d: Any, page: str) -> tuple[str, list[Any], bool] | None:
+def _render_rules_pages(
+    b: Callable[..., Any], d: Any, page: str, *, can_copy: bool = False
+) -> tuple[str, list[Any], bool] | None:
     if page == "rules":
         try:
             summary = rule_summary(d.config["rules"], compact=True)
@@ -41,8 +44,11 @@ def _render_rules_pages(b: Callable[..., Any], d: Any, page: str) -> tuple[str, 
             [b("包含关键词", "list", "keywords"), b("排除关键词", "list", "exclude")],
             [b("文件名条件", "list", "names"), b("文件大小", "page", "sizes")],
             [b("匹配范围", "page", "scope"), b("组合条件", "page", "groups")],
-            [b("测试规则", "page", "sample")],
         ]
+        if can_copy:
+            rows.append([b("复制已有规则", "copy-rules", 1), b("测试规则", "page", "sample")])
+        else:
+            rows.append([b("测试规则", "page", "sample")])
         return text, rows, True
     if page == "types":
         selected = group(d)["types"]
@@ -99,10 +105,11 @@ def _render_list_pages(b: Callable[..., Any], d: Any, page: str) -> tuple[str, l
         key = page.split(":", 1)[1]
         values = target_list(d, key)
         text = TITLE + LABELS[key] + "\n" + ("\n".join(f"{i}. {v}" for i, v in enumerate(values, 1)) or "未设置")
-        rows = [
+        rows: list[list[Any]] = [
             [b("添加", "input", key, "add"), b("替换列表", "input", key, "replace")],
-            [b("删除一项", "page", "delete:" + key), b("清空列表", "clear", key)],
         ]
+        if values:
+            rows.append([b("删除一项", "page", "delete:" + key), b("清空列表", "clear", key)])
         if key == "keywords":
             rows += [[
                 b("☑ 任意一个" if group(d)["keyword_mode"] == "any" else "任意一个", "choice", "keyword_mode", "any"),
@@ -153,6 +160,32 @@ def _render_naming_pages(b: Callable[..., Any], d: Any, page: str) -> tuple[str,
 
 
 def _render_other_pages(b: Callable[..., Any], d: Any, repo: Any, actor: int, page: str) -> tuple[str, list[Any], bool]:
+    if page.startswith("copy-rules:"):
+        target_page = max(1, int(page.split(":", 1)[1]))
+        others = [s for s in repo.sources(actor) if s["id"] != d.source]
+        pages = max(1, (len(others) + 7) // 8)
+        current = min(target_page, pages)
+        subset = others[(current - 1) * 8:current * 8]
+        lines = [
+            TITLE + f"复制已有来源规则（第 {current}/{pages} 页）",
+            "仅复制筛选规则到当前草稿；保存目录、转存模式、命名与启停状态保持不变。",
+        ]
+        rows: list[list[Any]] = []
+        for s in subset:
+            name = truncate_display(source_display_name(s), 24)
+            rows.append([b(f"📋 {name}", "copy-rules-apply", s["id"])])
+        if pages > 1:
+            nav = []
+            if current > 1:
+                nav.append(b("上一页", "copy-rules", current - 1))
+            if current < pages:
+                nav.append(b("下一页", "copy-rules", current + 1))
+            if nav:
+                rows.append(nav)
+        if not subset:
+            lines.append("暂无其他可复制的监听来源。")
+        rows.append([b("返回规则", "page", "rules")])
+        return "\n".join(lines), rows, False
     if page in {"directory", "profile-directory"}:
         current = d.config["profile"]["directory"] if page == "profile-directory" else d.config["directory"]
         text = TITLE + "选择已授权目录\n当前：" + (description(d.config) if page == "directory" else current or "沿用默认")
@@ -223,11 +256,16 @@ async def show(owner: Any, event: Any, d: Any, page: str, notice: str = "") -> N
     d.expires = time.monotonic() + 300
     d.page = page
 
-    def b(label, op, *args):
+    def b(label: str, op: str, *args: Any) -> Any:
         return button(owner, actor, d, label, op, *args)
 
+    can_copy = bool(
+        page == "rules"
+        and d.source is not None
+        and sum(1 for s in repo.sources(actor) if s["id"] != d.source) > 0
+    )
     rendered = (
-        _render_rules_pages(b, d, page)
+        _render_rules_pages(b, d, page, can_copy=can_copy)
         or _render_list_pages(b, d, page)
         or _render_naming_pages(b, d, page)
         or _render_other_pages(b, d, repo, actor, page)
@@ -255,7 +293,7 @@ async def prompt(owner: Any, event: Any, d: Any, key: str, operation: str = "rep
         key,
         "请输入"
         + LABELS.get(key, "内容")
-        + "，每行一项；可填写多项。"
+        + "（支持换行或中英文逗号分隔），可填写多项。"
         + ("本次追加到列表。" if operation == "add" else "本次替换整份列表。"),
     )
     ui().interactions(owner)[actor] = (

@@ -47,20 +47,26 @@ def size_input(value: str) -> int:
     if text == "0":
         return 0
     match = re.fullmatch(
-        r"(\d+(?:\.\d{1,3})?)\s*(B|KB|MB|GB|TB|KIB|MIB|GIB|TIB)?", text, re.IGNORECASE
+        r"(\d+(?:\.\d{1,3})?)\s*(B|K|KB|KIB|M|MB|MIB|G|GB|GIB|T|TB|TIB)?",
+        text,
+        re.IGNORECASE,
     )
     if not match:
         raise PlanningError(
-            "请输入大小，例如 100 MB、1.5 GB；0 表示不限，纯数字按 MB。"
+            "请输入大小，例如 100 MB、1.5 GB 或 50m；0 表示不限，纯数字按 MB。"
         )
     power = {
         "B": 0,
+        "K": 1,
         "KB": 1,
         "KIB": 1,
+        "M": 2,
         "MB": 2,
         "MIB": 2,
+        "G": 3,
         "GB": 3,
         "GIB": 3,
+        "T": 4,
         "TB": 4,
         "TIB": 4,
     }[match[2].upper() if match[2] else "MB"]
@@ -74,7 +80,7 @@ def lines_input(text: str, key: str) -> list[str]:
     values = (
         re.split(r"[\s,，、]+", text.strip())
         if key == "extensions"
-        else text.splitlines()
+        else re.split(r"[\r\n,，]+", text)
     )
     values = list(dict.fromkeys(v.strip() for v in values if v.strip()))
     limit, length = (12, 80) if key in {"prefixes", "suffixes"} else (20, 100)
@@ -84,7 +90,7 @@ def lines_input(text: str, key: str) -> list[str]:
         or any(len(v) > length or any(ord(c) < 32 for c in v) for v in values)
     ):
         raise PlanningError(
-            f"请每行填写一项，最多 {limit} 项，每项最多 {length} 字；清空请使用按钮。"
+            f"请填写内容（支持换行或中英文逗号分隔），最多 {limit} 项，每项最多 {length} 字；清空请使用按钮。"
         )
     if key == "extensions":
         values = [rules.norm(v).lstrip(".") for v in values]

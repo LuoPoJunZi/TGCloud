@@ -261,6 +261,9 @@ async def _cancel_task_command(
         error=None,
         wait_reason=None,
     )
+    unpin = getattr(self.db, "set_retained_pinned", None)
+    if callable(unpin):
+        unpin(task_id, False)
     updated = self.db.get(task_id)
     await event.reply(
         self._format_operation_result(
@@ -270,3 +273,42 @@ async def _cancel_task_command(
             task=updated,
         )
     )
+
+
+def _discard_retained_local_copy(
+    self: Any, task_id: int, actor: int, expected_updated_at: float
+) -> tuple[bool, str]:
+    """Safely delete retained local copy and mark task upload_failed_released."""
+    if (
+        task_id in getattr(self, "_cancelling", set())
+        or task_id in self.download_tasks
+        or task_id in self.upload_tasks
+    ):
+        return False, "任务正在执行或取消中，请稍后再试。"
+    task = self.db.get(task_id)
+    if not task or task.get("sender_id") != actor:
+        return False, "没有找到可操作的任务。"
+    if task.get("updated_at") != expected_updated_at:
+        return False, "任务状态已变化，请刷新后再试。"
+    if task.get("cancel_requested") or needs_review(task):
+        return False, "当前任务正在取消或需要核对远端，不能放弃本地副本。"
+    if task.get("state") not in {"upload_failed_retained", "verification_failed_retained"}:
+        return False, "当前状态不支持放弃本地副本。"
+    raw_path = task.get("local_path")
+    if raw_path:
+        path = Path(raw_path)
+        root = self.settings.download_dir.resolve()
+        try:
+            resolved = path.resolve()
+            if path.is_symlink() or not resolved.is_relative_to(root):
+                return False, "本地路径不在安全暂存目录内，未删除文件。"
+            if path.exists():
+                path.unlink()
+        except OSError as exc:
+            return False, f"无法清理本地文件：{exc}"
+    ok = self.db.release_local_copy(
+        task_id, sender_id=actor, expected_updated_at=expected_updated_at
+    )
+    if not ok:
+        return False, "任务状态已变化，请刷新后再试。"
+    return True, "已放弃本地副本，后续可使用「重新转存」重新下载。"

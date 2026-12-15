@@ -26,6 +26,11 @@ TTL = 7 * 86400
 MAINTENANCE_BATCH = 500
 
 
+def source_display_name(source: dict[str, Any]) -> str:
+    remark = str(source.get("config", {}).get("remark") or "").strip()
+    return remark or str(source.get("title") or "")
+
+
 def create_schema(c: Any) -> None:
     for sql in (
         "CREATE TABLE IF NOT EXISTS transfer_preferences(owner INTEGER PRIMARY KEY, options TEXT NOT NULL)",
@@ -227,11 +232,20 @@ class Plans:
             "rules",
             "profile",
             "directory",
-            "confirmation", "directory_mode", "source_folder", "source_base",
+            "confirmation", "directory_mode", "source_folder", "source_base", "remark",
         }:
             raise PlanningError("未知来源配置")
         result = {"profile": profile(), "directory": "", "confirmation": True,
                   "directory_mode": "legacy", "source_folder": "", "source_base": None, **config}
+        remark_raw = result.pop("remark", None)
+        if remark_raw is not None:
+            if not isinstance(remark_raw, str):
+                raise PlanningError("备注必须是文本")
+            remark = remark_raw.strip()
+            if remark:
+                if len(remark) > 40 or any(ord(c) < 32 for c in remark):
+                    raise PlanningError("备注请填写 1～40 个可见字符")
+                result["remark"] = remark
         if result["directory_mode"] not in {"legacy", "source_type"}:
             raise PlanningError("未知来源目录模式")
         folder = safe_directory(result["source_folder"])
@@ -272,8 +286,13 @@ class Plans:
                 raise PlanningError("来源已变化，请刷新")
             if config is not None:
                 # Historical revisions before folder support have no binding fields.
-                config = {key: old["config"].get(key, default) for key, default in
-                          (("source_folder", ""), ("source_base", None))} | config
+                preserved = {
+                    key: old["config"].get(key, default)
+                    for key, default in (("source_folder", ""), ("source_base", None))
+                }
+                if "remark" not in config and "remark" in old["config"]:
+                    preserved["remark"] = old["config"]["remark"]
+                config = preserved | config
             value = (
                 self.source_config(actor, config)
                 if config is not None

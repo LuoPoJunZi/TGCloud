@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from telethon import events
+from telethon import Button, events
 from telethon.errors import MessageNotModifiedError
 
 from tgcloud.domain.actors import current_user, user_event
@@ -22,7 +22,7 @@ from tgcloud.domain.naming import (
 from tgcloud.domain.planning import fields
 from tgcloud.domain.states import FAILED_STATES
 from tgcloud.persistence.quotas import QuotaExceeded
-from tgcloud.telegram import planning
+from tgcloud.telegram import planning, task_feedback
 from tgcloud.telegram.views import format_bytes
 
 
@@ -31,6 +31,27 @@ class TelegramHandlers:
         self.client.add_event_handler(self._on_message, events.NewMessage(incoming=True))
         self.client.add_event_handler(self._on_callback, events.CallbackQuery())
         self.client.add_event_handler(self._on_album, events.Album())
+
+    async def _notify_task_event(self, task_id: int, stage: str, fallback_text: str) -> None:
+        await task_feedback.notify_or_update_task(self, task_id, stage, fallback_text)
+
+    def _register_batch_task(
+        self,
+        *,
+        actor: int,
+        key: str,
+        source_name: str,
+        task_id: int,
+        skipped: int = 0,
+    ) -> str | None:
+        return task_feedback.register_or_add_batch_task(
+            self,
+            actor=actor,
+            key=key,
+            source_name=source_name,
+            task_id=task_id,
+            skipped=skipped,
+        )
 
     def _authorized(self, sender_id: int | None) -> bool:
         if sender_id == self.settings.allowed_user_id:
@@ -135,6 +156,7 @@ class TelegramHandlers:
                 and all(message.file for message in messages)
                 and len({extension.casefold() for extension in extensions}) == 2)
         deliveries = []
+        batch_collector: list[tuple[bool, int | None]] = []
         group_created_at = time.time()
         group_options = self.db.feature_settings()
         for message, kind, extension in zip(messages, kinds, extensions):
@@ -148,18 +170,30 @@ class TelegramHandlers:
                                     is_private=True, message=message, raw_text=self._media_caption(message),
                                     reply=message.reply)
             deliveries.append(self._on_message(proxy, album_name=name, album_delivery=True, created_at=group_created_at,
-                                              classification_options=group_options))
+                                              classification_options=group_options, batch_results=batch_collector))
         # Each ingestion writes its SQLite task before awaiting the reply. A slow
         # reply for one photo must not delay registration of the other members.
         results = await asyncio.gather(*deliveries, return_exceptions=True)
         for message, result in zip(messages, results):
             if isinstance(result, Exception):
                 self.log.error("媒体组消息 %s 接收或回复失败；请核对任务列表后重发。", message.id)
+        created_ids = [tid for ok, tid in batch_collector if ok and tid is not None]
+        if len(created_ids) >= 2:
+            skipped_count = max(0, len(messages) - len(created_ids))
+            task_feedback.register_batch(
+                self,
+                actor=int(event.sender_id),
+                key=f"album:{event.sender_id}:{event.grouped_id}",
+                source_name="媒体组转存",
+                task_ids=created_ids,
+                skipped=skipped_count,
+            )
 
     @user_event
     async def _on_message(self, event: events.NewMessage.Event, *,
                           album_name: str | None = None, album_delivery: bool = False,
-                          created_at: float | None = None, classification_options: dict | None = None) -> None:
+                          created_at: float | None = None, classification_options: dict | None = None,
+                          batch_results: list[tuple[bool, int | None]] | None = None) -> None:
         if not self._authorized(event.sender_id) or not getattr(event, "is_private", False):
             self.log.warning("忽略未授权或非私聊消息")
             return
@@ -236,21 +270,41 @@ class TelegramHandlers:
             await event.reply("任务未登记：分类或配额配置暂不可用，请联系管理员核对；未上传到其他目录。")
             return
         if not created:
+            if batch_results is not None:
+                batch_results.append((False, int(task["id"])))
             if task["state"] == "cancelled":
                 await self._offer_recovery(event, int(task["id"]), message_id=int(message.id))
                 return
             await event.reply(
-                f"这个文件已经登记过。\n{self._format_task(task)}", buttons=self._task_buttons(task)
+                f"这个文件已经登记过。\n{self._format_task(task)}",
+                buttons=[
+                    [Button.inline("查看原任务", data=f"task:view:{task['id']}:1".encode())],
+                    *self._task_buttons(task),
+                ],
             )
             return
-        await event.reply(
-            "✅ 已接收并持久化\n"
-            f"任务：#{task['id']}\n"
-            f"文件：{file_name}\n"
-            f"大小：{format_bytes(file_size)}\n"
-            "状态：在排队\n"
-            "无需重新转发，系统会自动处理。"
-        )
+        if batch_results is not None:
+            batch_results.append((True, int(task["id"])))
+        if album_delivery:
+            await event.reply(
+                "✅ 已接收并持久化\n"
+                f"任务：#{task['id']}\n"
+                f"文件：{file_name}\n"
+                f"大小：{format_bytes(file_size)}\n"
+                "状态：在排队\n"
+                "无需重新转发，系统会自动处理。"
+            )
+            return
+        initial_text = task_feedback.format_watch_card(self, task)
+        replied = await event.reply(initial_text)
+        if (
+            replied is not None
+            and type(getattr(replied, "id", None)) is int
+            and callable(getattr(replied, "edit", None))
+        ):
+            tid = int(task["id"])
+            vars(self).setdefault("_watch_messages", {})[tid] = replied
+            vars(self).setdefault("_watch_last_text", {})[tid] = initial_text
 
     async def _watch_loop(self) -> None:
         last_texts = vars(self).setdefault("_watch_last_text", {})

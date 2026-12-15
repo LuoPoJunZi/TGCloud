@@ -76,10 +76,11 @@ LEGAL_TRANSITIONS = {
     },
     "download_failed": {"queued", "cancelled"},
     "upload_failed_retained": {"waiting_upload", "queued", "cancelled", "uploading", "finalizing",
-                               "cleanup_pending", "retained_cleanup_pending", "verification_failed_retained"},
+                               "cleanup_pending", "retained_cleanup_pending", "verification_failed_retained",
+                               "upload_failed_released"},
     "retained_cleanup_pending": {"upload_failed_retained", "upload_failed_released"},
     "upload_failed_released": {"queued", "cancelled"},
-    "verification_failed_retained": {"waiting_upload", "queued", "cancelled"},
+    "verification_failed_retained": {"waiting_upload", "queued", "cancelled", "upload_failed_released"},
     "completed": {"confirmed"},
     "confirmed": set(),
     "cancelled": {"queued", "waiting_upload"},  # Only after revision-bound user confirmation.
