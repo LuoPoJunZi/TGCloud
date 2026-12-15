@@ -91,6 +91,9 @@ class TaskService:
         self._destination_probe_lock = asyncio.Lock()
         self._destination_next_probe_at = 0.0
         self._destination_rate_limit_failures = 0
+        self._destination_transient_failures = 0
+        self._destination_recovery_attempts = 0
+        self._destination_ever_checked = False
         self._orphan_cleanup_plan: dict[str, Any] | None = None
         self._cancel_confirmations: dict[int, dict[str, Any]] = {}
 

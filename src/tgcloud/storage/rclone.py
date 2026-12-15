@@ -393,12 +393,28 @@ class RcloneClient:
             label = "目标目录" if scope == "target" else "WebDAV 根目录"
             return DestinationProbe(True, scope, f"{label}可访问；只读探测不代表可写")
         except Exception as exc:  # noqa: BLE001 - health boundary for external CLI
+            if isinstance(exc, RcloneError) and "超时" in str(exc):
+                self.log.warning(
+                    "%s WebDAV 健康检查超时（>20s）；已保留任务信息供重试",
+                    self.destination_label,
+                )
+                return DestinationProbe(
+                    False,
+                    "unknown",
+                    "目录探测超时；请查看网关响应或 VPS 日志",
+                    "network",
+                )
             self.log.warning(
                 "%s WebDAV 健康检查失败：%s",
                 self.destination_label,
                 safe_failure(exc),
             )
-            return DestinationProbe(False, "unknown", "目录探测异常；请查看 VPS 最近日志")
+            return DestinationProbe(
+                False,
+                "unknown",
+                "目录探测异常；请查看 VPS 最近日志",
+                "network",
+            )
 
     @staticmethod
     def _probe_failure(output: str, scope: str, *, label: str = "WebDAV") -> DestinationProbe | None:
@@ -415,6 +431,17 @@ class RcloneClient:
             )
         if re.search(r"\b403\b|forbidden", output, re.IGNORECASE):
             return DestinationProbe(False, scope, f"{label} 返回 HTTP 403；请核对 WebDAV 目录权限", "permission")
+        if re.search(
+            r"\b50[0234]\b|general\s*failure|internal server error|bad gateway|service unavailable|gateway timeout",
+            output,
+            re.IGNORECASE,
+        ):
+            return DestinationProbe(
+                False,
+                scope,
+                f"{label} WebDAV 服务端暂时异常（5xx）；稍后自动复检",
+                "server",
+            )
         return None
 
     async def healthy(self) -> bool:
