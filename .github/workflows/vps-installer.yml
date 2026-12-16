@@ -162,8 +162,16 @@ jobs:
               pins.append(matches[0])
           subprocess.run([sys.executable, "-m", "pip", "install", *pins], check=True)
           PY
-          sudo apt-get update
-          sudo apt-get install -y shellcheck
+          for attempt in 1 2 3; do
+            if sudo apt-get -o Acquire::Retries=3 update \
+              && sudo apt-get -o Acquire::Retries=3 install -y --fix-missing shellcheck; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
       - name: Shell syntax and lint
         run: python3 -B .github/scripts/linux_validation.py shell
       - name: Offline tests (no VPS or Docker calls)
