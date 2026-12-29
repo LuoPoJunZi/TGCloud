@@ -8,7 +8,6 @@
 </p>
 <p align="center">
   <a href="docs/install.md"><strong>安装指南</strong></a> ·
-  <a href="docs/compose-guide.md">Compose 部署</a> ·
   <a href="docs/README.md">使用文档</a> ·
   <a href="https://github.com/LuoPoJunZi/TGCloud/releases">版本下载</a> ·
   <a href="README_EN.md">English</a>
@@ -20,7 +19,7 @@ TGCloud 是面向 CloudDrive2 的自托管 Telegram 文件自动化工具。把�
 Telegram → TGCloud → rclone → CloudDrive2 WebDAV → 云存储
 ```
 
-当前稳定版为 **[v0.2.8](https://github.com/LuoPoJunZi/TGCloud/releases/tag/v0.2.8)**。源码包（含原生 AMD64／ARM64 的 `tgcloud-host` 宿主管理工具）、Compose 部署包和校验文件由 GitHub Actions 验证后自动生成；Bot 镜像在部署主机本地构建。
+当前稳定版为 **[v0.2.8](https://github.com/LuoPoJunZi/TGCloud/releases/tag/v0.2.8)**。源码包（含原生 AMD64／ARM64 的 `tgcloud-host` 宿主管理工具）和校验文件由 GitHub Actions 验证后自动生成；Bot 镜像在部署主机本地构建。
 
 ## 主要能力
 
@@ -28,13 +27,13 @@ Telegram → TGCloud → rclone → CloudDrive2 WebDAV → 云存储
 - 根据文件名、说明文字和规则分类、命名，支持命名预览。
 - 普通下载和大文件流式转存，结合磁盘余量、CPU 和内存控制资源使用。
 - 管理员与成员权限、用户配额，以及显式授权的频道／群组监听、筛选和转存审批。
-- 公网 HTTPS、可信内网和独立 Compose 部署，提供本地管理菜单、日志、诊断与备份。
+- 公网 HTTPS 和可信内网部署，提供本地管理菜单、日志、诊断与备份。
 - WebDAV 写入验收，以及可选的外部只读访问。
 
 ## 开始使用
 
 1. 准备 Telegram API ID、API Hash、Bot Token 和管理员数字用户 ID，详见[安装指南](docs/install.md)。
-2. 选择一键脚本或 Docker Compose，在私有终端填写配置，核对计划后确认。
+2. 运行一键安装脚本，在私有终端填写配置，核对计划后确认。
 3. 登录自己的 CloudDrive2 管理页，挂载云存储并创建与向导配置一致的专用 WebDAV 用户。
 4. 执行“业务就绪检查”和“WebDAV 验收”，再向 Bot 发送一个自有小文件，用 `/queue` 或 `/tasks` 查看结果。
 5. 到云存储官方客户端核对文件，再按需启用监听、成员授权和外部访问。
@@ -63,40 +62,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/inst
 
 按提示填写本机可信内网地址。HTTP 入口只适用于本机或可信内网，不应做公网端口转发。已有完整源码也可运行 `sudo bash install.sh` 或 `sudo bash install.sh --lan`。详细步骤见[安装与升级](docs/install.md)。
 
-## Docker Compose 部署
-
-一键脚本和独立 Compose 选择一种。先准备 Docker Engine、Compose v2、FUSE、Python 3.10+、curl、tar 和 sha256sum，在 Linux root 终端执行：
-
-```bash
-mkdir -m 700 /root/TGCloud-Compose && \
-cd /root/TGCloud-Compose && \
-curl -fLO https://github.com/LuoPoJunZi/TGCloud/releases/download/v0.2.8/TGCloud-v0.2.8-compose.tar.gz && \
-curl -fLO https://github.com/LuoPoJunZi/TGCloud/releases/download/v0.2.8/COMPOSE-SHA256SUMS.txt && \
-sha256sum -c COMPOSE-SHA256SUMS.txt && \
-tar --no-same-owner -xzf TGCloud-v0.2.8-compose.tar.gz --strip-components=1 && \
-rm -f TGCloud-v0.2.8-compose.tar.gz COMPOSE-SHA256SUMS.txt
-```
-
-命令下载 `v0.2.8` 正式部署包和对应的 SHA256 校验文件。部署目录固定为 `/root/TGCloud-Compose`，首次运行前须尚不存在；安装文件直接位于该目录，不再增加 `deployment/` 子目录。
-
-解压成功后，在同一目录运行 `bash manage.sh` 进入初始化菜单。
-
-首次运行 `manage.sh` 后，按顺序完成：初始化配置 → 启动网关 → 在后台挂载云存储并配置专用 WebDAV 用户 → 启动 Bot → 验收转存。Compose 初始化的预算默认值按部署磁盘计算，不代替完整宿主资源检查。
-
-后续管理命令：
-
-```bash
-cd /root/TGCloud-Compose
-bash manage.sh
-```
-
-分步 Docker 命令、SSH 隧道、可选 HTTPS、日志、备份和卸载见 [Compose 部署教程](docs/compose-guide.md)。已有实例请按教程中的升级步骤操作。
-
 ## 使用文档
 
 | 主题 | 文档 |
 | --- | --- |
-| 安装与部署 | [一键安装与升级](docs/install.md) · [Docker Compose](docs/compose-guide.md) |
+| 安装与部署 | [一键安装与升级](docs/install.md) |
 | Bot 与任务 | [Bot 使用、队列和恢复](docs/bot-guide.md) · [分类与命名](docs/naming-guide.md) |
 | 监听与权限 | [频道／群组监听和筛选](docs/listening-guide.md) · [配置参数](docs/configuration-guide.md) |
 | 网络与访问 | [HTTPS 与 WebDAV](docs/network-guide.md) · [安全说明](docs/security.md) |
@@ -112,7 +82,7 @@ bash manage.sh
 
 **Bot 在线但不能写入网盘？** 检查 CloudDrive2 挂载、专用 WebDAV 用户和目标目录，再运行菜单中的就绪检查与写入验收。
 
-**推荐预算是固定的 8GB／20GB 吗？** 不是。向导按实际磁盘容量与余量计算预算和保留空间；一键安装还会参考 CPU、内存判断推荐方案。预算用于任务暂存，不限制网关全部缓存。
+**推荐预算是固定的 8GB／20GB 吗？** 不是。向导按实际磁盘容量、余量以及 CPU、内存计算推荐方案、预算和保留空间。预算用于任务暂存，不限制网关全部缓存。
 
 **验收通过就代表文件完全入库吗？** WebDAV 上传及大小复验不等于内容哈希校验或云盘官方最终入库，重要文件仍需在官方客户端核对。
 

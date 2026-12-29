@@ -24,7 +24,7 @@ const ContainerFields = `{"id":{{json .ID}},"name":{{json .Name}},"state":{{json
 	`"project":{{json (index .Config.Labels "com.docker.compose.project")}},` +
 	`"directory":{{json (index .Config.Labels "com.docker.compose.project.working_dir")}},` +
 	`"service":{{json (index .Config.Labels "com.docker.compose.service")}},` +
-	`"mode":{{json (index .Config.Labels "com.tgcloud.install-mode")}},"mounts":{{json .Mounts}}}`
+	`"mounts":{{json .Mounts}}}`
 
 const containerFields = ContainerFields
 
@@ -37,8 +37,8 @@ var (
 )
 
 type Container struct {
-	ID, Name, State, Health, Project, Directory, Service, Mode string
-	Mounts                                                     []Mount
+	ID, Name, State, Health, Project, Directory, Service string
+	Mounts                                               []Mount
 }
 
 type Mount struct {
@@ -86,9 +86,6 @@ func Discover(directory string, docker DockerRunner) (*Instance, error) {
 		containers[container.Name] = container
 	}
 	bot, gateway := containers["/"+botName], containers["/"+gatewayName]
-	if bot.Mode == "compose" || gateway.Mode == "compose" {
-		return nil, errors.New("检测到独立 Docker Compose 部署，请在其部署目录运行 bash manage.sh")
-	}
 	if !containerID.MatchString(bot.ID) || !containerID.MatchString(gateway.ID) ||
 		bot.Project == "" || bot.Project != gateway.Project ||
 		bot.Directory != directory || gateway.Directory != directory ||

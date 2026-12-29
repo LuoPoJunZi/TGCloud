@@ -133,7 +133,7 @@ func findGatewayContainer(directory, name string, docker DockerRunner) (*gateway
 		mounts = map[string]string{"/data": "data", "/config": "config", "/downloads": "downloads", "/logs": "logs"}
 	}
 	if item.ID != id || item.Name != "/"+name || item.Directory != directory || item.Project == "" ||
-		item.Service != service || item.Mode == "compose" || !hasMounts(item, directory, mounts) {
+		item.Service != service || !hasMounts(item, directory, mounts) {
 		return nil, errInstanceOwner
 	}
 	return &result, nil

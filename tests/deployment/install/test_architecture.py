@@ -209,8 +209,6 @@ class CandidateTests(unittest.TestCase):
         package_steps = {
             "Package immutable source once and verify bootstrap pins and SHA256": "source_release.py build",
             "Upload validated source package": "build/source-release/SHA256SUMS.txt",
-            "Package and verify the local-source Compose deployment": "compose_release.py bundle",
-            "Upload validated Compose package": "build/compose-release/COMPOSE-SHA256SUMS.txt",
         }
         for name, command_or_asset in package_steps.items():
             with self.subTest(step=name):

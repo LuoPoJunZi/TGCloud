@@ -23,9 +23,37 @@ def handle(connection: Any, admin: int, request: dict[str, Any]) -> dict[str, An
         connection.execute("BEGIN IMMEDIATE")
         try:
             if action != "queue-read":
+                now = time.time()
                 connection.execute("INSERT INTO service_meta(key,value) VALUES('paused',?) "
                                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                                    ("1" if action == "queue-pause" else "0",))
+                ctrl_row = connection.execute(
+                    "SELECT value FROM service_meta WHERE key='schedule.controls'"
+                ).fetchone()
+                events: list[list[Any]] = []
+                if ctrl_row:
+                    try:
+                        parsed = json.loads(ctrl_row[0])
+                        if isinstance(parsed, list):
+                            events = [
+                                [name, stamp]
+                                for name, stamp in parsed[-15:]
+                                if name in ("手动暂停", "手动恢复", "网关保护暂停")
+                                and type(stamp) is int
+                                and 0 < stamp < 32503680000
+                            ]
+                    except (TypeError, ValueError):
+                        events = []
+                events.append(["手动暂停" if action == "queue-pause" else "手动恢复", int(now)])
+                connection.execute(
+                    "INSERT OR REPLACE INTO service_meta(key,value) VALUES('schedule.controls',?)",
+                    (json.dumps(events),),
+                )
+            if action == "queue-resume":
+                connection.execute(
+                    "INSERT OR REPLACE INTO service_meta(key,value) VALUES('gateway.guard',?)",
+                    (json.dumps({"resumed": time.time()}),),
+                )
             row = connection.execute("SELECT value FROM service_meta WHERE key='paused'").fetchone()
             count = connection.execute("SELECT COUNT(*) FROM tasks WHERE state IN "
                                        "('reserved','downloading','streaming','uploading','verifying','finalizing','cleanup_pending')").fetchone()[0]

@@ -13,6 +13,7 @@ from telethon.errors import MessageNotModifiedError
 from tgcloud.domain.errors import needs_review, safe_failure
 from tgcloud.domain.states import FAILED_STATES
 from tgcloud.monitoring.progress import sample_rate
+from tgcloud.persistence.plans import Plans
 from tgcloud.telegram.views import (
     format_bytes,
     format_rate,
@@ -381,6 +382,17 @@ def _drop_watch(owner: Any, task_id: int) -> None:
         last_texts.pop(task_id, None)
 
 
+def _completion_notice_enabled(owner: Any, task: dict[str, Any]) -> bool:
+    try:
+        admin_id = owner.settings.allowed_user_id
+        actor = int(task.get("sender_id") or admin_id)
+        options = Plans(owner.db, admin_id).notice_options(actor)
+        key = "manual" if task.get("read_identity", "bot") == "bot" else "listener"
+        return bool(options.get(key, True))
+    except Exception:  # noqa: BLE001 - minimal test doubles may omit Plans tables
+        return True
+
+
 async def notify_or_update_task(
     owner: Any, task_id: int, stage: str, fallback_text: str
 ) -> None:
@@ -389,6 +401,9 @@ async def notify_or_update_task(
     tracker = get_batch_tracker(owner)
     batch = tracker.find_by_task(task_id)
     is_terminal = stage in {"completed", "failed"}
+    silent = False
+    if task is not None and stage in {"downloaded", "completed"} and not task.get("error"):
+        silent = not _completion_notice_enabled(owner, task)
 
     if batch is not None:
         if task is not None:
@@ -402,6 +417,13 @@ async def notify_or_update_task(
         tasks = [row for tid in batch["task_ids"] if (row := owner.db.get(tid)) is not None]
         if tasks and all(t["state"] in TERMINAL_OR_FAILED for t in tasks):
             batch["notified"] = True
+            failed = sum(1 for t in tasks if t["state"] in FAILED_STATES)
+            if (
+                failed == 0
+                and all(t.get("read_identity", "bot") != "bot" for t in tasks)
+                and not _completion_notice_enabled(owner, tasks[0])
+            ):
+                return
             summary_text, summary_buttons = _batch_summary_content(owner, batch, tasks)
             await _send_batch_summary(owner, batch["actor"], summary_text, summary_buttons)
         return
@@ -416,6 +438,8 @@ async def notify_or_update_task(
             if edited:
                 return
 
+    if silent:
+        return
     await owner._notify(fallback_text)
 
 

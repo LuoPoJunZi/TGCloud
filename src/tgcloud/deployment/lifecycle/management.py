@@ -1,4 +1,4 @@
-"""Shared host management menu base; entrypoints wire add-on and Compose handlers."""
+"""Shared host management menu base; entrypoints wire add-on handlers."""
 from __future__ import annotations
 
 import json
@@ -551,11 +551,7 @@ class ManagementBase:
     def run(self) -> int:
         while True:
             instance = self.discover()
-            initialized_only = (getattr(instance, "deployment_mode", None) == "compose"
-                                and getattr(instance, "container_ids", (None, None))[0] is None)
-            bot_state = ("未安装" if not instance.present else
-                         "已初始化，待启动服务" if initialized_only else
-                         "运行中" if instance.running else "未运行")
+            bot_state = "未安装" if not instance.present else "运行中" if instance.running else "未运行"
             self.log(f"\n── TGCloud 本地管理 ──\n\nTGCloud版本：v{VERSION}\nBot  系统状态：{bot_state}\n安装目录：{instance.directory}\n\n")
             if not instance.present:
                 if self.ui.confirm("TGCloud 尚未安装，是否进入安装向导？"):

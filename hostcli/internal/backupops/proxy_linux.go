@@ -40,8 +40,7 @@ type ManifestEntry struct {
 const proxyArchiveScript = `import hashlib, io, json, os, re, shutil, stat, sys, tarfile, tempfile, time, uuid
 from pathlib import Path, PurePosixPath
 
-COMPOSE_REG, COMPOSE_TX = "state/compose-instances.json", "state/compose-transaction.json"
-SELECTION = ("state/domains.json", COMPOSE_REG, "docker-compose.yml", "nginx", "certbot/letsencrypt", "certbot/status", "external-auth")
+SELECTION = ("state/domains.json", "docker-compose.yml", "nginx", "certbot/letsencrypt", "certbot/status", "external-auth")
 ARCH_RE = re.compile(r"^proxy-([0-9]{8}T[0-9]{6}Z)-[0-9a-f]{32}\.tar\.gz$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_BYTES, MAX_ENTRIES = 512 * 1024 * 1024, 20000
@@ -83,13 +82,11 @@ def validate_auth(state, records):
 def snapshot_proxy(root):
     if root.is_symlink() or not root.is_dir():
         raise ValueError("invalid proxy root")
-    if (root / COMPOSE_TX).exists() or (root / COMPOSE_TX).is_symlink():
-        raise ValueError("unfinished compose transaction")
     records, total = {}, 0
     for rel in SELECTION:
         start = root / rel
         if not start.exists() and not start.is_symlink():
-            if rel in {"certbot/status", "external-auth", COMPOSE_REG}:
+            if rel in {"certbot/status", "external-auth"}:
                 continue
             raise ValueError("required proxy resource missing")
         for p in (start, *sorted(start.rglob("*"))):

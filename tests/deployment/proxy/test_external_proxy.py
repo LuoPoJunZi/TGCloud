@@ -14,7 +14,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tgcloud.cli.proxy import main, parser, select_entry
-from tgcloud.compose.https import ComposeExternalEntry, ComposeProxyManager
 from tgcloud.deployment.profiles import CLOUDDRIVE2_PRODUCT
 from tgcloud.deployment.proxy.docker_nginx import DockerNginx
 from tgcloud.deployment.proxy.external_config import (
@@ -426,29 +425,6 @@ class LifecycleTests(unittest.TestCase):
             self.adapter.revoke_auth("clouddrive2")
         self.assertEqual(read(target), b"disabled:!\n")
 
-    def test_compose_renewal_rechecks_loaded_certificate_without_renewing_twice(self):
-        domain = "cd.example.com"
-        self.current = self.target()
-        adapter = ComposeExternalEntry(self.manager, entry())
-        adapter.preflight = Mock()
-        adapter.context = Mock(return_value={})
-        adapter.check_backend = Mock()
-        adapter.docker = Mock()
-        adapter.certbot = Mock()
-        cert = adapter.new_certificate(domain, "tgcloud", "/cert/chain.pem", "/cert/key.pem")
-        cert["loaded"] = "d" * 64
-        adapter.entry["certificates"][domain] = cert
-        adapter.disk_fingerprint = Mock(side_effect=["d" * 64, "e" * 64, "e" * 64])
-        adapter.check_route = Mock(side_effect=[ValueError("old certificate"), None])
-        with patch("tgcloud.deployment.proxy.external_entry.time.sleep"):
-            adapter.maintain()
-        adapter.certbot.assert_called_once()
-        adapter.docker.reload.assert_called_once()
-        self.assertEqual(adapter.check_route.call_count, 2)
-        saved = self.current["entry"]["certificates"][domain]
-        self.assertFalse(saved["pending_load"])
-        self.assertEqual(saved["loaded"], "e" * 64)
-
     def test_external_entry_renewal_retries_loaded_certificate_on_base_adapter(self):
         domain = "cd.example.com"
         self.current = self.target()
@@ -518,24 +494,57 @@ class LifecycleTests(unittest.TestCase):
         mgmt.status(SimpleNamespace(directory=Path("/opt/tgcloud")))
         proxy.status.assert_called_once_with(inspect_only=True)
 
-    def test_compose_nat_inspection_checks_tls_without_authorizing_writes(self):
-        current = self.target()
+    def test_verify_webroot_retries_and_interactive_nat_recheck(self):
+        from tgcloud.deployment.proxy.manager import DomainProxyManager
+
         domain = "cd.example.com"
+        (self.adapter.assets / "webroot").mkdir(parents=True, exist_ok=True)
+        self.adapter.docker.command = Mock(side_effect=["", "", "", ""])
+        with patch("tgcloud.deployment.proxy.external_certificates.time.sleep") as sleeper:
+            # 4 failed attempts raise ValueError
+            with self.assertRaisesRegex(ValueError, "HTTP-01"):
+                ExternalEntry.verify_webroot(self.adapter, domain)
+            self.assertEqual(self.adapter.docker.command.call_count, 4)
+            self.assertEqual(sleeper.call_count, 3)
+
+        def succeed_on_second(args, optional=False):
+            token_name = args[-1].rsplit("/", 1)[-1]
+            return "" if succeed_on_second.calls == 0 and setattr(succeed_on_second, "calls", 1) is None else token_name
+
+        succeed_on_second.calls = 0
+        self.adapter.docker.command = Mock(side_effect=succeed_on_second)
+        with patch("tgcloud.deployment.proxy.external_certificates.time.sleep"):
+            ExternalEntry.verify_webroot(self.adapter, domain)
+        self.assertEqual(self.adapter.docker.command.call_count, 2)
+
+        current = self.target()
         current["entry"]["certificates"][domain] = ExternalEntry.new_certificate(domain, "tgcloud", "/cert/chain.pem", "/cert/key.pem")
-        manager = ComposeProxyManager(self.manager, Mock())
-        manager.guard = Mock(return_value=current)
-        manager.probe = Mock(return_value=ProxyEnvironment("OK", "OK", "OWN", "OWN", ("8.8.8.8",), (), ("10.0.0.80",)))
-        adapter = manager.external_entry(current)
-        manager.external_entry = Mock(return_value=adapter)
+        observed = {
+            "core": "OK", "docker": "OK", "port_80": "OWN", "port_443": "OWN",
+            "dns_a": ["8.8.8.8"], "dns_aaaa": [], "local_addresses": ["10.0.0.80"],
+        }
+        manager = DomainProxyManager(
+            SimpleNamespace(hold_lock=lambda *_: nullcontext()),
+            CLOUDDRIVE2_PRODUCT,
+            {"vps_host": "127.0.0.1"},
+            Mock(),
+            confirm_public_ipv4=lambda d, e: "8.8.8.8",
+        )
+        manager.read_state = Mock(return_value=current)
+        manager._native_read = Mock(side_effect=lambda action, *_args: observed if action == "probe" else None)
+        adapter = ExternalEntry(manager, current["entry"])
         adapter.preflight = Mock()
-        adapter.schedule_healthy = Mock(return_value=True)
         adapter.verify = Mock()
-        self.assertEqual(manager.inspect_status().state, "nat_unconfirmed")
-        adapter.verify.assert_called_once_with(current)
-        with self.assertRaisesRegex(RuntimeError, "NAT"):
-            manager._validate_environment(manager.probe(domain))
-        adapter.verify.side_effect = ValueError("TLS failed")
-        self.assertEqual(manager.inspect_status().state, "running_error")
+        adapter.environment = Mock(side_effect=lambda _d, env: env)
+        adapter.schedule_healthy = Mock(return_value=True)
+        manager.external_entry = Mock(return_value=adapter)
+        # Interactive confirmation promotes status to healthy and recheck validates it.
+        self.assertEqual(manager.status(current, interactive=True).state, "healthy")
+        manager.recheck_upgrade_nat(domain)
+        # If DNS changes after confirmation, recheck fails closed.
+        observed = {**observed, "dns_a": ["1.1.1.1"]}
+        with self.assertRaisesRegex(ValueError, "重新确认"):
+            manager.recheck_upgrade_nat(domain)
 
     def test_renewed_but_reload_failed_stays_pending(self):
         domain = "cd.example.com"

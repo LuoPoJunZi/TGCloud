@@ -94,11 +94,6 @@ jobs:
       - name: Build Linux Bot image
         run: docker build -t tgcloud-bot:test build/ci-contexts/clouddrive2
 
-      - name: Direct Compose initialization and non-root checks
-        env:
-          TGCLOUD_TEST_COMPOSE_DOCKER: "1"
-        run: python -B -m unittest tests.integration.test_compose_docker -v
-
       - name: Isolated external WebDAV Nginx, authentication and Range
         env:
           TGCLOUD_TEST_EXTERNAL_WEBDAV_DOCKER: "1"

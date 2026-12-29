@@ -65,9 +65,6 @@ def helpers_in_tree(files: set[str]) -> set[str]:
         result.add("src/tgcloud/persistence/paths.py")
     if "src/tgcloud/domain/readiness_schema.py" in files:
         result.add("src/tgcloud/domain/readiness_schema.py")
-    if "src/tgcloud/compose/management.py" in files:
-        result.update(path for path in files if path.startswith("src/tgcloud/compose/") and path.endswith(".py"))
-        result.add("packaging/compose/docker-compose.clouddrive2.yml")
     return result
 
 
@@ -203,21 +200,6 @@ def verify(directory: Path, tag: str) -> None:
     runtime = {path for path in files if path.startswith("src/tgcloud/") and path.endswith(".py")}
     manifest_files(files["packaging/runtime-manifest.json"], runtime)
     manifest_files(files["packaging/bootstrap-manifest.json"], helpers_in_tree(set(files)))
-    if "packaging/compose-release.json" in files:
-        contract = json.loads(files["packaging/compose-release.json"])
-        local = {"format": 4, "https_tools": 1, "mode": "compose", "edition": "clouddrive2",
-                 "project": "tgcloud", "local_build": True}
-        if (contract != local or type(contract.get("format")) is not int
-                or type(contract.get("local_build")) is not bool or type(contract.get("https_tools")) is not int):
-            raise ValueError("unsupported direct Compose contract")
-        if not {"packaging/compose-https.sh", "src/tgcloud/compose/https.py", "src/tgcloud/compose/access.py",
-                "src/tgcloud/compose/runtime.py", "src/tgcloud/compose/packaging.py",
-                ".github/scripts/compose_release.py", ".github/workflows/compose-bundles.yml", "docs/compose-guide.md"} <= files.keys():
-            raise ValueError("incomplete direct Compose source layout")
-        launcher = files["packaging/compose-https.sh"]
-        if (launcher.count(b"@HTTPS_MANIFEST_SHA256@") != 1
-                or b"exec python3 -I -S -B" not in launcher or b"tgcloud.compose.https" not in launcher):
-            raise ValueError("invalid direct Compose HTTPS launcher")
     # Verify all declared Edition payload inputs, not just a hand-maintained list.
     profile = "src/tgcloud/deployment/profiles.py"
     tree = ast.parse(files[profile].decode("utf-8"))

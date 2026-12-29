@@ -14,7 +14,7 @@ from pathlib import Path, PurePosixPath
 
 from tgcloud.deployment import configuration
 from tgcloud.deployment.path_guard import ensure_safe_managed_path
-from tgcloud.deployment.proxy.state import COMPOSE_DEFAULT_ROOT, validate_domain
+from tgcloud.deployment.proxy.state import validate_domain
 
 OWNER = "tgcloud.external_webdav"
 ROOT = Path("/opt/tgcloud-webdav")
@@ -157,10 +157,7 @@ def validate_record(item: dict) -> dict:
             or not re.fullmatch(r"[0-9a-f]{32}", item["revision"])
             or not re.fullmatch(r"[0-9a-f]{64}", item["binding"])):
         raise ValueError("附加功能状态不受支持或归属不符。")
-    if item["instance_dir"] == COMPOSE_DEFAULT_ROOT:
-        canonical(Path(item["instance_dir"]))
-    else:
-        configuration.checked_directory(item["instance_dir"])
+    configuration.checked_directory(item["instance_dir"])
     validate_domain(item["domain"])
     username(item["username"])
     logical_path(item["bot_root"], allow_root=True)

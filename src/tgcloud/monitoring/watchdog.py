@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+from collections import OrderedDict
 from collections.abc import Coroutine
+from dataclasses import dataclass
 from time import monotonic
 from typing import Any
 
@@ -15,6 +17,44 @@ CANCEL_SECONDS = 10
 CHECK_SECONDS = 1.0
 
 
+@dataclass
+class DownloadTiming:
+    source: float = 0.0
+    waiting: float = 0.0
+    retry: float = 0.0
+    backpressure: float = 0.0
+
+
+def _timing(owner: Any, task_id: int) -> DownloadTiming:
+    records = getattr(owner, "_download_timings", None)
+    if records is None:
+        records = owner._download_timings = OrderedDict()
+    record = records.setdefault(task_id, DownloadTiming())
+    records.move_to_end(task_id)
+    while len(records) > 128:
+        records.popitem(last=False)
+    return record
+
+
+async def retry_sleep(owner: Any, task_id: int, seconds: float) -> None:
+    start = monotonic()
+    try:
+        await asyncio.sleep(seconds)
+    finally:
+        _timing(owner, task_id).retry += max(0.0, monotonic() - start)
+
+
+def timing_summary(owner: Any, task_id: int) -> str:
+    stats = getattr(owner, "_download_timings", {}).get(task_id)
+    if stats is None:
+        return ""
+    return (
+        f"本进程已结束阶段：取源约 {int(stats.source)} 秒 · 分块等待 {int(stats.waiting)} 秒"
+        f" · 重试退避 {int(stats.retry)} 秒"
+        + (f" · 写入等待 {int(stats.backpressure)} 秒" if stats.backpressure else "")
+    )
+
+
 class DownloadGuard:
     def __init__(self, owner: Any, task_id: int) -> None:
         self.owner, self.task_id = owner, task_id
@@ -24,6 +64,8 @@ class DownloadGuard:
         self.sink_wait = False
         self.stalled = self.cancelling = False
         self._cancel_sent = False
+        self.waited = 0.0
+        self.backpressure = 0.0
 
     def advance(self, count: int) -> None:
         if type(count) is int and count > self.count:
@@ -33,7 +75,10 @@ class DownloadGuard:
     def waiting(self, seconds: int) -> None:
         # The existing scoped Telegram chunk policy permits at most 60s waits.
         if type(seconds) in (int, float) and math.isfinite(seconds) and 0 < seconds <= 60:
-            self.until = max(self.until, monotonic() + seconds)
+            now = monotonic()
+            deadline = max(self.until, now + seconds)
+            self.waited += max(0.0, deadline - max(now, self.until))
+            self.until = deadline
 
     def idle(self) -> float:
         return max(0.0, monotonic() - max(self.at, self.until))
@@ -60,6 +105,7 @@ class DownloadGuard:
             raise asyncio.CancelledError
 
     async def run(self, operation: Coroutine[Any, Any, Any]) -> Any:
+        start = monotonic()
         records = getattr(self.owner, "_download_guards", None)
         if records is None:
             records = self.owner._download_guards = {}
@@ -82,6 +128,14 @@ class DownloadGuard:
             await self._join(worker)
             raise
         finally:
+            end = monotonic()
+            elapsed = max(0.0, end - start)
+            waited = min(elapsed, max(0.0, self.waited - max(0.0, self.until - end)))
+            blocked = min(elapsed - waited, self.backpressure)
+            stats = _timing(self.owner, self.task_id)
+            stats.waiting += waited
+            stats.source += max(0.0, elapsed - waited - blocked)
+            stats.backpressure += blocked
             if records.get(self.task_id) is self:
                 records.pop(self.task_id, None)
 
@@ -95,6 +149,7 @@ class _GuardedStream:
         self.guard, self.target = guard, target
 
     async def write(self, data: bytes) -> int:
+        start = monotonic()
         self.guard.sink_wait = True
         try:
             written = await self.target.write(data)
@@ -102,6 +157,7 @@ class _GuardedStream:
                 self.guard.at = monotonic()
             return written
         finally:
+            self.guard.backpressure += max(0.0, monotonic() - start)
             self.guard.sink_wait = False
 
     def __getattr__(self, name: str) -> Any:

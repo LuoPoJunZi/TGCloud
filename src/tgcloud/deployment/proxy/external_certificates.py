@@ -166,18 +166,26 @@ class _ExternalCertificateBackupMixin:
         directory = self.assets / "webroot/.well-known/acme-challenge"
         for path in (directory.parent, directory):
             canonical(path)
-            path.mkdir(mode=0o755, exist_ok=True)
+            path.mkdir(mode=0o750, exist_ok=True)
+            if os.name == "posix":
+                os.chown(path, 0, self.entry["mount"]["worker_gid"])
+            path.chmod(0o750)
         token = "tgcloud-" + uuid.uuid4().hex
         path = directory / token
-        atomic(path, token.encode(), mode=0o644)
+        atomic(path, token.encode(), mode=0o640, gid=self.entry["mount"]["worker_gid"])
         try:
-            output = self.docker.command([
-                "curl", "--noproxy", "*", "--resolve",
-                domain + ":80:" + self.entry["network"]["listen_address"], "-fsS", "--max-time", "10",
-                "http://" + domain + "/.well-known/acme-challenge/" + token,
-            ])
-            if output.strip() != token:
-                raise ValueError("HTTP-01 引导配置未实际加载或持久化 Webroot 映射错误。")
+            # Old workers can briefly serve the default vhost after a graceful reload.
+            for attempt in range(4):
+                output = self.docker.command([
+                    "curl", "--noproxy", "*", "--resolve",
+                    domain + ":80:" + self.entry["network"]["listen_address"], "-fsS", "--max-time", "3",
+                    "http://" + domain + "/.well-known/acme-challenge/" + token,
+                ], optional=True)
+                if output.strip() == token:
+                    return
+                if attempt < 3:
+                    time.sleep(0.5)
+            raise ValueError("HTTP-01 引导配置未实际加载，请核对站点映射与 Nginx 验证目录读取权限。")
         finally:
             path.unlink(missing_ok=True)
 

@@ -545,14 +545,6 @@ class DataSafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(uninstall.UninstallError, "其他容器"):
                 uninstall.purge_preflight(("clouddrive2",), containers, {}, False, (root,))
 
-    def test_separate_compose_registration_preserves_shared_backups(self):
-        with patch.object(uninstall, "read_compose_instances", return_value={"separate-instance": {}}):
-            self.assertTrue(uninstall.other_edition_present(("clouddrive2",), {}))
-            targets = uninstall.backup_targets(("clouddrive2",), {}, True)
-            self.assertNotIn(uninstall.PROXY_BACKUP_ROOT, targets)
-            self.assertNotIn(Path(RETIRED.install_dir), targets)
-            self.assertNotIn(Path(RETIRED.backup_dir), targets)
-
     def test_backup_patterns_are_edition_specific_and_do_not_match_foreign_files(self):
         patterns = uninstall.backup_targets(tuple(PRODUCTS), {}, True)
         cd2 = patterns[Path(PRODUCTS["clouddrive2"].backup_dir)]
@@ -852,6 +844,40 @@ class EntryTests(unittest.TestCase):
                 with self.subTest(edition=edition, mode=mode), patch.object(uninstall, "main", return_value=0) as operation:
                     self.assertEqual(commands.main(["uninstall", *options]), 0)
                 operation.assert_called_once_with(options)
+
+    def test_bot_mounts_accepts_only_readonly_gateway_monitor_binds(self):
+        from tgcloud.deployment import instances
+        from tgcloud.deployment.lifecycle import uninstall_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for rel in ("clouddrive/config/temp", "clouddrive/config/log", "clouddrive/config", "clouddrive/mounts"):
+                (root / rel).mkdir(parents=True, exist_ok=True)
+            bot = {
+                "mounts": [
+                    {"Type": "bind", "Destination": "/" + d, "Source": str(root / d), "RW": True}
+                    for d in ("data", "downloads", "logs", "config")
+                ] + [
+                    {"Type": "bind", "Destination": "/gateway-temp", "Source": str(root / "clouddrive/config/temp"), "RW": False},
+                    {"Type": "bind", "Destination": "/gateway-log", "Source": str(root / "clouddrive/config/log"), "RW": False},
+                ]
+            }
+            gw = {
+                "mounts": [
+                    {"Type": "bind", "Destination": "/Config", "Source": str(root / "clouddrive/config"), "RW": True},
+                    {"Type": "bind", "Destination": "/CloudNAS", "Source": str(root / "clouddrive/mounts"), "RW": True},
+                ]
+            }
+            expected = uninstall_plan.bot_mounts(root, bot)
+            self.assertEqual(expected["/gateway-temp"], str(root / "clouddrive/config/temp"))
+            self.assertEqual(expected["/gateway-log"], str(root / "clouddrive/config/log"))
+            instances._verify_instance_mounts(root, bot, gw)
+
+            bot["mounts"][-1]["RW"] = True
+            with self.assertRaisesRegex(uninstall.UninstallError, "只读"):
+                uninstall_plan.bot_mounts(root, bot)
+            with self.assertRaisesRegex(ValueError, "只读"):
+                instances._verify_instance_mounts(root, bot, gw)
 
 
 if __name__ == "__main__":

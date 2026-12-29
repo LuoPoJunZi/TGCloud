@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from tests.fixtures import ROOT
-from tgcloud.compose import packaging
 from tgcloud.config import Settings
 from tgcloud.deployment import configuration, instances, payload
 from tgcloud.deployment.lifecycle import uninstall
@@ -63,8 +62,6 @@ class UnsupportedBackendTests(unittest.TestCase):
 
     def test_unsupported_compose_is_private_pinned_and_restricted(self):
         self.assertFalse((ROOT / "packaging/compose/docker-compose.unsupported.yml").exists())
-        with self.assertRaises(ValueError):
-            packaging.render(ROOT, "unsupported", packaging.image_name("a" * 64), source_digest="a" * 64)
 
     def test_unsupported_legacy_detection_precedes_mutation(self):
         session = Mock()

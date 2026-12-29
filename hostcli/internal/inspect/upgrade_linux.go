@@ -223,7 +223,7 @@ func removeUpgradeBot(directory string, docker DockerRunner) error {
 	output, err = docker("container", "inspect", "--format", containerFields, id)
 	var bot Container
 	if err != nil || json.Unmarshal(output, &bot) != nil || bot.ID != id || bot.Name != "/"+botName ||
-		bot.Project == "" || bot.Directory != directory || bot.Service != botName || bot.Mode == "compose" {
+		bot.Project == "" || bot.Directory != directory || bot.Service != botName {
 		return errInstanceOwner
 	}
 	if _, err := docker("stop", "--time", "30", id); err != nil {

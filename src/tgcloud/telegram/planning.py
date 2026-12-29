@@ -17,7 +17,7 @@ from tgcloud.domain.source_directories import description
 from tgcloud.listening import service as listening_service
 from tgcloud.persistence.plans import source_display_name
 from tgcloud.persistence.quotas import QuotaExceeded
-from tgcloud.telegram import editor, listening_onboarding, listening_tools
+from tgcloud.telegram import editor, listening_onboarding, listening_tools, notices
 from tgcloud.telegram.formatting import profile_summary, rule_summary
 
 from .planning_views import (
@@ -104,6 +104,7 @@ _ADMIN_ACTIONS = frozenset({
     "add-setup",
     "batch-add-enable",
     "account",
+    "account-disable-offer",
     "source",
     "source-enable",
     "source-remark-prompt",
@@ -410,6 +411,8 @@ async def _callback_feedback(owner: Any, event: Any, actor: int, repo: Any, acti
                     and 1 <= len(before) - len(after) <= 80
                 ):
                     source = repo.source(actor, r["source"])
+                    if source["deleted"]:
+                        continue
                     buttons.append(
                         [
                             token_button(
@@ -465,7 +468,9 @@ async def callback(owner: Any, event: Any) -> bool:
         repo.authorize(actor)
         if action in _ADMIN_ACTIONS:
             owner.listener.require_admin(actor)
-        if action == "listen-tool":
+        if action == "notice":
+            await notices.settings(owner, event, actor, *args)
+        elif action == "listen-tool":
             await listening_tools.callback(owner, event, args)
         elif action == "editor":
             await editor.callback(owner, event, args)

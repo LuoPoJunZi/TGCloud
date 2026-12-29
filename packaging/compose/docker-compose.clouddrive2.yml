@@ -42,6 +42,8 @@ services:
       - ./downloads:/downloads
       - ./logs:/logs
       - ./config:/config
+      - ./clouddrive/config/temp:/gateway-temp:ro
+      - ./clouddrive/config/log:/gateway-log:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     cap_drop:

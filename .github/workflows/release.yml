@@ -187,11 +187,6 @@ jobs:
           TGCLOUD_TEST_LAN_DOCKER: "1"
         run: python -m unittest discover -s tests -p test_lan_gateway_docker.py -v
 
-      - name: Direct Compose setup and non-root runtime checks
-        env:
-          TGCLOUD_TEST_COMPOSE_DOCKER: "1"
-        run: python -B -m unittest discover -s tests -p test_compose_docker.py -v
-
       - name: Isolated external WebDAV Nginx, authentication and Range
         if: hashFiles('packaging/external-webdav.json') != ''
         env:
@@ -216,22 +211,6 @@ jobs:
           path: |
             build/source-release/TGCloud-*-source.tar.gz
             build/source-release/SHA256SUMS.txt
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
-
-      - name: Package and verify the local-source Compose deployment
-        if: matrix.arch == 'amd64'
-        run: python .github/scripts/compose_release.py bundle --tag "${RELEASE_TAG}" --directory build/compose-release
-
-      - name: Upload validated Compose package
-        if: matrix.arch == 'amd64'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TGCloud-${{ env.RELEASE_TAG }}-compose
-          path: |
-            build/compose-release/TGCloud-*-compose.tar.gz
-            build/compose-release/COMPOSE-SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
@@ -266,16 +245,9 @@ jobs:
           name: ${{ env.RELEASE_ARTIFACT }}
           path: release-assets/source
 
-      - name: Download the validated Compose artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: TGCloud-${{ env.RELEASE_TAG }}-compose
-          path: release-assets/compose
-
       - name: Verify downloaded package without rebuilding
         run: |
           python3 .github/scripts/source_release.py verify --tag "${RELEASE_TAG}" --directory release-assets/source
-          python3 .github/scripts/compose_release.py verify --tag "${RELEASE_TAG}" --directory release-assets/compose
 
       - name: Create GitHub release from the same package
         env:
@@ -293,8 +265,6 @@ jobs:
           gh release create "${RELEASE_TAG}" \
             "release-assets/source/TGCloud-${RELEASE_TAG}-source.tar.gz" \
             release-assets/source/SHA256SUMS.txt \
-            "release-assets/compose/TGCloud-${RELEASE_TAG}-compose.tar.gz" \
-            release-assets/compose/COMPOSE-SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
             --title "${RELEASE_TITLE}" \
@@ -310,9 +280,7 @@ jobs:
           test "$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)" = false
           test "$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json isPrerelease --jq .isPrerelease)" = "${RELEASE_PRERELEASE}"
           expected=(
-            COMPOSE-SHA256SUMS.txt
             SHA256SUMS.txt
-            "TGCloud-${RELEASE_TAG}-compose.tar.gz"
             "TGCloud-${RELEASE_TAG}-source.tar.gz"
           )
           mapfile -t actual < <(

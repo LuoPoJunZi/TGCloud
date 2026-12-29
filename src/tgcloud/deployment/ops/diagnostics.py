@@ -75,21 +75,9 @@ def inspect_container_logs(instance: instances.Instance, session: Any) -> dict[s
     return result
 
 
-_ENTRY_INSPECTORS = {}
-
-
-def register_entry_inspector(mode: str, inspector: Any) -> None:
-    """Register an external deployment-mode entry inspector without coupling packages."""
-    _ENTRY_INSPECTORS[mode] = inspector
-
-
 def inspect_entry(instance: instances.Instance, session: Any) -> tuple[str, str]:
     """Reuse read-only entry checks; never retain URLs, probe output or secrets."""
     try:
-        mode = getattr(instance, "deployment_mode", None)
-        inspector = _ENTRY_INSPECTORS.get(mode)
-        if inspector is not None:
-            return inspector(instance, session)
         saved = lan.load_state(instance.product)
         if saved:
             if instance.directory != Path(saved["install_dir"]):
@@ -139,7 +127,7 @@ def recommendations(checks: dict[str, str], failures: dict[str, Any], configurat
     if checks.get("capacity") == "failed":
         tips.append("下载资源不足：核对可用内存、容器内存上限、暂存额度与文件系统可用空间；不降低保护阈值或删除失败保留文件。")
     if checks.get("queue") == "paused":
-        tips.append("调度已手动暂停：确认暂停原因解决后再恢复；诊断不会自动恢复调度。")
+        tips.append("调度已暂停：请用 /doctor 核对手动暂停或网关保护原因，解决后再恢复；诊断不会自动恢复调度。")
     if checks.get("queue") == "failed":
         tips.append("队列存在无进度下载：查看进度健康与回收状态；旧协程退出后才会按次数限制重试，不重复启动同一任务或删除 Session。")
     if failures.get("remote_conflict", 0):
@@ -214,7 +202,12 @@ def collect(instance: instances.Instance, session: Any) -> str:
             lines += ["", "## 最近24小时本进程临时异常观察",
                       "每类最多保留64次；重启后重新计数，未包含 SDK 内部全部日志。当前状态与历史观察分别判断。"]
             for kind, item in sorted(observed.items()):
-                lines.append(EVENT_LABELS[kind] + "：" + ("至少 " if item["bounded"] else "") + str(item["count"]) + " 次")
+                detail = ""
+                if kind == "destination_authentication":
+                    minutes = max(0, int((datetime.now(timezone.utc).timestamp() - item["last_at"]) / 60))
+                    status = "当前目录探测通过" if checks["destination"] == "ok" else "当前未确认恢复，请核对最新探测"
+                    detail = f"（最近 {minutes} 分钟前，{status}）"
+                lines.append(EVENT_LABELS[kind] + "：" + ("至少 " if item["bounded"] else "") + str(item["count"]) + " 次" + detail)
             if not observed:
                 lines.append("当前快照无临时异常观察；不代表历史上从未发生。")
         else:

@@ -5,7 +5,6 @@
 | 主题 | 内容 |
 | --- | --- |
 | [安装指南](install.md) | 环境、源码安装、网关配置和首次验收 |
-| [Compose 部署](compose-guide.md) | 打包、镜像构建、初始化与管理 |
 | [配置参考](configuration-guide.md) | Telegram、WebDAV、资源预算和持久化路径 |
 | [Bot 与任务](bot-guide.md) | 转存、队列、权限和异常处理 |
 | [分类与命名](naming-guide.md) | 文件名、说明文字和本地预览 |

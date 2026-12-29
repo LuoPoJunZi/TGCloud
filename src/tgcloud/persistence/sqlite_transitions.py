@@ -18,6 +18,7 @@ from tgcloud.domain.states import (
     can_transition,
 )
 from tgcloud.persistence import quotas, recovery
+from tgcloud.persistence.inbox import QUEUE_STATES, ListenerInbox
 
 
 class _TaskTransitionMixin:
@@ -26,7 +27,7 @@ class _TaskTransitionMixin:
     def requeue(
         self, task_id: int, *, sender_id: int, expected_updated_at: float,
         local_complete: bool, fresh_path: bool = False, restart_cancelled: bool = False,
-        message_id: int | None = None,
+        message_id: int | None = None, clear_cancel: bool = False,
     ) -> bool:
         """CAS the user-confirmed revision; preserve identity, dedup and attempt history."""
         with self._lock:
@@ -37,9 +38,12 @@ class _TaskTransitionMixin:
                 eligible = task and task["state"] in FAILED_STATES
                 if restart_cancelled:
                     eligible = task and task["state"] == "cancelled"
+                if eligible and not local_complete and task["read_identity"] != "bot":
+                    eligible = self.count_states(QUEUE_STATES) < ListenerInbox(self._conn, lock=self._lock).limits()[1]
                 if (not eligible or task["sender_id"] != sender_id
                         or task["updated_at"] != expected_updated_at
-                        or task["cancel_requested"] or (needs_review(task) and not fresh_path)):
+                        or (task["cancel_requested"] and not clear_cancel)
+                        or (needs_review(task) and not fresh_path)):
                     self._conn.execute("ROLLBACK")
                     return False
                 previous = {key: task.get(key) for key in (
@@ -69,19 +73,40 @@ class _TaskTransitionMixin:
                     remote_path=CASE WHEN ? THEN NULL ELSE remote_path END,
                     remote_temp_path=CASE WHEN ? THEN NULL ELSE remote_temp_path END,
                     remote_final_path=CASE WHEN ? THEN NULL ELSE remote_final_path END,
+                    cancel_requested=CASE WHEN ? THEN 0 ELSE cancel_requested END,
                     failure_kind=NULL, verification_method=NULL, verified_at=NULL,
                     error=NULL, wait_reason='用户确认恢复；等待资源与目的端就绪',
                     next_retry_at=0, updated_at=?, message_id=COALESCE(?,message_id) WHERE id=?""",
                     ("waiting_upload" if local_complete else "queued", local_complete, local_complete,
-                     fresh_path, fresh_path, fresh_path, now,
+                     fresh_path, fresh_path, fresh_path, bool(clear_cancel), now,
                      message_id if task.get("read_identity", "bot") == "bot" else None, task_id),
                 )
+                self._conn.execute("DELETE FROM service_meta WHERE key=?", (f"listener.defers:{task_id}",))
+                self._conn.execute("DELETE FROM service_meta WHERE key=?", (f"upload.identity:{task_id}",))
                 self._unpin_retained_in_tx(task_id)
                 self._conn.execute("COMMIT")
                 return True
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def listener_deferrals(self, task_id: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM service_meta WHERE key=?",
+                (f"listener.defers:{task_id}",),
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def deferred_upload_matches(
+        self, task_id: int, identity: tuple[int, int, int, int] | list[int] | None
+    ) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM service_meta WHERE key=?",
+                (f"upload.identity:{task_id}",),
+            ).fetchone()
+            return bool(identity and row and row[0] == json.dumps(list(identity)))
 
     def defer_listener_download(self, task_id: int, *, sender_id: int, expected_updated_at: float,
                                 retry_after_seconds: int, maximum_attempts: int) -> bool:
@@ -98,7 +123,7 @@ class _TaskTransitionMixin:
                         or row["sender_id"] != sender_id or row["updated_at"] != expected_updated_at
                         or not str(row["read_identity"]).startswith("listener:")
                         or any(row[key] for key in ("remote_path", "remote_temp_path", "remote_final_path"))
-                        or row["download_retries"] + 1 >= maximum_attempts):
+                        or self.listener_deferrals(task_id) + 1 >= maximum_attempts):
                     self._conn.execute("ROLLBACK")
                     return False
                 account_row = self._conn.execute("SELECT value FROM service_meta WHERE key='listener_account'").fetchone()
@@ -117,12 +142,20 @@ class _TaskTransitionMixin:
                     self._conn.execute("ROLLBACK")
                     return False
                 now = time.time()
+                deadline = now + retry_after_seconds
                 self._conn.execute(
                     """UPDATE tasks SET state='queued',local_path=NULL,downloaded_bytes=0,
                     download_retries=download_retries+1,error=NULL,failure_kind='rate_limited',
                     wait_reason='Telegram 下载限流，等待冷却后有限恢复',next_retry_at=?,updated_at=?
-                    WHERE id=?""", (now + retry_after_seconds, now, task_id),
+                    WHERE id=?""", (deadline, now, task_id),
                 )
+                self._conn.execute(
+                    "INSERT INTO service_meta(key,value) VALUES(?, '1') "
+                    "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",
+                    (f"listener.defers:{task_id}",),
+                )
+                if hasattr(self, "monitoring"):
+                    self.monitoring.record_recovery(task_id, "监听限流", now, deadline)
                 # Existing triggers record the state event and release active quota.
                 self._conn.execute("COMMIT")
                 return True
@@ -388,7 +421,14 @@ class _TaskTransitionMixin:
                 values,
             )
 
-    def transition(self, task_id: int, new_state: str, **fields: Any) -> None:
+    def transition(
+        self,
+        task_id: int,
+        new_state: str,
+        *,
+        deferred_identity: tuple[int, int, int, int] | None = None,
+        **fields: Any,
+    ) -> None:
         """Atomically validate and persist one legal state transition."""
         if new_state not in STATE_LABELS:
             raise ValueError("未知任务状态")
@@ -417,7 +457,25 @@ class _TaskTransitionMixin:
                 old_state = str(row["state"])
                 if not can_transition(old_state, new_state):
                     raise ValueError(f"非法任务状态迁移：{old_state} -> {new_state}")
-                values_by_name = {"state": new_state, **fields, "updated_at": time.time()}
+                now = time.time()
+                if deferred_identity is not None:
+                    if new_state != "waiting_upload" or old_state != "waiting_upload":
+                        raise ValueError("只有等待上传的任务能登记延迟复核")
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO service_meta(key,value) VALUES(?,?)",
+                        (f"upload.identity:{task_id}", json.dumps(list(deferred_identity))),
+                    )
+                    if hasattr(self, "monitoring"):
+                        kind_label = "网关服务" if fields.get("failure_kind") == "server" else "网关网络"
+                        self.monitoring.record_recovery(
+                            task_id, kind_label, now, float(fields.get("next_retry_at") or now)
+                        )
+                elif old_state == "waiting_upload" and new_state != old_state:
+                    self._conn.execute(
+                        "DELETE FROM service_meta WHERE key=?",
+                        (f"upload.identity:{task_id}",),
+                    )
+                values_by_name = {"state": new_state, **fields, "updated_at": now}
                 assignments = ", ".join(f"{key} = ?" for key in values_by_name)
                 values = [*values_by_name.values(), task_id, old_state]
                 cursor = self._conn.execute(
@@ -427,6 +485,11 @@ class _TaskTransitionMixin:
                 )
                 if cursor.rowcount != 1:
                     raise RuntimeError("任务状态在迁移期间发生变化")
+                if new_state in {"downloaded", "download_failed", "cancelled", "completed"}:
+                    self._conn.execute(
+                        "DELETE FROM service_meta WHERE key=?",
+                        (f"listener.defers:{task_id}",),
+                    )
                 self._conn.execute("COMMIT")
             except BaseException:
                 self._conn.execute("ROLLBACK")

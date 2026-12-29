@@ -7,6 +7,18 @@ from pathlib import Path
 from tgcloud.deployment.fingerprints import source_files
 from tgcloud.deployment.profiles import ProductProfile, require_product
 
+MONITOR_BINDS: dict[str, str] = {
+    "/gateway-temp": "clouddrive/config/temp",
+    "/gateway-log": "clouddrive/config/log",
+}
+
+
+def check_monitor_paths(root: Path) -> None:
+    for relative in MONITOR_BINDS.values():
+        path = root / relative
+        if path.resolve() != path.absolute() or path.is_symlink() or (path.exists() and not path.is_dir()):
+            raise ValueError("网关监测目录经过链接或不是目录；停止")
+
 
 def payload_sources(root: Path, product: ProductProfile, *, strict: bool = True) -> dict[str, Path]:
     require_product(product)

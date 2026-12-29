@@ -242,3 +242,48 @@ func TestUninstallArgsAndKeepDataRouteCleanup(t *testing.T) {
 		t.Fatalf("safeDeleteTree failed on regular file target: %v", err)
 	}
 }
+
+func TestVerifyCoreIdentityAllowsOnlyReadOnlyMonitorMounts(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	installDir := filepath.Join(root, "tgcloud")
+	for _, rel := range []string{"clouddrive/config/temp", "clouddrive/config/log"} {
+		if err := os.MkdirAll(filepath.Join(installDir, filepath.FromSlash(rel)), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ro := false
+	rw := true
+	baseMounts := []DockerMount{
+		{Type: "bind", Source: filepath.Join(installDir, "data"), Destination: "/data"},
+		{Type: "bind", Source: filepath.Join(installDir, "downloads"), Destination: "/downloads"},
+		{Type: "bind", Source: filepath.Join(installDir, "logs"), Destination: "/logs"},
+		{Type: "bind", Source: filepath.Join(installDir, "config"), Destination: "/config"},
+	}
+	bot := DockerContainer{
+		ID: strings.Repeat("a", 64), Name: "/" + inspect.BotName, Running: true,
+		Labels: map[string]string{
+			composeLabel + "project":              "tgcloud",
+			composeLabel + "service":              inspect.BotName,
+			composeLabel + "project.working_dir":  installDir,
+			composeLabel + "project.config_files": filepath.Join(installDir, "docker-compose.yml"),
+		},
+		Mounts: append(append([]DockerMount{}, baseMounts...),
+			DockerMount{Type: "bind", Source: filepath.Join(installDir, "clouddrive/config/temp"), Destination: "/gateway-temp", RW: &ro},
+			DockerMount{Type: "bind", Source: filepath.Join(installDir, "clouddrive/config/log"), Destination: "/gateway-log", RW: &ro},
+		),
+	}
+	if _, err := verifyCoreIdentity(installDir, inspect.BotName, bot); err != nil {
+		t.Fatalf("expected RO monitor mounts to be accepted, got: %v", err)
+	}
+	bot.Mounts[len(bot.Mounts)-1].RW = &rw
+	if _, err := verifyCoreIdentity(installDir, inspect.BotName, bot); err == nil || !strings.Contains(err.Error(), "只读") {
+		t.Fatalf("expected RW monitor mount to be rejected, got: %v", err)
+	}
+	bot.Mounts[len(bot.Mounts)-1].RW = nil
+	if _, err := verifyCoreIdentity(installDir, inspect.BotName, bot); err == nil || !strings.Contains(err.Error(), "只读") {
+		t.Fatalf("expected unspecified RW monitor mount to be rejected, got: %v", err)
+	}
+}

@@ -12,7 +12,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 
 	"github.com/LuoPoJunZi/TGCloud/hostcli/internal/entry"
 	"github.com/LuoPoJunZi/TGCloud/hostcli/internal/hostutil"
@@ -27,7 +26,6 @@ const (
 	composeLabel    = "com.docker.compose."
 	managedLabel    = "com.tgcloud.managed"
 	roleLabel       = "com.tgcloud.role"
-	installModeKey  = "com.tgcloud.install-mode"
 	defaultLANRoot  = "/opt/tgcloud-lan"
 	defaultLockRoot = "/opt/tgcloud-cli-locks"
 	defaultCLIRoot  = "/opt/tgcloud-cli"
@@ -87,6 +85,7 @@ type DockerMount struct {
 	Type        string `json:"Type"`
 	Source      string `json:"Source"`
 	Destination string `json:"Destination"`
+	RW          *bool  `json:"RW,omitempty"`
 }
 
 type DockerNetwork struct {
@@ -176,16 +175,6 @@ func WritePreview(plan *Plan, out io.Writer) {
 func BuildPlan(paths Paths, opts Options, docker inspect.DockerRunner, mountFn func() ([]string, error)) (*Plan, error) {
 	purgeData := opts.PurgeData || opts.PurgeBackups
 	purgeBackups := opts.PurgeBackups
-	if err := checkComposeTransaction(paths.ProxyRoot); err != nil {
-		return nil, err
-	}
-	composeInstances, err := readComposeInstances(paths.ProxyRoot)
-	if err != nil {
-		return nil, err
-	}
-	if _, owned := composeInstances[editionKey]; owned {
-		return nil, errors.New("所选实例已由独立 Compose HTTPS 登记；请使用部署包 HTTPS 工具移除路由，再按 Compose 指南维护；此卸载器不接管")
-	}
 	containers, networks, err := dockerSnapshot(docker)
 	if err != nil {
 		return nil, err
@@ -280,7 +269,7 @@ func BuildPlan(paths Paths, opts Options, docker inspect.DockerRunner, mountFn f
 			remainingDomains++
 		}
 	}
-	removeProxy := remainingDomains == 0 && len(state.ExternalWebDAV) == 0 && state.Version != 3 && len(composeInstances) == 0
+	removeProxy := remainingDomains == 0 && len(state.ExternalWebDAV) == 0 && state.Version != 3
 	for name, item := range containers {
 		if item.Labels[roleLabel] == "maintenance-dry-run" {
 			return nil, errors.New("检测到代理证书维护辅助容器；先完成/核对维护，不在卸载时接管")
@@ -517,38 +506,6 @@ func dockerSnapshot(docker inspect.DockerRunner) (map[string]DockerContainer, ma
 	return containers, networks, nil
 }
 
-func checkComposeTransaction(proxyRoot string) error {
-	journal := filepath.Join(proxyRoot, "state/compose-transaction.json")
-	if _, err := os.Lstat(journal); !errors.Is(err, os.ErrNotExist) {
-		return errors.New("Compose HTTPS 事务尚未完成；请先用部署包 HTTPS 工具核对，不删除入口、证书或恢复材料")
-	}
-	return nil
-}
-
-func readComposeInstances(proxyRoot string) (map[string]json.RawMessage, error) {
-	path := filepath.Join(proxyRoot, "state/compose-instances.json")
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return map[string]json.RawMessage{}, nil
-	}
-	if err != nil || !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 ||
-		!hostutil.PrivateOwner(info, hostutil.ManagedOwnerUID) || info.Size() > 65536 {
-		return nil, errors.New("Compose HTTPS 归属记录无效或不安全；停止，不删除共享入口或证书")
-	}
-	raw, err := os.ReadFile(path)
-	var doc struct {
-		Format    int                        `json:"format"`
-		Owner     string                     `json:"owner"`
-		Project   string                     `json:"project"`
-		Instances map[string]json.RawMessage `json:"instances"`
-	}
-	if err != nil || json.Unmarshal(raw, &doc) != nil || doc.Format != 1 ||
-		doc.Owner != "tgcloud.compose.https" || doc.Project != "tgcloud" || doc.Instances == nil {
-		return nil, errors.New("Compose HTTPS 归属记录无效或不安全；停止，不删除共享入口或证书")
-	}
-	return doc.Instances, nil
-}
-
 func readProxyState(proxyRoot string) (proxyState, bool, error) {
 	empty := proxyState{Version: 1, Project: "tgcloud", Domains: map[string]json.RawMessage{}}
 	if err := checkedPath(proxyRoot); err != nil {
@@ -578,9 +535,6 @@ func readProxyState(proxyRoot string) (proxyState, bool, error) {
 }
 
 func verifyCoreIdentity(installDir, name string, item DockerContainer) (string, error) {
-	if item.Labels[installModeKey] == "compose" {
-		return "", errors.New("独立 Compose 实例请按 Compose 指南移除；此卸载器不接管")
-	}
 	service := inspect.BotName
 	expectedMounts := map[string]string{
 		"/data":      filepath.Join(installDir, "data"),
@@ -593,6 +547,34 @@ func verifyCoreIdentity(installDir, name string, item DockerContainer) (string, 
 		expectedMounts = map[string]string{
 			"/Config":   filepath.Join(installDir, "clouddrive/config"),
 			"/CloudNAS": filepath.Join(installDir, "clouddrive/mounts"),
+		}
+	} else {
+		monitorBinds := map[string]string{
+			"/gateway-temp": "clouddrive/config/temp",
+			"/gateway-log":  "clouddrive/config/log",
+		}
+		hasMonitor := false
+		for _, m := range item.Mounts {
+			if _, ok := monitorBinds[m.Destination]; ok {
+				hasMonitor = true
+				break
+			}
+		}
+		if hasMonitor {
+			for dest, rel := range monitorBinds {
+				target := filepath.Join(installDir, filepath.FromSlash(rel))
+				if err := checkMonitorPath(target); err != nil {
+					return "", err
+				}
+				expectedMounts[dest] = target
+			}
+			for _, m := range item.Mounts {
+				if _, ok := monitorBinds[m.Destination]; ok {
+					if m.RW == nil || *m.RW {
+						return "", errors.New("网关监测挂载必须只读")
+					}
+				}
+			}
 		}
 	}
 	if item.Labels[composeLabel+"service"] != service ||
@@ -734,6 +716,20 @@ func checkedPath(target string) error {
 			return nil
 		}
 	}
+}
+
+func checkMonitorPath(path string) error {
+	if filepath.Clean(path) != path {
+		return errors.New("网关监测目录经过链接或不是目录；停止")
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("网关监测目录经过链接或不是目录；停止")
+	}
+	return nil
 }
 
 func bindMountsEqual(mounts []DockerMount, expected map[string]string) bool {

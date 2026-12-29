@@ -295,7 +295,7 @@ class ProjectPresentationTests(unittest.TestCase):
             log(line)
         manager = DomainProxyManager(Mock(), PRODUCTS["clouddrive2"], {}, emit)
         with ExitStack() as stack:
-            for name in ("_check_compose_owner", "_validate_environment", "_ensure_state_file", "_activate",
+            for name in ("_validate_environment", "_ensure_state_file", "_activate",
                          "_obtain_certificate", "_commit_state"):
                 stack.enter_context(patch.object(manager, name))
             stack.enter_context(patch.object(manager, "read_state", return_value=empty_state()))

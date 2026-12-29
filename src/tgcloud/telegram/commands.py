@@ -127,7 +127,7 @@ class CommandHandlers(_CallbackMixin):
                 )
             )
         elif command == "/doctor":
-            await event.reply(self._format_doctor())
+            await event.reply(self._format_doctor(), buttons=self._secondary_buttons(b"menu:doctor"))
         elif command == "/stream":
             await self._command_stream(event, parts)
         elif command == "/orphans":
@@ -273,7 +273,8 @@ class CommandHandlers(_CallbackMixin):
                 "临时巡检\n\n"
                 + self._scan_summary() +
                 "巡检结果：没有发现疑似遗留文件\n"
-                "安全处理：本次只读检查，没有删除内容"
+                "安全处理：本次只读检查，没有删除内容",
+                buttons=self._secondary_buttons(b"menu:orphans"),
             )
             return
         shown = "、".join(f"#{task_id}" for task_id, _ in orphans[:20])
@@ -285,7 +286,8 @@ class CommandHandlers(_CallbackMixin):
                 f"巡检结果：发现 {len(orphans)} 个疑似遗留文件\n"
                 f"任务编号：{shown}{suffix}\n"
                 "安全处理：本次没有删除任何内容\n"
-                "清理方式：发送 /orphans clean 获取一次性确认码"
+                "清理方式：发送 /orphans clean 获取一次性确认码",
+                buttons=self._secondary_buttons(b"menu:orphans"),
             )
             return
         planned = tuple(orphans[:ORPHAN_CLEANUP_LIMIT])
@@ -426,9 +428,12 @@ class CommandHandlers(_CallbackMixin):
         else:
             token = secrets.token_hex(6)
             plans = getattr(self, "_recovery_confirmations", {})
+            now = time.monotonic()
+            for stale_id in [k for k, v in list(plans.items()) if float(v.get("expires", 0)) < now]:
+                plans.pop(stale_id, None)
             plans[task_id] = {
                 "token": token,
-                "expires": time.monotonic() + TASK_ACTION_TTL_SECONDS,
+                "expires": now + TASK_ACTION_TTL_SECONDS,
                 "revision": task["updated_at"],
                 "rename": rename,
                 "message_id": message_id,

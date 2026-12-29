@@ -158,25 +158,41 @@ class RcloneUploadStream:
         if self.stdin is not None:
             try:
                 self.stdin.close()
-            except OSError:
-                pass
-        if self.process.returncode is None:
-            try:
-                self.process.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(self.process.wait(), timeout=10)
-            except (TimeoutError, asyncio.TimeoutError):
+            except Exception as exc:  # noqa: BLE001 - best-effort pipe close before terminate
+                logging.getLogger("tgcloud.rclone").debug("关闭流式 stdin 失败：%s", type(exc).__name__)
+        try:
+            if self.process.returncode is None:
+                try:
+                    self.process.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(self.process.wait(), timeout=10)
+                except (TimeoutError, asyncio.TimeoutError):
+                    if self.process.returncode is None:
+                        try:
+                            self.process.kill()
+                        except ProcessLookupError:
+                            pass
+                    await self.process.wait()
+            self._finished = True
+            await asyncio.gather(
+                self._stdout_task, self._stderr_task, return_exceptions=True
+            )
+        except BaseException:
+            if self.process.returncode is None:
                 try:
                     self.process.kill()
                 except ProcessLookupError:
                     pass
-                await self.process.wait()
-        self._finished = True
-        await asyncio.gather(
-            self._stdout_task, self._stderr_task, return_exceptions=True
-        )
+                try:
+                    await asyncio.shield(self.process.wait())
+                except BaseException as exc:  # noqa: BLE001 - already terminating child during cancel cleanup
+                    logging.getLogger("tgcloud.rclone").debug("中止等待子进程退出时发生中断：%s", type(exc).__name__)
+            self._finished = True
+            for pipe_task in (self._stdout_task, self._stderr_task):
+                pipe_task.cancel()
+            raise
 
 
 class RcloneClient:

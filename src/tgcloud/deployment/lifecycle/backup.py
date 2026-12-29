@@ -64,8 +64,6 @@ def selected_files(instance: Any) -> dict[str, Path]:
             raise ValueError("监听 Session 不是常规文件，停止备份")
         names.append("data/listener/personal.session")
     optional = ["tgcloud-release.json", "tgcloud-source.json"]
-    if getattr(instance, "deployment_mode", None) == "compose":
-        optional.extend(("tgcloud-compose.json", "compose-bundle.json", "compose-access.json"))
     for name in optional:
         if (root / name).exists():
             names.append(name)

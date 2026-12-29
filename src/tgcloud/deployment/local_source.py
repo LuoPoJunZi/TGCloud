@@ -57,7 +57,7 @@ def source_names(root: Path) -> tuple[str, ...]:
         raise ValueError("完整源码目录不存在或经过链接")
     selected = {path.relative_to(root).as_posix() for path in payload.payload_sources(root, CLOUDDRIVE2_PRODUCT).values()}
     selected.update(runtime.file_names(root))
-    selected.update(("LICENSE", "README.md", "docs/compose-guide.md", "docs/install.md", "packaging/compose-https.sh",
+    selected.update(("LICENSE", "README.md", "docs/install.md",
                      "packaging/external-webdav.json", "packaging/runtime-manifest.json",
                      "packaging/bootstrap-manifest.json"))
     if (root / "NOTICE").exists():

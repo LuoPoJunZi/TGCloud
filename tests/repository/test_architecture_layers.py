@@ -25,14 +25,13 @@ ALLOWED_DEPENDENCIES: dict[str, set[str]] = {
     "telegram": {"version", "config", "domain", "persistence", "monitoring", "listening", "transfer"},
     "deployment": {"version", "config", "domain", "persistence"},
     "addons": {"version", "config", "deployment"},
-    "compose": {"version", "config", "domain", "persistence", "deployment", "addons"},
-    "cli": {"version", "config", "domain", "persistence", "deployment", "addons", "compose"},
+    "cli": {"version", "config", "domain", "persistence", "deployment", "addons"},
     "<root>": {"version", "config", "domain", "persistence", "storage", "monitoring", "listening", "transfer", "telegram"},
 }
 
 BOT_PACKAGES = {"domain", "persistence", "storage", "monitoring", "listening", "transfer", "telegram"}
 BOT_RUNTIME_PACKAGES = {"storage", "monitoring", "listening", "transfer", "telegram"}
-HOST_PACKAGES = {"deployment", "addons", "compose", "cli"}
+HOST_PACKAGES = {"deployment", "addons", "cli"}
 COMPOSITION_ROOTS = {"cli", "<root>"}
 
 DEPLOYMENT_ROOT = SRC_ROOT / "deployment"
@@ -444,7 +443,6 @@ class LocalImportHygieneTests(unittest.TestCase):
     })
     EXEMPT_TOP_LEVEL_MODULES = frozenset({"fcntl", "termios", "psutil", "telethon"})
     EXEMPT_LOCAL_IMPORTS = frozenset({
-        ("compose/runtime.py", "tgcloud.domain.classification"),
         ("listening/account.py", "tgcloud.listening.transport"),
         ("transfer/recovery.py", "tgcloud.listening.service"),
     })

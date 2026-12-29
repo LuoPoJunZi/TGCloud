@@ -38,13 +38,25 @@ def _render_rules_pages(
             summary = rule_summary(d.config["rules"], compact=True)
         except PlanningError:
             summary = "尚有未完成的条件组，请逐项填写；空条件不会接收全部附件。"
-        text = TITLE + "筛选规则\n当前编辑：条件组 " + str(d.group + 1) + "\n" + summary
-        rows = [
-            [b("媒体类型", "page", "types"), b("文件后缀", "list", "extensions")],
-            [b("包含关键词", "list", "keywords"), b("排除关键词", "list", "exclude")],
-            [b("文件名条件", "list", "names"), b("文件大小", "page", "sizes")],
-            [b("匹配范围", "page", "scope"), b("组合条件", "page", "groups")],
-        ]
+        if d.config["rules"]["groups"]:
+            text = TITLE + "筛选规则\n当前编辑：条件组 " + str(d.group + 1) + "\n" + summary
+            rows = [
+                [b("媒体类型", "page", "types"), b("文件后缀", "list", "extensions")],
+                [b("包含关键词", "list", "keywords"), b("排除关键词", "list", "exclude")],
+                [b("文件名条件", "list", "names"), b("文件大小", "page", "sizes")],
+                [b("匹配范围", "page", "scope"), b("组合条件", "page", "groups")],
+            ]
+        else:
+            text = (
+                TITLE
+                + "筛选规则\n当前状态：未设置包含条件组（接收全部附件）\n"
+                + summary
+                + "\n如需按类型、后缀或关键词筛选，请先在「组合条件」添加条件组。"
+            )
+            rows = [
+                [b("排除关键词", "list", "exclude"), b("文件大小", "page", "sizes")],
+                [b("匹配范围", "page", "scope"), b("组合条件", "page", "groups")],
+            ]
         if can_copy:
             rows.append([b("复制已有规则", "copy-rules", 1), b("测试规则", "page", "sample")])
         else:
@@ -254,7 +266,6 @@ async def show(owner: Any, event: Any, d: Any, page: str, notice: str = "") -> N
     ui().interactions(owner).pop(actor, None)
     d.version += 1
     d.expires = time.monotonic() + 300
-    d.page = page
 
     def b(label: str, op: str, *args: Any) -> Any:
         return button(owner, actor, d, label, op, *args)
@@ -270,6 +281,7 @@ async def show(owner: Any, event: Any, d: Any, page: str, notice: str = "") -> N
         or _render_naming_pages(b, d, page)
         or _render_other_pages(b, d, repo, actor, page)
     )
+    d.page = page
     text, rows, include_footer = rendered
     footer = [[b("保存修改", "save"), b("取消返回", "cancel")]] if include_footer else []
     await ui().output(event, (notice + "\n\n" if notice else "") + text, rows + footer)

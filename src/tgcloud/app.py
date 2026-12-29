@@ -7,13 +7,14 @@ from tgcloud.config import Settings
 from tgcloud.domain.ports import Destination, MediaSource
 from tgcloud.listening.service import Listener
 from tgcloud.logging_setup import setup_logging
-from tgcloud.monitoring import notifications
+from tgcloud.monitoring import gateway, notifications
 from tgcloud.monitoring.resources import (
     ResourceMonitor,
 )
 from tgcloud.persistence.paths import database_path
 from tgcloud.persistence.sqlite import TaskDB
 from tgcloud.storage.rclone import RcloneClient
+from tgcloud.telegram import notices
 from tgcloud.telegram.client import create_client
 from tgcloud.telegram.commands import CommandHandlers
 from tgcloud.telegram.handlers import TelegramHandlers
@@ -43,8 +44,10 @@ class TransferService(TaskService, TelegramHandlers, CommandHandlers, TaskViews)
         self.log.info("Telegram Bot 已登录：@%s", me.username)
         await self._register_bot_menu()
         self._background = [
+            asyncio.create_task(gateway.run(self), name="gateway-guard"),
             asyncio.create_task(self.listener.run(), name="optional-listener"),
             asyncio.create_task(notifications.run(self), name="optional-notifications"),
+            asyncio.create_task(notices.digest_loop(self), name="transfer-digests"),
             asyncio.create_task(self._resource_loop(), name="resource-loop"),
             asyncio.create_task(self._destination_loop(), name="destination-loop"),
             asyncio.create_task(self._scheduler_loop(), name="scheduler-loop"),

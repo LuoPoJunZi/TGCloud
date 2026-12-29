@@ -69,8 +69,6 @@ def _hooks() -> uninstall_plan.UninstallHooks:
         lan_root=LAN_ROOT,
         checked_path=checked_path,
         read_state=read_state,
-        read_compose_instances=read_compose_instances,
-        check_compose_transaction=check_compose_transaction,
         docker_snapshot=docker_snapshot,
         mountpoints=mountpoints,
         other_edition_present=other_edition_present,
@@ -86,15 +84,6 @@ def lan_identity(product: uninstall_plan.ProductProfile, item: dict[str, Any]) -
 
 def read_state() -> dict[str, Any]:
     return uninstall_plan.read_state(hooks=_hooks())
-
-
-def read_compose_instances() -> dict[str, Any]:
-    """Read independent HTTPS owners, including stopped or missing gateways."""
-    return uninstall_plan.read_compose_instances(hooks=_hooks())
-
-
-def check_compose_transaction() -> None:
-    uninstall_plan.check_compose_transaction(hooks=_hooks())
 
 
 def other_edition_present(editions: tuple[str, ...], containers: dict[str, Any]) -> bool:
@@ -295,9 +284,6 @@ def validate_environment(session: LocalSession) -> None:
 
 def manager_in_use(session: LocalSession) -> bool:
     """Conservative post-removal dependency check, including stopped/partial instances."""
-    check_compose_transaction()
-    if read_compose_instances():
-        return True
     containers, networks = docker_snapshot(session)
     for name, item in (*containers.items(), *networks.items()):
         labels = item.get("labels") or {}

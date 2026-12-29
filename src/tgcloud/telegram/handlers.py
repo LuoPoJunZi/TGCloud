@@ -168,7 +168,7 @@ class TelegramHandlers:
                 name = album_file_name(title, kind, None if pair else numbers[kind], extension)
             proxy = SimpleNamespace(sender_id=message.sender_id, chat_id=message.chat_id,
                                     is_private=True, message=message, raw_text=self._media_caption(message),
-                                    reply=message.reply)
+                                    reply=message.reply, respond=getattr(message, "respond", message.reply))
             deliveries.append(self._on_message(proxy, album_name=name, album_delivery=True, created_at=group_created_at,
                                               classification_options=group_options, batch_results=batch_collector))
         # Each ingestion writes its SQLite task before awaiting the reply. A slow

@@ -14,7 +14,14 @@ from tgcloud.domain.errors import (
 )
 from tgcloud.domain.states import FAILED_STATES, STATE_LABELS
 from tgcloud.listening import account as listener_account
-from tgcloud.monitoring.progress import dashboard_rates, sample_rate
+from tgcloud.monitoring.observations import (
+    flow_summary,
+    queue_summary,
+    recent_events,
+    schedule_summary,
+)
+from tgcloud.monitoring.progress import dashboard_rates, sample_rate, traffic_summary
+from tgcloud.monitoring.watchdog import timing_summary
 
 ORPHAN_CLEANUP_LIMIT = 100
 ORPHAN_CLEANUP_TTL_SECONDS = 5 * 60
@@ -355,6 +362,21 @@ class TaskViews:
                 return "可用内存不足，等待恢复"
             if snap.disk_free <= min_free or any(free <= min_free for _, free in (snap.filesystems or ())):
                 return "磁盘空间不足，等待释放"
+        if state == "queued" and task.get("source_id"):
+            listener = getattr(self, "listener", None)
+            seconds = int(max(0, (float(getattr(listener, "chunk_until", 0.0) or 0.0) - time.time()) + 0.999))
+            if seconds > 0 and persisted.startswith(("监听分块等待", "监听下载限速")):
+                return f"监听分块等待，剩余 {seconds} 秒"
+            if persisted.startswith("监听分块等待"):
+                persisted = ""
+            if (
+                listener
+                and getattr(listener, "inbox", None) is not None
+                and persisted.startswith("已登记，等待进入")
+            ):
+                soft, _ = listener.inbox.limits()
+                if self.db.count_states(("queued",), listener_only=True) <= soft:
+                    persisted = ""
         if persisted:
             return _map_persisted_wait_reason(persisted)
         if (
@@ -433,6 +455,12 @@ class TaskViews:
                 f"\n已经耗时：{int(time.monotonic() - progress['started'])} 秒"
             )
         if verbose:
+            timing = timing_summary(self, int(task["id"]))
+            if timing:
+                text += "\n" + timing
+            monitoring = getattr(self.db, "monitoring", None)
+            if monitoring is not None:
+                text += monitoring.recovery_summary(int(task["id"]), float(task.get("created_at") or 0))
             original = task.get("original_file_name")
             if original and original != task["file_name"]:
                 text += f"\n原文件名称：{original}"
@@ -451,6 +479,24 @@ class TaskViews:
             if hasattr(self.db, "events"):
                 history = self.db.events(int(task["id"]), limit=4)
                 if history:
+                    if task["state"] in FAILED_STATES:
+                        previous = next(
+                            (row["old_state"] for row in history
+                             if row["new_state"] == task["state"] and row["old_state"] != task["state"]),
+                            None,
+                        )
+                        phase = {
+                            "waiting_upload": "上传前检查",
+                            "uploading": "上传写入",
+                            "verifying": "远端大小校验",
+                            "finalizing": "改名或改名后复验",
+                            "cleanup_pending": "已接收文件复核或清理",
+                            "streaming": "流式传输",
+                            "reserved": "下载前检查",
+                            "downloading": "Telegram 下载",
+                        }.get(previous)
+                        if phase:
+                            text += "\n失败阶段：" + phase
                     text += "\n状态记录：" + " → ".join(
                         self._state_label(row["new_state"])
                         for row in reversed(history)
@@ -480,6 +526,9 @@ class TaskViews:
                 return f"🔴 WebDAV 权限异常 · {destination}"
             return f"🔴 存储连接异常 · {destination}"
         if self.db.is_paused():
+            monitoring = getattr(self.db, "monitoring", None)
+            if getattr(self, "gateway_guard", None) and monitoring is not None and monitoring.gateway_state().get("reason"):
+                return f"🟡 网关保护暂停 · {destination}"
             return f"🟡 调度已暂停 · {destination}"
         hard_mem = getattr(self.settings, "memory_hard_min_bytes", 0) or 0
         min_free = getattr(self.settings, "min_free_disk_bytes", 0) or 0
@@ -521,6 +570,56 @@ class TaskViews:
             f"🕐 更新于 {self._dashboard_time()}"
         )
 
+    def _listener_resources(self, *, details: bool = False) -> str:
+        listener = getattr(self, "listener", None)
+        if not getattr(listener, "inbox", None):
+            return ""
+        state = listener_account.state(self.db)
+        if not state.get("enabled"):
+            return ""
+        window = self.download_window.value
+        cap = min(listener.download_backoff.cap or window, window)
+        now = time.time()
+        cooldown = int(max(0, (float(state.get("cooldown_until", 0) or 0) - now) + 0.999))
+        wait = int(max(0, (float(getattr(listener, "chunk_until", 0.0) or 0.0) - now) + 0.999))
+        if not details:
+            if cooldown > 0:
+                return "监听账号冷却中"
+            if wait > 0 or cap < window:
+                return "Telegram 下载限速中"
+            return ""
+        rate, count, seconds = listener.download_backoff.recent()
+        soft, hard = listener.inbox.limits()
+        last_trial = getattr(listener.download_backoff, "last_trial", None)
+        trial = (
+            f"上次试探：{last_trial[0]}→{last_trial[0] + 1} 路，"
+            f"{format_rate(last_trial[1])}→{format_rate(last_trial[2])}（{last_trial[3]}）\n"
+            if last_trial
+            else ""
+        )
+        return (
+            f"监听窗口 {cap} · 调度 {soft} / 接收 {hard}\n"
+            + trial
+            + f"近 5 分钟监听等待占比 {listener.download_backoff.wait_share():.0%}（重叠只计一次）\n"
+            + (f"监听账号冷却剩余 {cooldown} 秒\n" if cooldown > 0 else "")
+            + (f"分块等待剩余 {wait} 秒\n" if wait > 0 else "")
+            + f"近 60 秒监听均速 {format_rate(rate)} · 分块等待 {count} 次，合计请求 {seconds} 秒（可重叠）\n"
+        )
+
+    def _resource_details(self) -> str:
+        try:
+            queued = self.db.count_states(("queued",)) if hasattr(self.db, "count_states") else 0
+            return (
+                f"排队 {queued} · 下载 {len(self.download_tasks)} · 上传 {len(self.upload_tasks)}\n"
+                f"{queue_summary(self)}\n"
+                f"{schedule_summary(self)}"
+                f"{traffic_summary(self)}"
+                f"{flow_summary(self)}\n"
+            )
+        except Exception:
+            self.log.exception("读取 TGCloud 资源详情失败")
+            return "暂存与队列详情暂不可用\n"
+
     def _format_vps_resources(self) -> str:
         snapshot = getattr(self, "_dashboard_resource_snapshot", self.snapshot)
         cpu = f"{snapshot.cpu_percent:.1f}%" if snapshot else "--"
@@ -541,14 +640,30 @@ class TaskViews:
         except Exception:
             local = "--"
             self.log.exception("读取 TGCloud 本地额度失败")
+        alert = ""
+        if snapshot is not None:
+            hard_mem = getattr(self.settings, "memory_hard_min_bytes", 0) or 0
+            min_free = getattr(self.settings, "min_free_disk_bytes", 0) or 0
+            if snapshot.disk_free <= min_free or any(free <= min_free for _, free in (snapshot.filesystems or ())):
+                alert = "磁盘空间不足"
+            elif snapshot.memory_available < hard_mem:
+                alert = "可用内存不足"
+            elif self.db.is_paused():
+                alert = "调度已暂停"
+            elif hasattr(self, "destination_healthy") and getattr(self, "destination_healthy", None) is False:
+                alert = "WebDAV 暂未就绪"
+            elif getattr(self, "_resource_pause_reason", "") and not str(self._resource_pause_reason).startswith("等待下载并发窗口"):
+                alert = str(self._resource_pause_reason)
+            else:
+                alert = self._listener_resources()
+        warning = f"⚠️ {alert}\n" if alert else ""
         return (
             "🖥 **VPS 资源**\n\n"
             f"CPU　{cpu}\n"
             f"内存　{memory}\n"
             f"磁盘　{disk}\n"
             f"本地　{local}\n"
-            + (f"保护状态　{self._resource_pause_reason}\n" if getattr(self, "_resource_pause_reason", "") else "")
-            + "\n"
+            f"{warning}\n"
             f"🕐 更新于 {self._dashboard_time()}"
         )
 
@@ -566,6 +681,11 @@ class TaskViews:
             + (f"下次探测：约 {remaining} 秒后；刷新不会绕过冷却\n" if remaining else "下次探测：可执行；等待后台检查或主动刷新\n")
             + ("冷却结束不代表服务端已经解除限流。\n" if kind == "rate_limited" else "")
         )
+        auth = recent_events(self).get("destination_authentication")
+        if auth:
+            minutes = max(0, int((time.time() - auth["last_at"]) / 60))
+            status = "当前目录探测通过" if self._destination_ready() else "当前未就绪，请核对最新探测"
+            probe_details += f"上次 WebDAV 认证异常：{minutes} 分钟前 · {status}\n"
         return (
             "运行诊断\n\n"
             f"资源采样：{'正常' if self._sample_fresh() else '过期或未就绪，停止放行'}\n"
@@ -573,9 +693,11 @@ class TaskViews:
             f"目的目录：{'可以访问（只读检查）' if self._destination_ready() else '未就绪或检查已过期'}\n"
             f"检查说明：{self.destination_error or '目录探测通过，不代表可写'}\n"
             f"{probe_details}"
+            f"{self._resource_details()}"
             f"并发窗口：下载 {self.download_window.value}，上传 {self.upload_window.value}\n"
+            f"{self._listener_resources(details=True)}"
             f"队列状态：{'用户暂停' if self.db.is_paused() else '调度启用'}\n"
             f"资源保护：{getattr(self, '_resource_pause_reason', '') or '无额外阻塞'}\n"
-            "写入验收：请主动执行 manage.sh verify\n"
+            "写入验收：请在宿主机执行 tgcloud（选 WebDAV 验收）\n"
             "敏感信息：不会在诊断结果中显示"
         )

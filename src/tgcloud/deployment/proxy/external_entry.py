@@ -39,6 +39,7 @@ from .state import (
     DomainRoute,
     ProxyReport,
     certificate_domains,
+    dns_matches_environment,
     nat_public_ipv4_candidate,
     normalize_state,
     routes_from_state,
@@ -452,7 +453,9 @@ class ExternalEntry(_ExternalCertificateBackupMixin):
             self.transaction(target, domain=domain, email=email)
         return self.status(self.manager.read_state())
 
-    def status(self, state: dict[str, Any], *, inspect_only: bool = False) -> ProxyReport:
+    def status(
+        self, state: dict[str, Any], *, inspect_only: bool = False, interactive: bool = False
+    ) -> ProxyReport:
         route = state["domains"].get(self.product.key)
         if not route:
             return ProxyReport("", "not_configured", "当前实例尚未配置域名访问。", ())
@@ -460,11 +463,24 @@ class ExternalEntry(_ExternalCertificateBackupMixin):
         try:
             self.preflight()
             environment = self.manager.probe(domain)
-            # NAT confirmation is ephemeral. Read-only checks can still verify
-            # local TLS, but must never authorize setup or report public success.
-            pending_nat = (inspect_only and environment.core == environment.docker == "OK"
-                           and environment.ports_safe and not environment.confirmed_public_ipv4
-                           and nat_public_ipv4_candidate(environment))
+        except (ValueError, OSError, RuntimeError) as exc:
+            return ProxyReport(domain, "running_error", str(exc), (("外部 Docker Nginx 入口", "失败"),))
+        host = self.manager.values["vps_host"]
+        nat_candidate = (
+            environment.core == environment.docker == "OK"
+            and environment.ports_safe
+            and not dns_matches_environment(environment, host)
+            and not environment.confirmed_public_ipv4
+            and nat_public_ipv4_candidate(environment)
+        )
+        if nat_candidate and interactive:
+            # Prompt only on explicit interactive checks, never during a locked write or renewal.
+            # Let the installer's cancellation propagate without reporting a broken site.
+            environment = self.manager.confirm_nat(domain, environment)
+            if not environment.confirmed_public_ipv4:
+                return ProxyReport(domain, "nat_unconfirmed", "公网 IP 待确认，请在交互式升级或检查 HTTPS 时核对。", ())
+        pending_nat = bool(inspect_only and nat_candidate)
+        try:
             if not pending_nat:
                 self.manager._validate_environment(environment)
             self.verify(state)
@@ -481,7 +497,7 @@ class ExternalEntry(_ExternalCertificateBackupMixin):
                 warnings += ("证书 " + name + " 最近续期失败或超过 26 小时没有检查；当前 TLS 通过不代表调度正常。",)
         message = "外部 Docker Nginx 单层入口的本机 TLS、后端、跳转、证书加载与访问限制检查通过。"
         if pending_nat:
-            message += f"公网 NAT 映射待核对，请确认 {pending_nat} 指向本机。"
+            message += f"公网 NAT 映射待核对，请确认 {nat_candidate} 指向本机。"
         else:
             message += "公网仍需独立验收。"
         return ProxyReport(domain, "nat_unconfirmed" if pending_nat else "healthy", message,

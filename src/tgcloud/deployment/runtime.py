@@ -127,10 +127,12 @@ def file_names(source: Path) -> tuple[str, ...]:
         names.append("src/tgcloud/domain/readiness_schema.py")
     for directory in ("cli", "deployment", "addons"):
         names.extend(p.relative_to(source).as_posix() for p in (source / "src/tgcloud" / directory).rglob("*.py"))
+    if (source / "packaging/external-webdav.json").is_file():
+        names.append("packaging/external-webdav.json")
+    # Preserve verification of historical installed manager bundles containing Compose.
     if (source / "src/tgcloud/compose/management.py").is_file():
         names.extend(p.relative_to(source).as_posix() for p in (source / "src/tgcloud/compose").rglob("*.py"))
-        names.extend(("packaging/compose/docker-compose.clouddrive2.yml", "packaging/compose-https.sh",
-                      "packaging/external-webdav.json"))
+        names.extend(("packaging/compose/docker-compose.clouddrive2.yml", "packaging/compose-https.sh"))
     selected = tuple(sorted(set(names)))
     if "src/tgcloud/cli/management.py" not in selected:
         raise ValueError("此代码来源尚不支持 tgcloud 管理菜单")

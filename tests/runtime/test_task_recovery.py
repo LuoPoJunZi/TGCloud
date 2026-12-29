@@ -267,7 +267,14 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_auth_permission_and_rate_limit_stop_and_survive_restart(self):
         for code, kind in ((401, "authentication"), (403, "permission"), (429, "rate_limited")):
-            task = self.task(state="waiting_upload", local_path=str(self.local()))
+            task = self.task(
+                state="waiting_upload",
+                local_path=str(self.local()),
+                next_retry_at=0,
+                failure_kind=None,
+                retained_upload_attempts=None,
+                upload_retries=0,
+            )
             self.service.rclone.upload = AsyncMock(side_effect=RcloneError(f"HTTP {code}: secret-value"))
             await self.service._upload_one(task["id"])
             self.assertEqual(self.service.rclone.upload.await_count, 1)

@@ -59,6 +59,10 @@ class ListenerReadError(RuntimeError):
     failure_kind = "source_access"
 
 
+class SourceAccessDenied(ListenerReadError):
+    """Membership check failed for the source, not just one message."""
+
+
 class ListenerRateLimited(ListenerReadError):
     """A bounded wait ended; preserve the cooldown without blaming permissions."""
 
@@ -112,7 +116,7 @@ async def verified_chat(client: Any, reference: Any) -> Any:
         or getattr(entity, "left", True)
         or getattr(entity, "deactivated", False)
     ):
-        raise ListenerReadError("来源不是已加入且可访问的频道或群组")
+        raise SourceAccessDenied("来源不是已加入且可访问的频道或群组")
     from telethon.tl.custom.participantpermissions import ParticipantPermissions
 
     permissions = await client.get_permissions(entity, "me")
@@ -126,7 +130,7 @@ async def verified_chat(client: Any, reference: Any) -> Any:
             getattr(member, "left", None) is not False
             or getattr(rights, "view_messages", None) is not False
         ):
-            raise ListenerReadError("账号已退出或不能读取此来源")
+            raise SourceAccessDenied("账号已退出或不能读取此来源")
     elif not (permissions.has_default_permissions or permissions.is_admin):
         raise ListenerReadError("无法确认来源成员权限")
     return entity
@@ -190,6 +194,12 @@ class CheckedSource:
                 message = await client.get_messages(entity, ids=ids)
                 if self._identity()[0] is not client:
                     raise ListenerReadError("监听连接已变化；请重新核验附件")
+        except SourceAccessDenied:
+            if self._identity()[0] is client:
+                defer = getattr(self.listener.plans, "defer_inaccessible", None)
+                if callable(defer):
+                    defer(self.listener.admin, source)
+            raise
         except ListenerReadError:
             raise
         except Exception as exc:
@@ -216,16 +226,9 @@ class CheckedSource:
             if not current or current.get("cancel_requested"):
                 raise ListenerReadError("任务已取消；停止监听下载")
 
-        def waiting(seconds):
+        def waiting(seconds: int) -> None:
             note_wait(self.listener.owner, self.task["id"], seconds)
-            self.listener.download_limited()
-            current = account.state(self.listener.db)
-            account.write_state(
-                self.listener.db,
-                expected=current,
-                status="Telegram 下载限速冷却",
-                cooldown_until=max(current.get("cooldown_until", 0), time.time() + seconds),
-            )
+            self.listener.download_limited(seconds)
             should_log = self.listener.record_wait(self.task, seconds)
             if should_log:
                 self.listener.owner.log.info(
@@ -234,6 +237,18 @@ class CheckedSource:
                     seconds,
                 )
 
+        callback = options.get("progress_callback")
+        received = 0
+
+        def measured(count: int, total: int) -> Any:
+            nonlocal received
+            if count > received:
+                self.listener.download_backoff.progress(count - received)
+                received = count
+            return callback(count, total)
+
+        if callback:
+            options["progress_callback"] = measured
         try:
             validate()
             with download_scope(validate, waiting):
@@ -253,7 +268,7 @@ class CheckedSource:
         if self._identity()[0] is not client:
             raise ListenerReadError("监听连接已变化；忽略旧请求错误，请重新核验任务")
         if isinstance(exc, FLOOD_WAITS):
-            self.listener.download_limited()
+            self.listener.download_limited(cooldown_seconds=max(5, exc.seconds))
             await self.listener.source_failure(source, exc)
             raise ListenerRateLimited(
                 f"Telegram 限流，需等待至少 {max(5, exc.seconds)} 秒；已记录账号冷却",
@@ -266,6 +281,10 @@ class CheckedSource:
             "ChatForwardsRestrictedError",
             "MediaEmptyError",
         }:
+            if type(exc).__name__ in {"ChannelPrivateError", "UserNotParticipantError"}:
+                defer = getattr(self.listener.plans, "defer_inaccessible", None)
+                if callable(defer):
+                    defer(self.listener.admin, source)
             await self.listener.source_failure(source, exc)
             raise ListenerReadError(source_error(exc)) from None
         from telethon.errors import ServerError, TimedOutError

@@ -13,7 +13,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from tests.fixtures import ROOT
-from tgcloud.compose.packaging import render
 from tgcloud.deployment.proxy.rendering import render_compose
 from tgcloud.persistence.private import private_file
 from tgcloud.persistence.sqlite import TaskDB
@@ -284,13 +283,7 @@ class LogRotationTests(unittest.TestCase):
             managed = (
                 ROOT / "packaging/compose" / ("docker-compose." + edition + ".yml")
             ).read_text()
-            from tests.fixtures.local_project import source
-            from tgcloud.compose.packaging import image_name
-            digest = source().digest
-            direct = render(ROOT, edition, image_name(digest), source_digest=digest)
             self.assertEqual(managed.count(expected), 2)
-            self.assertEqual(direct.count(expected), 3)
-            self.assertEqual(direct.count("driver: json-file"), 3)
         proxy = render_compose(("synthetic.example",))
         self.assertEqual(proxy.count(expected), 2)
         self.assertNotIn("daemon.json", proxy)

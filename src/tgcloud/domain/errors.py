@@ -48,12 +48,21 @@ def failure_kind(error: BaseException | str) -> str:
     text = str(error)
     if isinstance(error, RemoteReviewRequired) or text.startswith(("REMOTE_REVIEW:", "MOVE_UNCERTAIN:")):
         return "remote_conflict"
+    # Explicit response codes outrank incidental numbers in paths or tracebacks.
+    response = re.search(
+        r"\b(?:http(?:/\d+(?:\.\d+)?)?(?:\s+status)?|status)(?:\s+code)?"
+        r"(?:\s*[:=]\s*|\s+)(401|403|409|412|429|5\d\d)(?![\w./-])",
+        text, re.IGNORECASE,
+    )
+    if response:
+        return {"401": "authentication", "403": "permission", "429": "rate_limited",
+                "409": "remote_conflict", "412": "remote_conflict"}.get(response[1], "server")
     for pattern, kind in (
-        (r"\b401\b|unauthorized", "authentication"),
-        (r"\b403\b|forbidden", "permission"),
-        (r"\b429\b|too many requests", "rate_limited"),
-        (r"\b5\d\d\b", "server"),
-        (r"\b409\b|\b412\b|immutable|already exists", "remote_conflict"),
+        (r"(?<![.\-:/\w#])401(?![\-/\w]|(?:\s*(?:秒|分钟|小时|字节|MB|GB|[!=<>])))|unauthorized", "authentication"),
+        (r"(?<![.\-:/\w#])403(?![\-/\w]|(?:\s*(?:秒|分钟|小时|字节|MB|GB|[!=<>])))|forbidden", "permission"),
+        (r"(?<![.\-:/\w#])429(?![\-/\w]|(?:\s*(?:秒|分钟|小时|字节|MB|GB|[!=<>])))|too many requests", "rate_limited"),
+        (r"(?<![.\-:/\w#])5\d\d(?![\-/\w]|(?:\s*(?:秒|分钟|小时|字节|MB|GB|[!=<>])))", "server"),
+        (r"(?<![.\-:/\w#])(?:409|412)(?![\-/\w]|(?:\s*(?:秒|分钟|小时|字节|MB|GB|[!=<>])))|immutable|already exists", "remote_conflict"),
     ):
         if re.search(pattern, text, re.IGNORECASE):
             return kind

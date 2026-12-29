@@ -173,6 +173,7 @@ class ListenerRecoveryTests(ListenerTestSupport, unittest.IsolatedAsyncioTestCas
             await verified_chat(c, "@fixture")
 
     async def test_manual_priority_and_backpressure(self):
+        self.listener.inbox.configure("small")
         s = self.source
         cfg = s["config"] | {"confirmation": False}
         self.repo.change_source(self.admin, s["id"], s["revision"], config=cfg)
@@ -187,7 +188,7 @@ class ListenerRecoveryTests(ListenerTestSupport, unittest.IsolatedAsyncioTestCas
         batch = next(self.owner._queued_batches(("queued",)))
         self.assertEqual(batch[0]["read_identity"], "bot")
         with (
-            patch.object(self.db, "count_states", return_value=100),
+            patch.object(self.db, "count_states", return_value=500),
             self.assertRaises(ValueError),
         ):
             await self.listener.receive(s, message(3))
@@ -200,6 +201,7 @@ class ListenerRecoveryTests(ListenerTestSupport, unittest.IsolatedAsyncioTestCas
     async def test_queue_limit_counts_active_states_and_ignores_history(self):
         from tgcloud.listening.service import ReceiveLimited
 
+        self.listener.inbox.configure("small")
         c = self.db._conn
         c.executemany(
             "INSERT INTO tasks(chat_id,message_id,sender_id,file_name,file_size,state,created_at,updated_at) "
@@ -207,7 +209,7 @@ class ListenerRecoveryTests(ListenerTestSupport, unittest.IsolatedAsyncioTestCas
             ((i, self.admin) for i in range(2000)),
         )
         active = []
-        for i in range(100):
+        for i in range(500):
             task, _ = self.db.create_task(chat_id=778, message_id=i, sender_id=self.admin,
                                          file_name="synthetic.bin", file_size=1)
             self.db.update(task["id"], state=("queued", "reserved", "downloading", "streaming")[i % 4])

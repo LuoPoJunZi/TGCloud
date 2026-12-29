@@ -255,8 +255,9 @@ async def settings(owner: Any, event: Any, *, notice: str = "") -> None:
     navigation = []
     if actor == owner.settings.allowed_user_id:
         navigation.append(token_button(owner, actor, "目录别名管理", ("aliases",)))
-    navigation.append(Button.inline("返回系统状态", data=b"menu:home"))
+    navigation.append(token_button(owner, actor, "通知设置", ("notice",)))
     rows.append(navigation)
+    rows.append([Button.inline("返回系统状态", data=b"menu:home")])
     body = (
         "转存设置\n确认模式："
         + ("开启" if prefs["confirmation"] else "关闭（默认自动转存）")
@@ -300,7 +301,7 @@ async def listening(
             token_button(owner, actor, "待确认列表", ("pending", 0, (0,), ("listen", current_page))),
         ])
         rows.append([
-            token_button(owner, actor, "停用监听", ("account", False, current_page)),
+            token_button(owner, actor, "停用监听", ("account-disable-offer", current_page)),
             token_button(owner, actor, "刷新状态", ("listen", current_page)),
         ])
     elif logged_in:
@@ -314,6 +315,8 @@ async def listening(
             token_button(owner, actor, "启用监听", ("account", True, current_page)),
             token_button(owner, actor, "刷新状态", ("listen", current_page)),
         ])
+    if logged_in:
+        rows.append([token_button(owner, actor, "监听队列", ("listen-tool", "queue", current_page))])
 
     for source in visible:
         icon = _source_status_icon(source)

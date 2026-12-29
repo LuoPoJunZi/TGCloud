@@ -202,7 +202,8 @@ class OptimizationTests(OptimizationTestSupport, unittest.IsolatedAsyncioTestCas
         self.service._dashboard_resource_snapshot = replace(self.service.snapshot, filesystems=(("数据库", 1),))
         self.service._resource_pause_reason = "文件系统剩余空间触及安全线，暂停新任务"
         text = self.service._format_vps_resources()
-        self.assertIn("保护状态　" + self.service._resource_pause_reason, text)
+        self.assertIn("⚠️ 磁盘空间不足", text)
+        self.assertIn(self.service._resource_pause_reason, self.service._format_doctor())
         self.assertNotIn("文件系统（", text)
         self.assertNotIn("数据库", text)
         self.assertIn("磁盘　60.00 GB 可用", text)

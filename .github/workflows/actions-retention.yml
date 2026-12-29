@@ -3,7 +3,6 @@ name: actions-retention
 on:
   workflow_run:
     workflows:
-      - Compose deployment bundles
       - docs-quality
       - release
       - repository-quality

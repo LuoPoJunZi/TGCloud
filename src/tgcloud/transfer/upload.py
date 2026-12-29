@@ -320,6 +320,11 @@ async def _validate_local_upload_file(
     return True
 
 
+def _local_identity(path: Path) -> tuple[int, int, int, int]:
+    info = path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
 async def _run_upload_attempt(
     self: Any,
     task_id: int,
@@ -331,7 +336,10 @@ async def _run_upload_attempt(
     deferred: bool,
     deferred_attempts: Any,
     start_delayed_copy: Any,
+    local_identity: tuple[int, int, int, int] | None = None,
 ) -> None:
+    if local_identity is not None and _local_identity(local_path) != local_identity:
+        raise RemoteReviewRequired("本地副本发生变化")
     complete, staging = await self._resume_remote(task_id, task, local_path, safe_name)
     if complete:
         return
@@ -346,8 +354,11 @@ async def _run_upload_attempt(
             failed_copy=True,
         )
         return
+    if local_identity is not None and _local_identity(local_path) != local_identity:
+        raise RemoteReviewRequired("本地副本发生变化")
     remote_write = await self._begin_remote_write(
         task_id, task, safe_name, "uploading", staging or remote_temp,
+        next_retry_at=0, failure_kind=None, error=None, wait_reason=None,
     )
     self._record_progress(task_id, "upload", 0, reset=True)
 
@@ -387,6 +398,8 @@ def _handle_upload_cancelled(self: Any, task_id: int, *, deferred: bool) -> None
 
 
 async def _execute_upload(self: Any, task_id: int, task: dict[str, Any]) -> None:
+    if task.get("state") == "waiting_upload" and float(task.get("next_retry_at") or 0) > time.time():
+        return
     if not await _check_upload_scope(self, task_id, task):
         return
     local_path = Path(task["local_path"]) if task.get("local_path") else None
@@ -404,6 +417,17 @@ async def _execute_upload(self: Any, task_id: int, task: dict[str, Any]) -> None
             return
     if local_path is None or not await _validate_local_upload_file(self, task_id, task, local_path):
         return
+    local_identity = _local_identity(local_path)
+    matches_fn = getattr(self.db, "deferred_upload_matches", None)
+    if (
+        task.get("state") == "waiting_upload"
+        and float(task.get("next_retry_at") or 0) > 0
+        and task.get("failure_kind") in {"server", "network"}
+        and callable(matches_fn)
+        and not matches_fn(task_id, local_identity)
+    ):
+        await self._hold_transfer_failure(task_id, RemoteReviewRequired("网关等待期间本地文件已变化"))
+        return
     safe_name = safe_file_name(task["file_name"], f"task-{task_id}.bin")
     remote_temp = self.db.staging_name(task_id, safe_name)
     started = [False]
@@ -415,7 +439,12 @@ async def _execute_upload(self: Any, task_id: int, task: dict[str, Any]) -> None
     try:
         attempts = range(1) if deferred else range(int(task["upload_retries"]), self.settings.max_retries)
         for attempt in attempts:
-            self.db.update(task_id, upload_retries=attempt, error=None, wait_reason=None)
+            if not (
+                float(task.get("next_retry_at") or 0) > 0
+                and task.get("state") == "waiting_upload"
+                and attempt == int(task["upload_retries"])
+            ):
+                self.db.update(task_id, upload_retries=attempt, error=None, wait_reason=None)
             try:
                 await _run_upload_attempt(
                     self,
@@ -427,6 +456,7 @@ async def _execute_upload(self: Any, task_id: int, task: dict[str, Any]) -> None
                     deferred=deferred,
                     deferred_attempts=deferred_attempts,
                     start_delayed_copy=start_delayed_copy,
+                    local_identity=local_identity,
                 )
                 return
             except asyncio.CancelledError:
@@ -453,12 +483,40 @@ async def _execute_upload(self: Any, task_id: int, task: dict[str, Any]) -> None
                 if await self._hold_transfer_failure(task_id, exc):
                     return
                 self.recent_upload_errors.append(time.time())
+                current = self.db.get(task_id) or task
+                kind = failure_kind(exc)
+                if (
+                    not deferred
+                    and current.get("state") == "waiting_upload"
+                    and not any(current.get(k) for k in ("remote_path", "remote_temp_path", "remote_final_path"))
+                    and kind in {"network", "server"}
+                    and isinstance(exc, (RuntimeError, OSError))
+                    and not isinstance(exc, PermissionError)
+                    and attempt + 1 < self.settings.max_retries
+                ):
+                    # Only the read-only preflight failed. No remote write has been reserved.
+                    delay = min(900, 60 * 3 ** min(attempt, 3))
+                    self.db.transition(
+                        task_id,
+                        "waiting_upload",
+                        upload_retries=attempt + 1,
+                        deferred_identity=local_identity,
+                        next_retry_at=time.time() + delay,
+                        failure_kind=kind,
+                        error=safe_failure(exc),
+                        wait_reason="上传前检查失败，等待网关恢复",
+                    )
+                    self.log.warning(
+                        "任务 #%s 上传前检查失败，%s 秒后待网关就绪再试：%s",
+                        task_id, delay, safe_failure(exc),
+                    )
+                    return
                 self.log.warning("任务 #%s 上传第 %s 次失败：%s", task_id, attempt + 1, safe_failure(exc))
-                self.db.update(task_id, upload_retries=attempt + 1, error=safe_failure(exc), failure_kind=failure_kind(exc))
+                self.db.update(task_id, upload_retries=attempt + 1, error=safe_failure(exc), failure_kind=kind)
                 if not deferred and attempt + 1 < self.settings.max_retries:
                     await asyncio.sleep(min(120, 3 ** (attempt + 1)))
-        error = "上传重试次数已经用完；本地完整文件已保留"
         current = self.db.get(task_id) or task
+        error = str(current.get("error") or "上传重试次数已经用完；本地完整文件已保留")
         if _defer_retained_upload(self, task_id, error, current.get("failure_kind"), failed_copy=started[0]):
             return
         self.db.transition(task_id, "upload_failed_retained", error=error, next_retry_at=0)

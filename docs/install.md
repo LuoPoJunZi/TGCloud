@@ -87,9 +87,9 @@ Bot 容器内默认地址为 `http://tgcloud-clouddrive2:19798/dav`。目标路�
 
 向自己的 Bot 发送一个小文件，查看任务状态，再在云盘官方客户端确认。通过后再增加任务量或启用监听。完整步骤见 [Bot 指南](bot-guide.md)。
 
-## 管理与其他部署方式
+## 日常管理
 
-日常维护使用 `sudo tgcloud`。配置变化通过菜单应用，避免直接修改运行中的数据库或 Session。独立容器部署见 [Compose 指南](compose-guide.md)，证书与反向代理见[网络指南](network-guide.md)。
+日常维护使用 `sudo tgcloud`。配置变化通过菜单应用，避免直接修改运行中的数据库或 Session。证书与反向代理见[网络指南](network-guide.md)。
 
 ## 首次安装资源推荐
 

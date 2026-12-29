@@ -128,20 +128,12 @@ func describeInstalledPair(requested, architecture string, docker DockerRunner) 
 		containers[item.Container.Name] = item
 	}
 	bot, gateway := containers["/"+botName], containers["/"+gatewayName]
-	if bot.Container.Mode == "compose" || gateway.Container.Mode == "compose" {
-		return InstallInstance{}, errors.New("检测到独立 Docker Compose 部署，请在其部署目录维护")
-	}
 	directory := bot.Container.Directory
 	if err := checkPlanningDirectory(directory); err != nil {
 		return InstallInstance{}, err
 	}
 	if requested != "" && directory != requested {
 		return InstallInstance{}, errors.New("指定目录与容器实际目录不一致")
-	}
-	for _, marker := range []string{"compose-bundle.json", "tgcloud-compose.json"} {
-		if _, err := os.Lstat(filepath.Join(directory, marker)); !errors.Is(err, os.ErrNotExist) {
-			return InstallInstance{}, errors.New("无法确认实例目录的一键安装归属，请核对独立 Compose 标记")
-		}
 	}
 	if bot.Container.Project == "" || bot.Container.Project != gateway.Container.Project || directory != gateway.Container.Directory ||
 		bot.Container.Service != botName || gateway.Container.Service != gatewayService ||

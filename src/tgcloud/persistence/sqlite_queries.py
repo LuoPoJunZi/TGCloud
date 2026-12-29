@@ -45,6 +45,7 @@ class _TaskQueryMixin:
         ready_only: bool = False,
         after_id: int = 0,
         sender_id: int | None = None,
+        listener_only: bool | None = None,
     ) -> list[dict[str, Any]]:
         state_values = tuple(states)
         if not state_values:
@@ -53,6 +54,8 @@ class _TaskQueryMixin:
         # placeholders are generated only from the tuple length; values stay bound.
         query = f"SELECT * FROM tasks WHERE state IN ({placeholders})"  # nosec B608
         params: list[Any] = list(state_values)
+        if listener_only is not None:
+            query += " AND read_identity!='bot'" if listener_only else " AND read_identity='bot'"
         if sender_id is not None:
             query += " AND sender_id = ?"
             params.append(sender_id)
@@ -128,17 +131,37 @@ class _TaskQueryMixin:
             return {row["state"]: row["count"]
                     for row in self._conn.execute(query, params).fetchall()}
 
-    def count_states(self, states: Iterable[str]) -> int:
+    def count_states(
+        self,
+        states: Iterable[str],
+        *,
+        listener_only: bool | None = None,
+    ) -> int:
         """Count only relevant states using the existing state index, without caching."""
         values = tuple(states)
         if not values:
             return 0
         placeholders = ",".join("?" for _ in values)
+        # placeholders are generated only from the tuple length; values stay bound.
+        query = f"SELECT COUNT(*) FROM tasks WHERE state IN ({placeholders})"  # nosec B608
+        if listener_only is True:
+            query += " AND read_identity!='bot'"
+        elif listener_only is False:
+            query += " AND read_identity='bot'"
         with self._lock:
-            return int(self._conn.execute(
-                f"SELECT COUNT(*) FROM tasks WHERE state IN ({placeholders})",  # nosec B608
-                values,
-            ).fetchone()[0])
+            return int(self._conn.execute(query, values).fetchone()[0])
+
+    def next_listener_head(self, previous: int) -> dict[str, Any] | None:
+        """Read just the oldest ready task of the next source, even beyond the first page."""
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT * FROM tasks WHERE id=(
+                    SELECT MIN(id) FROM tasks WHERE state='queued' AND read_identity!='bot'
+                    AND cancel_requested=0 AND next_retry_at<=? AND source_id IS NOT NULL
+                    GROUP BY source_id ORDER BY source_id<=?, source_id LIMIT 1)""",
+                (time.time(), previous),
+            ).fetchone()
+            return dict(row) if row else None
 
     def weekly_failed_count(self, *, now: float | None = None, sender_id: int | None = None) -> int:
         """Current failed tasks that failed this local calendar week, counted once.

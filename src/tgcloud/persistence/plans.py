@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from tgcloud.domain.source_directories import (
     folder_name,
     media_directory,
 )
+from tgcloud.persistence.inbox import QUEUE_STATES, ListenerInbox
 
 TTL = 7 * 86400
 MAINTENANCE_BATCH = 500
@@ -164,6 +165,186 @@ class Plans:
                     "SELECT * FROM listener_sources WHERE deleted=0 ORDER BY id LIMIT 32"
                 )
             ]
+
+    def source_ids(self, actor: int) -> list[int]:
+        self.authorize(actor, admin=True)
+        with self.db._lock:
+            return [
+                int(row[0])
+                for row in self.c.execute(
+                    "SELECT id FROM listener_sources WHERE deleted=0 ORDER BY id LIMIT 32"
+                )
+            ]
+
+    def oldest_blocked(self, actor: int, status: str, now: float) -> int | None:
+        self.authorize(actor, admin=True)
+        with self.db._lock:
+            row = self.c.execute(
+                "SELECT id FROM listener_sources WHERE deleted=0 AND enabled=1 AND status=? AND next_retry<=? "
+                "ORDER BY polled_at,id LIMIT 1",
+                (status, now),
+            ).fetchone()
+            return int(row[0]) if row else None
+
+    def defer_inaccessible(self, actor: int, source: dict[str, Any]) -> None:
+        """Let other sources run, then retry access on the next queued task."""
+        with self.transaction(actor, admin=True):
+            now = time.time()
+            self.c.execute(
+                """UPDATE tasks SET next_retry_at=?,wait_reason='来源访问受限，稍后重新核验'
+                   WHERE state='queued' AND sender_id=? AND source_id=? AND read_identity=?
+                   AND cancel_requested=0 AND next_retry_at<=?
+                   AND EXISTS (SELECT 1 FROM listener_sources WHERE id=? AND revision=?)""",
+                (
+                    now + 1800,
+                    actor,
+                    source["id"],
+                    f"listener:{source['account']}",
+                    now,
+                    source["id"],
+                    source["revision"],
+                ),
+            )
+
+    def deleted_backlog(self, actor: int) -> list[dict[str, Any]]:
+        self.authorize(actor, admin=True)
+        with self.db._lock:
+            return [
+                dict(row)
+                for row in self.c.execute(
+                    """SELECT s.id,s.title,s.revision,count(*) AS total
+                       FROM listener_sources s JOIN tasks t ON t.source_id=s.id
+                       WHERE s.deleted=1 AND t.sender_id=? AND t.state='queued'
+                       AND t.read_identity='listener:'||s.account AND t.cancel_requested=0
+                       GROUP BY s.id ORDER BY s.id""",
+                    (actor,),
+                ).fetchall()
+            ]
+
+    def pending_downloads(self, actor: int, sid: int) -> tuple[int, ...]:
+        """Snapshot only untouched listener jobs. No filesystem cleanup is needed."""
+        self.authorize(actor, admin=True)
+        with self.db._lock:
+            return tuple(
+                int(row[0])
+                for row in self.c.execute(
+                    """SELECT t.id FROM tasks t JOIN listener_sources s ON t.source_id=s.id
+                       WHERE s.id=? AND t.sender_id=? AND t.read_identity='listener:'||s.account
+                       AND t.state='queued' AND t.cancel_requested=0 AND t.downloaded_bytes=0
+                       AND t.uploaded_bytes=0 AND NOT coalesce(length(t.local_path),0)
+                       AND NOT coalesce(length(t.remote_path),0) AND NOT coalesce(length(t.remote_temp_path),0)
+                       AND NOT coalesce(length(t.remote_final_path),0)
+                       AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.new_state!='queued')
+                       ORDER BY t.id""",
+                    (sid, actor),
+                ).fetchall()
+            )
+
+    def cancel_backlog(
+        self, actor: int, sid: int, revision: int, preview: Iterable[int], *, delete: bool = False
+    ) -> int:
+        with self.transaction(actor, admin=True):
+            source = self.source(actor, sid)
+            if source["revision"] != revision or bool(source["deleted"]) == delete:
+                raise PlanningError("来源已变化，请刷新。")
+            if delete:
+                self.change_source(actor, sid, revision, delete=True)
+            eligible = set(self.pending_downloads(actor, sid)).intersection(int(i) for i in preview)
+            now = time.time()
+            self.c.executemany(
+                """UPDATE tasks SET state='cancelled',updated_at=?,next_retry_at=0,wait_reason=NULL
+                   WHERE id=? AND state='queued'""",
+                ((now, tid) for tid in sorted(eligible)),
+            )
+            return len(eligible)
+
+    def notice_options(self, actor: int) -> dict[str, Any]:
+        with self.db._lock:
+            self.authorize(actor)
+            row = self.c.execute(
+                "SELECT value FROM service_meta WHERE key=?",
+                (f"notice:{actor}",),
+            ).fetchone()
+            return json.loads(row[0]) if row else {
+                "manual": True,
+                "listener": False,
+                "hours": 0,
+                "since": 0,
+                "cursor": 0,
+            }
+
+    def _save_notices(self, actor: int, options: dict[str, Any]) -> None:
+        self.c.execute(
+            "INSERT OR REPLACE INTO service_meta(key,value) VALUES(?,?)",
+            (f"notice:{actor}", json.dumps(options)),
+        )
+
+    def set_notice(self, actor: int, key: str, value: Any = None) -> None:
+        with self.transaction(actor):
+            if key == "listener" and actor != self.admin:
+                raise PermissionError("监听通知仅限管理员")
+            if key == "reset":
+                self.c.execute("DELETE FROM service_meta WHERE key=?", (f"notice:{actor}",))
+                return
+            options = self.notice_options(actor)
+            if key in {"manual", "listener"} and type(value) is bool:
+                options[key] = value
+            elif key == "hours" and type(value) is int and value in (0, 1, 6, 24):
+                if value == options[key]:
+                    return
+                options.update(hours=value, since=time.time(), cursor=self._event_cursor())
+            else:
+                raise ValueError("通知选项无效")
+            self._save_notices(actor, options)
+
+    def _event_cursor(self) -> int:
+        return int(self.c.execute("SELECT COALESCE(MAX(id),0) FROM task_events").fetchone()[0])
+
+    def notice_users(self) -> list[int]:
+        with self.db._lock:
+            users_list: list[int] = []
+            for row in self.c.execute(
+                "SELECT key FROM service_meta WHERE key GLOB 'notice:*'"
+            ).fetchall():
+                suffix = str(row[0]).split(":", 1)[1]
+                if suffix.isdigit():
+                    users_list.append(int(suffix))
+            return users_list
+
+    def digest(
+        self, actor: int, now: float
+    ) -> tuple[dict[str, Any], int, tuple[int, int, int, int]] | None:
+        """Count terminal tasks once, ignoring retries and subsequent user confirmations."""
+        with self.db._lock:
+            options = self.notice_options(actor)
+            if not options["hours"] or now < options["since"] + options["hours"] * 3600:
+                return None
+            end = self._event_cursor()
+            totals = self.c.execute(
+                """
+                SELECT COUNT(*) FILTER (WHERE state='completed' AND identity='bot'),
+                       COUNT(*) FILTER (WHERE state='completed' AND identity!='bot'),
+                       COUNT(*) FILTER (WHERE state!='completed'),
+                       COALESCE(SUM(size) FILTER (WHERE state='completed'),0)
+                FROM (
+                    SELECT DISTINCT t.id,e.new_state AS state,t.read_identity AS identity,t.file_size AS size
+                    FROM task_events e JOIN tasks t ON t.id=e.task_id
+                    WHERE e.id>? AND e.id<=? AND t.sender_id=?
+                      AND e.new_state IN ('completed','download_failed','verification_failed_retained','upload_failed_retained','upload_failed_released')
+                      AND (t.state=e.new_state OR (e.new_state='completed' AND t.state='confirmed'))
+                )""",
+                (options["cursor"], end, actor),
+            ).fetchone()
+            return options, end, (int(totals[0]), int(totals[1]), int(totals[2]), int(totals[3]))
+
+    def finish_digest(
+        self, actor: int, previous: dict[str, Any], end: int, now: float
+    ) -> None:
+        with self.transaction(actor):
+            options = self.notice_options(actor)
+            if all(options[k] == previous[k] for k in ("hours", "since", "cursor")):
+                options.update(since=now, cursor=end)
+                self._save_notices(actor, options)
 
     def source(self, actor: int, source_id: int) -> dict[str, Any]:
         self.authorize(actor, admin=True)
@@ -577,6 +758,12 @@ class Plans:
                 self.authorize(actor, admin=True)
                 if self.source(actor, p["source"])["deleted"]:
                     raise PlanningError("来源已删除，不再提交待确认计划")
+                if ListenerInbox(self.c, lock=self.db._lock).full(
+                    self.db.count_states(QUEUE_STATES),
+                    p["source"],
+                    history=str(p["batch"]).startswith("history:"),
+                ):
+                    raise PlanningError("监听接收或来源名额已满，最后一成优先留给实时消息和其他来源。")
             data = p["payload"].copy()
             if data["directory_origin"] == "source":
                 if p["source"] is None:

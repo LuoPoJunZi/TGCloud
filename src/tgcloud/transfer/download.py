@@ -17,7 +17,7 @@ from tgcloud.domain.naming import (
 )
 from tgcloud.domain.states import FAILED_STATES
 from tgcloud.listening import service as listening_service
-from tgcloud.monitoring.watchdog import DownloadGuard
+from tgcloud.monitoring.watchdog import DownloadGuard, retry_sleep
 from tgcloud.transfer.recovery import _emit_task_notice
 
 
@@ -87,10 +87,10 @@ async def _handle_download_listener_error(
     part_path: Path,
     exc: Any,
     rate_limited_type: type[Exception],
-) -> None:
+) -> bool:
     current = self.db.get(task_id)
     if not current or current["cancel_requested"] or current["state"] not in {"reserved", "downloading"}:
-        return
+        return False
     if isinstance(exc, rate_limited_type) and self.db.defer_listener_download(
         task_id,
         sender_id=task["sender_id"],
@@ -104,11 +104,17 @@ async def _handle_download_listener_error(
             part_path.unlink(missing_ok=True)
         except OSError:
             self.log.warning("任务 #%s 冷却已登记；不完整文件清理待下次核对", task_id)
+        # Release the download slot only after durable requeue and local cleanup,
+        # before awaiting slow notification delivery.
+        downloads = getattr(self, "download_tasks", {})
+        if downloads.get(task_id) is asyncio.current_task():
+            downloads.pop(task_id, None)
+            getattr(self, "_progress", {}).pop(task_id, None)
         await _emit_task_notice(
             self, task_id, "queued",
             f"⏳ 任务 #{task_id} 等待 Telegram 冷却结束后自动恢复；最多两次自动恢复，仍需通过资源与身份检查。",
         )
-        return
+        return True
     live = self.db.get(task_id)
     if (
         not live
@@ -116,12 +122,14 @@ async def _handle_download_listener_error(
         or live["updated_at"] != current["updated_at"]
         or live["state"] not in {"reserved", "downloading"}
     ):
-        return
+        return False
     self.db.transition(
         task_id, "download_failed", local_path=None, error=str(exc), failure_kind=exc.failure_kind
     )
-    if part_path.exists():
-        part_path.unlink()
+    try:
+        part_path.unlink(missing_ok=True)
+    except OSError as unlink_exc:
+        self.log.warning("任务 #%s 清理临时下载文件失败：%s", task_id, type(unlink_exc).__name__)
     if exc.failure_kind == "rate_limited":
         await _emit_task_notice(
             self, task_id, "failed",
@@ -129,6 +137,7 @@ async def _handle_download_listener_error(
         )
     else:
         await _emit_task_notice(self, task_id, "failed", f"⚠️ 任务 #{task_id} 未能读取监听附件：{exc}")
+    return False
 
 
 def _handle_download_cancelled(
@@ -141,8 +150,11 @@ def _handle_download_cancelled(
         if final_path.is_file() and final_path.stat().st_size == int(task["file_size"]):
             self.db.transition(task_id, "waiting_upload", local_path=str(final_path))
         else:
-            if not current.get("cancel_requested") and part_path.exists():
-                part_path.unlink()
+            if not current.get("cancel_requested"):
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    self.log.warning("任务 #%s 取消前清理临时文件失败：%s", task_id, type(exc).__name__)
             self.db.transition(task_id, "queued", local_path=None, downloaded_bytes=0)
 
 
@@ -158,9 +170,19 @@ async def _download_one(self: Any, task_id: int) -> None:
     final_name = f"{task_id}-{safe_file_name(task['file_name'], str(task_id))}"
     final_path = self.settings.download_dir / final_name
     last_failure = None
+    requeued = False
     try:
         source = listening_service.task_source(self, task)
-        for attempt in range(int(task["download_retries"]), self.settings.max_retries):
+        # download_retries remains the historical total. Cooldown restarts have
+        # a separate durable budget and do not consume network attempts.
+        attempts = int(task["download_retries"])
+        deferrals_fn = getattr(self.db, "listener_deferrals", None)
+        deferred = (
+            min(attempts, int(deferrals_fn(task_id)))
+            if attempts and callable(deferrals_fn) and task.get("read_identity", "bot") != "bot"
+            else 0
+        )
+        for attempt in range(attempts, self.settings.max_retries + deferred):
             self.db.transition(
                 task_id,
                 "downloading",
@@ -170,15 +192,17 @@ async def _download_one(self: Any, task_id: int) -> None:
                 error=None,
                 wait_reason=None,
             )
-            if part_path.exists():
-                part_path.unlink()
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError as unlink_exc:
+                self.log.warning("任务 #%s 开始下载前清理临时文件失败：%s", task_id, type(unlink_exc).__name__)
             try:
                 await _run_download_attempt(self, task_id, task, source, part_path, final_path, attempt)
                 return
             except asyncio.CancelledError:
                 raise
             except listening_service.ListenerReadError as exc:
-                await _handle_download_listener_error(
+                requeued = await _handle_download_listener_error(
                     self, task_id, task, part_path, exc, listening_service.ListenerRateLimited
                 )
                 return
@@ -192,10 +216,13 @@ async def _download_one(self: Any, task_id: int) -> None:
                 self.db.update(
                     task_id, download_retries=attempt + 1, error=last_failure, failure_kind=failure_kind(exc)
                 )
-                if attempt + 1 < self.settings.max_retries:
-                    await asyncio.sleep(min(60, 2 ** (attempt + 1)))
-        if part_path.exists():
-            part_path.unlink()
+                network_attempt = attempt + 1 - deferred
+                if network_attempt < self.settings.max_retries:
+                    await retry_sleep(self, task_id, min(60, 2 ** network_attempt))
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError as exc:
+            self.log.warning("任务 #%s 下载重试耗尽后清理临时文件失败：%s", task_id, type(exc).__name__)
         self.db.transition(
             task_id,
             "download_failed",
@@ -208,10 +235,17 @@ async def _download_one(self: Any, task_id: int) -> None:
             f"❌ 下载失败\n任务：#{task_id}\n不完整文件已清理，可使用 /retry 重新排队。",
         )
     except asyncio.CancelledError:
+        if requeued:
+            raise  # A new attempt may already own the partial file.
         _handle_download_cancelled(self, task_id, task, part_path, final_path)
         raise
     except Exception as exc:
+        if requeued:
+            self.log.warning("任务 #%s 已回队，通知未送达", task_id)
+            return
         self.log.exception("任务 #%s 下载发生未处理异常", task_id)
-        if part_path.exists():
-            part_path.unlink()
+        try:
+            part_path.unlink(missing_ok=True)
+        except OSError as unlink_exc:
+            self.log.warning("任务 #%s 异常后清理临时文件失败：%s", task_id, type(unlink_exc).__name__)
         self.db.transition(task_id, "download_failed", local_path=None, error=safe_failure(exc))

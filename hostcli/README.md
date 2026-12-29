@@ -50,7 +50,7 @@ sudo "$HOME/.local/bin/tgcloud-host" restart bot --yes
 - `webdav/`：外部 WebDAV 记录状态核对与认证文件原子写入/容器挂载摘要校验
 - `tui/`：原生 Go 两级 5 分组交互菜单（`menu.go` / `actions.go` / `diagnostics.go` / `host_linux.go`）
 
-`check` 沿用容器内的观测结果，WebDAV 写入验收仍通过现有管理菜单执行。独立 Docker Compose 部署继续在部署目录运行 `bash manage.sh`。
+`check` 沿用容器内的观测结果，WebDAV 写入验收仍通过现有管理菜单执行。
 
 `logs` 查看最近 30 分钟的 Bot 与网关日志，每个服务最多 100 行。启停命令要求显式给出服务以及 `--yes`，与原管理工具共用实例锁。停止或重启可能中断活动任务或存储访问。
 

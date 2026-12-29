@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from tgcloud.deployment import configuration, local_source
+from tgcloud.deployment import configuration, local_source, payload
 from tgcloud.deployment.host import LocalSession
 from tgcloud.deployment.ownership import (
     COMPOSE,
@@ -27,12 +27,7 @@ from tgcloud.deployment.profiles import (
     ProductProfile,
     require_product,
 )
-from tgcloud.deployment.proxy.maintenance import (
-    ARCHIVE_NAME,
-    COMPOSE_REGISTRY,
-    COMPOSE_TRANSACTION,
-    parse_compose_registry,
-)
+from tgcloud.deployment.proxy.maintenance import ARCHIVE_NAME
 from tgcloud.deployment.proxy.maintenance import BACKUP_ROOT as PROXY_BACKUP_ROOT
 from tgcloud.deployment.proxy.manager import (
     PROXY_CERTBOT_CONTAINER,
@@ -75,8 +70,6 @@ class UninstallHooks:
     lan_root: Path
     checked_path: Callable[[Path], None]
     read_state: Callable[[], dict[str, Any]]
-    read_compose_instances: Callable[[], dict[str, Any]]
-    check_compose_transaction: Callable[[], None]
     docker_snapshot: Callable[[LocalSession], tuple[dict[str, Any], dict[str, Any]]]
     mountpoints: Callable[[], tuple[Path, ...]]
     other_edition_present: Callable[[tuple[str, ...], dict[str, Any]], bool]
@@ -93,8 +86,6 @@ def default_hooks() -> UninstallHooks:
         lan_root=LAN_ROOT,
         checked_path=checked_path,
         read_state=read_state,
-        read_compose_instances=read_compose_instances,
-        check_compose_transaction=check_compose_transaction,
         docker_snapshot=docker_snapshot,
         mountpoints=mountpoints,
         other_edition_present=other_edition_present,
@@ -124,29 +115,6 @@ def read_state(*, hooks: UninstallHooks | None = None) -> dict[str, Any]:
     if root.exists() and {item.name for item in root.iterdir()} - {"transaction.lock"}:
         raise UninstallError("共享代理有文件但缺少状态；停止，不能猜测或覆盖未知路由")
     return empty_state()
-
-
-def read_compose_instances(*, hooks: UninstallHooks | None = None) -> dict[str, Any]:
-    """Read independent HTTPS owners, including stopped or missing gateways."""
-    active = default_hooks() if hooks is None else hooks
-    path = Path(active.proxy_root) / COMPOSE_REGISTRY
-    if not path.exists() and not path.is_symlink():
-        return {}
-    try:
-        active.checked_path(path.parent)
-        if path.lstat().st_nlink != 1:
-            raise ValueError("linked Compose HTTPS registry")
-        value = parse_compose_registry(configuration.regular_private(path), physical=True)
-    except (ValueError, OSError):
-        raise UninstallError("Compose HTTPS 归属记录无效或不安全；停止，不删除共享入口或证书") from None
-    return value["instances"]
-
-
-def check_compose_transaction(*, hooks: UninstallHooks | None = None) -> None:
-    active = default_hooks() if hooks is None else hooks
-    journal = Path(active.proxy_root) / COMPOSE_TRANSACTION
-    if journal.exists() or journal.is_symlink():
-        raise UninstallError("Compose HTTPS 事务尚未完成；请先用部署包 HTTPS 工具核对，不删除入口、证书或恢复材料")
 
 
 def docker_snapshot(session: LocalSession) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -210,11 +178,21 @@ def mount_overlaps(item: dict[str, Any], root: Path) -> bool:
     return False
 
 
+def bot_mounts(directory: Path, item: dict[str, Any]) -> dict[str, str]:
+    expected = {"/" + child: str(directory / child) for child in ("data", "downloads", "logs", "config")}
+    present = bind_map(item)
+    if set(present) & payload.MONITOR_BINDS.keys():
+        payload.check_monitor_paths(directory)
+        for mount in item.get("mounts", []):
+            if mount.get("Destination") in payload.MONITOR_BINDS and mount.get("RW") is not False:
+                raise UninstallError("网关监测挂载必须只读")
+        expected.update({dest: str(directory / path) for dest, path in payload.MONITOR_BINDS.items()})
+    return expected
+
+
 def core_identity(
     product: ProductProfile, name: str, item: dict[str, Any], *, hooks: UninstallHooks | None = None,
 ) -> str:
-    if (item.get("labels") or {}).get("com.tgcloud.install-mode") == "compose":
-        raise UninstallError("独立 Compose 实例请按 Compose 指南移除；此卸载器不接管")
     active = default_hooks() if hooks is None else hooks
     require_product(product)
     directory = Path(product.install_dir)
@@ -226,12 +204,15 @@ def core_identity(
     project = (item.get("labels") or {}).get(COMPOSE + "project", "")
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,127}", project):
         raise UninstallError("容器缺少有效 Compose 项目身份")
-    expected = {"/" + child: str(directory / child) for child in ("data", "downloads", "logs", "config")}
     if name == product.storage_container:
         expected = {"/Config": str(directory / "clouddrive/config"),
                     "/CloudNAS": str(directory / "clouddrive/mounts")}
-    if bind_map(item) != expected:
-        raise UninstallError("容器挂载不属于标准安装目录；停止，不接管自定义部署")
+        if bind_map(item) != expected:
+            raise UninstallError("容器挂载不属于标准安装目录；停止，不接管自定义部署")
+    else:
+        expected = bot_mounts(directory, item)
+        if bind_map(item) != expected:
+            raise UninstallError("容器挂载不属于标准安装目录；停止，不接管自定义部署")
     return project
 
 
@@ -259,7 +240,7 @@ def other_edition_present(
 ) -> bool:
     """Retained data also needs its shared certificates, not just live containers."""
     active = default_hooks() if hooks is None else hooks
-    return bool(active.read_compose_instances()) or any(
+    return any(
         active.products[key].bot_container in containers or active.products[key].storage_container in containers
         or Path(active.products[key].install_dir).exists() or (Path(active.lan_root) / key).exists()
         for key in active.products if key not in editions)
@@ -478,10 +459,6 @@ def purge_preflight(
     hooks: UninstallHooks | None = None,
 ) -> None:
     active = default_hooks() if hooks is None else hooks
-    active.check_compose_transaction()
-    compose_instances = active.read_compose_instances()
-    if set(editions) & set(compose_instances) or remove_proxy and compose_instances:
-        raise UninstallError("独立 Compose HTTPS 仍依赖共享入口；停止，不删除其入口、状态或证书")
     roots = [Path(active.products[key].install_dir) for key in editions]
     # Never delete shared certificates while another Edition is still present,
     # even if that Edition has no committed HTTPS route yet.
@@ -514,10 +491,6 @@ def build_plan(
         raise UninstallError("仅支持卸载 TGCloud 的 CloudDrive2 实例。")
     active = default_hooks() if hooks is None else hooks
     purge_data = purge_data or purge_backups
-    active.check_compose_transaction()
-    compose_instances = active.read_compose_instances()
-    if set(editions) & set(compose_instances):
-        raise UninstallError("所选实例已由独立 Compose HTTPS 登记；请使用部署包 HTTPS 工具移除路由，再按 Compose 指南维护；此卸载器不接管")
     containers, networks = active.docker_snapshot(session)
     state = active.read_state()
     journal = Path(active.proxy_root) / "state/external-transaction.json"
@@ -536,7 +509,6 @@ def build_plan(
         not remaining
         and not state.get("external_webdav")
         and state.get("version") != 3
-        and not compose_instances
         and not active.other_edition_present(editions, containers)
     )
     selected_networks.update(_collect_proxy_targets(containers, networks, state, selected, remove_proxy, hooks=active))

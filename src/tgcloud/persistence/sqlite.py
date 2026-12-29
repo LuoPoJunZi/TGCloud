@@ -11,6 +11,7 @@ from typing import Any
 from tgcloud.domain.states import RETAINED_UPLOAD_DELAYS
 from tgcloud.persistence import features, quotas, users
 from tgcloud.persistence.migrations import SCHEMA_VERSION, migrate
+from tgcloud.persistence.monitoring import MonitoringStore
 from tgcloud.persistence.private import private_sqlite
 from tgcloud.persistence.sqlite_queries import (
     MISSING_SOURCE_FAILURE,
@@ -30,6 +31,7 @@ class TaskDB(_TaskQueryMixin, _TaskTransitionMixin):
             path, timeout=30, check_same_thread=False, isolation_level=None
         )
         self._conn.row_factory = sqlite3.Row
+        self.monitoring = MonitoringStore(self._conn, self._lock)
         try:
             self._initialize()
         except BaseException:
@@ -179,11 +181,24 @@ class TaskDB(_TaskQueryMixin, _TaskTransitionMixin):
 
     def set_paused(self, paused: bool) -> None:
         with self._lock:
-            self._conn.execute(
-                "INSERT INTO service_meta(key,value) VALUES('paused',?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                ("1" if paused else "0",),
-            )
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._conn.execute(
+                    "INSERT INTO service_meta(key,value) VALUES('paused',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    ("1" if paused else "0",),
+                )
+                now = time.time()
+                self.monitoring.record_control("手动暂停" if paused else "手动恢复", now)
+                if not paused:
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO service_meta(key,value) VALUES('gateway.guard',?)",
+                        (json.dumps({"resumed": now}),),
+                    )
+                self._conn.execute("COMMIT")
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def _read_pinned_ids_in_tx(self) -> list[int]:
         row = self._conn.execute(

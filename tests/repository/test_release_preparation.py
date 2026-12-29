@@ -3,12 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import io
 import json
 import re
 import shutil
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,7 +24,6 @@ def load(name):
 
 
 planning, validation = load("prepare_release"), load("linux_validation")
-compose_release = load("compose_release")
 retention = load("release_retention")
 
 
@@ -88,8 +85,8 @@ class ValidationTests(unittest.TestCase):
     def test_shell_stage_checks_all_entries_and_every_managed_hook(self):
         commands = validation.commands('shell')
         self.assertEqual([c for c in commands if c[:2] == ['bash', '-n']],
-                         [['bash', '-n', 'install.sh'], ['bash', '-n', 'packaging/compose-https.sh']])
-        self.assertIn(['shellcheck', 'install.sh', 'packaging/compose-https.sh'], commands)
+                         [['bash', '-n', 'install.sh']])
+        self.assertIn(['shellcheck', 'install.sh'], commands)
         hooks = commands[-1]
         for path in (ROOT / 'packaging/hooks').glob('*/*.sh'):
             self.assertIn(path.relative_to(ROOT).as_posix(), hooks)
@@ -127,17 +124,15 @@ class ValidationTests(unittest.TestCase):
                      'tests/repository/test_release_preparation.py', 'tests/deployment/proxy/test_proxy_rendering.py'):
             self.assertEqual(cli.count('      - "' + name + '"'), 2)
 
-    def test_release_uploads_both_verified_archives_without_registry_publication(self):
+    def test_release_uploads_verified_source_archive_without_registry_or_compose(self):
         release = (ROOT / '.github/workflows/release.yml').read_text(encoding='utf-8')
-        for text in ('compose_release.py bundle', 'compose_release.py verify',
-                     'source_release.py verify', 'COMPOSE-SHA256SUMS.txt',
-                     'TGCloud-${RELEASE_TAG}-compose.tar.gz'):
+        for text in ('source_release.py build', 'source_release.py verify',
+                     'SHA256SUMS.txt', 'TGCloud-${RELEASE_TAG}-source.tar.gz'):
             self.assertIn(text, release)
-        bundle = (ROOT / '.github/workflows/compose-bundles.yml').read_text(encoding='utf-8')
-        for text in ('compose_release.py bundle', 'source_release.py verify', 'cmp "$file"'):
-            self.assertIn(text, bundle)
-        for text in ('docker push', 'publish-index', 'packages: write'):
-            self.assertNotIn(text, bundle)
+        for text in ('compose_release.py', 'COMPOSE-SHA256SUMS.txt',
+                     'docker push', 'publish-index', 'packages: write'):
+            self.assertNotIn(text, release)
+        self.assertFalse((ROOT / '.github/workflows/compose-bundles.yml').exists())
 
     def test_online_source_stays_pinned_to_the_documented_stable_release(self):
         online = (ROOT / 'install.sh').read_text(encoding='utf-8')
@@ -189,60 +184,3 @@ class RetentionTests(unittest.TestCase):
         ):
             retention.retain_stable_releases("owner/TGCloud", "v0.1.0")
         run.assert_not_called()
-
-
-class ComposeReleaseTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        private = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(private.cleanup)
-        cls.tag = 'v' + planning.source_version(ROOT)
-        cls.original = Path(private.name).resolve() / 'release'
-        cls.metadata = compose_release.build(ROOT, cls.original, cls.tag)
-
-    def setUp(self):
-        private = tempfile.TemporaryDirectory()
-        self.addCleanup(private.cleanup)
-        self.directory = Path(private.name).resolve() / 'assets'
-        shutil.copytree(self.original, self.directory)
-
-    def test_stable_archive_has_complete_local_source_and_required_notices(self):
-        info = compose_release.verify(self.directory, self.tag)
-        self.assertEqual(info, self.metadata)
-        self.assertTrue(info['image'].startswith('tgcloud-local:'))
-        self.assertIn('LICENSE', info['files'])
-        self.assertIn('build-context/LICENSE', info['files'])
-        self.assertFalse(any(name.endswith('THIRD_PARTY_NOTICES.md') for name in info['files']))
-        self.assertEqual({p.name for p in self.directory.iterdir()},
-                         {compose_release.artifact_name(self.tag), 'COMPOSE-SHA256SUMS.txt'})
-
-    def test_checksum_mismatch_is_rejected(self):
-        path = self.directory / compose_release.artifact_name(self.tag)
-        with path.open('ab') as writer:
-            writer.write(b'tampered')
-        with self.assertRaisesRegex(ValueError, 'checksum'):
-            compose_release.verify(self.directory, self.tag)
-
-    def test_archive_traversal_is_rejected_even_with_matching_checksum(self):
-        path = self.directory / compose_release.artifact_name(self.tag)
-        with tarfile.open(path, 'w:gz') as archive:
-            member = tarfile.TarInfo('bundle/../outside')
-            member.size = 1
-            archive.addfile(member, io.BytesIO(b'x'))
-        (self.directory / 'COMPOSE-SHA256SUMS.txt').write_text(
-            hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.name + '\n', encoding='ascii')
-        with self.assertRaises(ValueError):
-            compose_release.verify(self.directory, self.tag)
-
-    def test_output_and_existing_assets_are_not_overwritten(self):
-        with self.assertRaises(FileExistsError):
-            compose_release.build(ROOT, self.directory, self.tag)
-
-    def test_tag_and_extra_asset_mismatches_are_rejected(self):
-        for tag in ('0.0.1', 'v01.0.1', 'v0.0.1;id', 'v0.0.1-rc.0'):
-            with self.subTest(tag=tag), self.assertRaises(ValueError):
-                compose_release.artifact_name(tag)
-        self.assertEqual(compose_release.tag_version('v0.0.1-rc.1'), '0.0.1')
-        (self.directory / 'unknown.txt').write_text('unexpected', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'asset set'):
-            compose_release.verify(self.directory, self.tag)

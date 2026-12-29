@@ -17,7 +17,7 @@ from tgcloud.domain.naming import (
 )
 from tgcloud.domain.states import FAILED_STATES
 from tgcloud.listening import service as listening_service
-from tgcloud.monitoring.watchdog import DownloadGuard
+from tgcloud.monitoring.watchdog import DownloadGuard, retry_sleep
 from tgcloud.storage.policies import policy_for
 from tgcloud.storage.rclone import MoveUncertainError
 from tgcloud.transfer.recovery import _emit_task_notice
@@ -215,7 +215,14 @@ async def _stream_one(self: Any, task_id: int) -> None:
     last_failure = None
     try:
         source = listening_service.task_source(self, task)
-        for attempt in range(int(task["download_retries"]), self.settings.max_retries):
+        attempts = int(task["download_retries"])
+        deferrals_fn = getattr(self.db, "listener_deferrals", None)
+        deferred = (
+            min(attempts, int(deferrals_fn(task_id)))
+            if attempts and callable(deferrals_fn) and task.get("read_identity", "bot") != "bot"
+            else 0
+        )
+        for attempt in range(attempts, self.settings.max_retries + deferred):
             try:
                 await _run_stream_attempt(
                     self, task_id, task, source, safe_name, remote_temp, attempt, stream_ref
@@ -240,8 +247,9 @@ async def _stream_one(self: Any, task_id: int) -> None:
                 self.log.warning("任务 #%s 流式传输第 %s 次失败：%s", task_id, attempt + 1, safe_failure(exc))
                 last_failure = safe_failure(exc)
                 self.db.update(task_id, download_retries=attempt + 1, error=last_failure, failure_kind=failure_kind(exc))
-                if attempt + 1 < self.settings.max_retries:
-                    await asyncio.sleep(min(120, 3 ** (attempt + 1)))
+                network_attempt = attempt + 1 - deferred
+                if network_attempt < self.settings.max_retries:
+                    await retry_sleep(self, task_id, min(120, 3 ** network_attempt))
         current = self.db.get(task_id) or task
         retained_remote = str(current.get("remote_path") or "")
         self.db.transition(

@@ -14,12 +14,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CLI_TESTS = (
     "tests.runtime.test_database_paths",
-    "tests.deployment.compose.test_compose",
-    "tests.deployment.compose.test_compose_access",
-    "tests.deployment.compose.test_compose_https",
-    "tests.deployment.compose.test_compose_https_bundle",
-    "tests.deployment.compose.test_compose_proxy_dependencies",
-    "tests.deployment.compose.test_compose_management",
     "tests.deployment.install.test_architecture",
     "tests.deployment.install.test_vps_installer",
     "tests.deployment.install.test_vps_installer_instances",
@@ -68,7 +62,6 @@ CLI_TESTS = (
     "tests.repository.test_architecture_layers",
 )
 CLI_PATHS = (
-    "src/tgcloud/compose", ".github/scripts/compose_release.py",
     "src/tgcloud/cli", "src/tgcloud/deployment", "src/tgcloud/addons", "src/tgcloud/__init__.py",
     "src/tgcloud/version.py", "src/tgcloud/config.py", "scripts",
     ".github/scripts/check_python.py", ".github/scripts/check_repository.py",
@@ -94,11 +87,9 @@ ARCHITECTURE_TESTS = (
 )
 SLOW_TEST_MODULES = frozenset({
     "tests.deployment.proxy.test_webdav_entry",
-    "tests.deployment.compose.test_compose_management",
     "tests.repository.test_source_release",
     "tests.addons.external_webdav.test_feature",
     "tests.addons.external_webdav.test_feature_runtime",
-    "tests.deployment.compose.test_compose_https_bundle",
     "tests.deployment.proxy.test_webdav_upgrade",
     "tests.deployment.ops.test_restore_rehearsal",
 })

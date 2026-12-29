@@ -472,7 +472,8 @@ class SourceDirectoryTests(unittest.IsolatedAsyncioTestCase):
                 [
                     ["切换确认模式", "命名设置"],
                     ["待确认列表", "修正记录"],
-                    ["目录别名管理", "返回系统状态"],
+                    ["目录别名管理", "通知设置"],
+                    ["返回系统状态"],
                 ],
             )
             self.source()
@@ -480,7 +481,7 @@ class SourceDirectoryTests(unittest.IsolatedAsyncioTestCase):
             await planning.listening(self.owner, e)
             rows = e.reply.await_args.kwargs["buttons"]
             self.assertEqual(callback_data(rows[-1][0]), b"menu:home")
-            self.assertIn("城市旅行", rows[2][0].text)
+            self.assertIn("城市旅行", rows[-2][0].text)
             planning.interactions(self.owner)[self.admin] = (
                 time.monotonic() + 300,
                 ("add",),

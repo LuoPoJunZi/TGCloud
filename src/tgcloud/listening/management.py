@@ -27,6 +27,7 @@ from tgcloud.listening.source_reader import (
     destination,  # noqa: F401 - re-exported for callers/tests
     repository,
 )
+from tgcloud.persistence.inbox import QUEUE_STATES, event_room
 
 MAX_TEMPLATES = 8
 RECOVERY_BATCH = 5
@@ -152,7 +153,9 @@ async def retry_confirmed(owner: Any, actor: int, source_id: int, revision: int,
     deadline = time.monotonic() + 30
     for tid, updated in snapshots:
         remaining = min(20, deadline - time.monotonic())
-        if remaining <= 0 or owner.db.count_states(("queued", "reserved", "downloading", "streaming")) >= 100:
+        inbox = getattr(owner.listener, "inbox", None)
+        hard_limit = inbox.limits()[1] if inbox is not None else 100
+        if remaining <= 0 or owner.db.count_states(QUEUE_STATES) >= hard_limit:
             break
         live(owner, actor, source_id, revision, client)
         task = owner.db.get(tid)
@@ -254,9 +257,15 @@ async def register_history(owner: Any, actor: int, preview: dict[str, Any]) -> i
                 raise PlanningError("预览附件不属于此来源；本批未登记。")
             if duplicate(owner, source, item):
                 continue
-            if (owner.db.count_states(("queued", "reserved", "downloading", "streaming")) >= 100
-                    or repo.c.execute("SELECT count(*) FROM listener_events").fetchone()[0] >= 20000):
-                raise PlanningError("接收队列或记录达到上限；本批未登记，请先处理现有任务。")
+            inbox = getattr(owner.listener, "inbox", None)
+            depth = owner.db.count_states(QUEUE_STATES)
+            queue_full = (
+                inbox.full(depth, source["id"], history=True)
+                if inbox is not None
+                else depth >= 100
+            )
+            if not event_room(repo.c) or queue_full:
+                raise PlanningError("接收队列或记录达到上限；最后一成留给实时监听，本批未登记。")
             _plan, fresh = repo.create(actor, item, candidate["naming"],
                                       identity=f"listener:{source['account']}", source=source["id"],
                                       directory_alias=source["config"]["directory"],

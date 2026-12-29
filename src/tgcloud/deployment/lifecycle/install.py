@@ -40,6 +40,10 @@ from tgcloud.deployment.ui import terminal
 from tgcloud.deployment.ui.presentation import InstallerLog, OperationReport
 
 
+class PublicIPCancelled(ValueError):
+    """The operator declined the public address before installation."""
+
+
 class _InstallPlan(Protocol):
     instance: instances.Instance
     action: str
@@ -138,18 +142,25 @@ def make_plan(
     proxy_options: dict | None = None,
 ) -> Plan:
     action = upgrade.prepare_plan(instance, release, source, old_source, session)
+    def _confirm_public(domain: str, environment: Any) -> str:
+        address = confirm_nat_public_ipv4(ui, domain, environment, log)
+        if not address:
+            raise PublicIPCancelled("未确认公网 IP")
+        return address
+
     manager = DomainProxyManager(
         session, instance.product, {"vps_host": "127.0.0.1", "install_dir": str(instance.directory)}, log,
-        confirm_public_ipv4=(lambda domain, environment: confirm_nat_public_ipv4(ui, domain, environment, log))
-        if ui is not None else None,
+        confirm_public_ipv4=_confirm_public if ui is not None else None,
     )
     manager.installer_source = source
     manager.prepare()
     state = manager.read_state()
-    report = manager.status(state)
+    report = manager.status(state, interactive=ui is not None and (action == "upgrade" or configure_https))
     log("TGCloud HTTPS：" + report.message)
     plan = Plan(instance, action, manager, dict(instance.config), report.domain)
     needs_https = action == "install" or configure_https
+    if report.state == "nat_unconfirmed" and (action == "upgrade" or configure_https):
+        raise ValueError(report.message)
     if action == "upgrade" and report.state != "healthy" and not configure_https:
         raise ValueError("已有 HTTPS 未通过；先用 --configure-https 显式修复，不在升级中隐式变更域名")
     if configure_https and action == "newer":

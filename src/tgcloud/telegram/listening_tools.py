@@ -12,6 +12,12 @@ from tgcloud.domain.errors import safe_failure
 from tgcloud.domain.planning import PlanningError
 from tgcloud.listening import management as service
 from tgcloud.listening.service import source_error
+from tgcloud.monitoring.observations import (
+    flow_summary,
+    pressure_summary,
+    queue_summary,
+)
+from tgcloud.persistence.inbox import QUEUE_PRESETS, QUEUE_STATES
 from tgcloud.persistence.plans import source_display_name
 from tgcloud.telegram import planning_views
 from tgcloud.telegram.formatting import rule_summary
@@ -352,7 +358,95 @@ async def callback(owner: Any, event: Any, args: Sequence[Any]) -> None:
     try:
         if await _handle_template_callbacks(owner, event, actor, repo, action, values):
             return
-        if action == "test-detail":
+        if action == "backlog":
+            page_idx = int(values[0]) if values else 0
+            back_page = int(values[1]) if len(values) > 1 else 1
+            entries = repo.deleted_backlog(actor)
+            size = planning_views.LISTEN_PAGE_SIZE
+            page_idx = max(0, min(page_idx, max(0, (len(entries) - 1) // size)))
+            rows = [
+                [b(f"#{s['id']} {str(s['title'])[:20]} · {s['total']} 项", "backlog-offer", s["id"], s["revision"], page_idx, back_page)]
+                for s in entries[page_idx * size:(page_idx + 1) * size]
+            ]
+            nav = [
+                b(label, "backlog", n, back_page)
+                for label, n in (("上一页", page_idx - 1), ("下一页", page_idx + 1))
+                if 0 <= n * size < len(entries)
+            ]
+            if nav:
+                rows.append(nav)
+            rows.append([b("返回监听队列", "queue", back_page)])
+            await planning_views.output(
+                event,
+                "已删除来源 · 选择来源核对排队任务" if entries else "已无已删除来源的排队任务。",
+                rows,
+            )
+        elif action == "backlog-offer":
+            sid, rev, page_idx = int(values[0]), int(values[1]), int(values[2])
+            back_page = int(values[3]) if len(values) > 3 else 1
+            source = repo.source(actor, sid)
+            if not source["deleted"] or source["revision"] != rev:
+                raise PlanningError("来源已变化，请刷新。")
+            pending_ids = repo.pending_downloads(actor, sid)
+            rows = [[b("确认取消排队", "cancel-backlog", sid, rev, pending_ids, False, back_page)]] if pending_ids else []
+            rows.append([b("返回已删除来源", "backlog", page_idx, back_page)])
+            await planning_views.output(
+                event,
+                f"#{sid} {str(source['title'])[:30]} · 可取消 {len(pending_ids)} 项\n"
+                "仅取消未开始的任务，包括仍可读取的任务。保留回队任务、本地和云端文件。",
+                rows,
+            )
+        elif action == "cancel-backlog":
+            sid, rev, pending_ids, delete = int(values[0]), int(values[1]), values[2], bool(values[3])
+            back_page = int(values[4]) if len(values) > 4 else 1
+            count = repo.cancel_backlog(actor, sid, rev, pending_ids, delete=delete)
+            rows = [[planning_views.token_button(owner, actor, "返回监听管理", ("listen", back_page))]]
+            if not delete:
+                rows.insert(0, [b("返回已删除来源", "backlog", 0, back_page)])
+            await planning_views.output(
+                event,
+                ("来源已删除。" if delete else "") + f"已取消 {count} 项排队任务。",
+                rows,
+            )
+        elif action in {"queue", "queue-set"}:
+            inbox = owner.listener.inbox
+            if action == "queue-set":
+                expected, target_preset = str(values[0]), str(values[1])
+                back_page = int(values[2]) if len(values) > 2 else 1
+                current = inbox.preset()
+                if current != expected:
+                    raise PlanningError("队列设置已变化，请刷新。")
+                if target_preset != current:
+                    with repo.transaction(actor, admin=True):
+                        if inbox.preset() != expected:
+                            raise PlanningError("队列设置已变化，请刷新。")
+                        inbox.configure(target_preset)
+            else:
+                back_page = int(values[0]) if values else 1
+            current = inbox.preset()
+            soft, hard = inbox.limits()
+            depth = owner.db.count_states(QUEUE_STATES)
+            pressure = pressure_summary(depth, hard)
+            rows = [
+                [b(("✓ " if key == current else "") + f"{label} · {a} / {z}", "queue-set", current, key, back_page)]
+                for (key, (a, z)), label in zip(QUEUE_PRESETS.items(), ("小队列", "标准", "大队列"))
+            ]
+            backlog = sum(int(row["total"]) for row in repo.deleted_backlog(actor))
+            if backlog:
+                rows.append([b(f"已删除来源 · {backlog} 项排队", "backlog", 0, back_page)])
+            rows.append([planning_views.token_button(owner, actor, "返回监听管理", ("listen", back_page))])
+            await planning_views.output(
+                event,
+                f"监听队列 · 当前 {depth} / {hard}（含手动下载）\n"
+                f"{queue_summary(owner)}\n"
+                f"{flow_summary(owner)}\n"
+                + (pressure + "\n" if pressure else "")
+                + f"优先调度 {soft} 项，其他任务仅登记，不预占下载空间。"
+                "达到接收上限会延后处理，超过 6 小时可能漏收。\n"
+                "选择调度范围 / 接收上限，立即生效。调小不删除已有任务。",
+                rows,
+            )
+        elif action == "test-detail":
             page, back_action, edit_action = values
             text, rows = render_test_detail_page(
                 owner, actor, page=page, back_action=back_action, edit_action=edit_action

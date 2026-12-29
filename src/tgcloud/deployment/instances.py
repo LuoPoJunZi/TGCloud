@@ -12,6 +12,7 @@ from tgcloud.deployment import (
     configuration,
     host_cli,
     local_source,
+    payload,
     releases,
 )
 from tgcloud.deployment.fingerprints import deployed_fingerprint
@@ -98,14 +99,10 @@ def _verify_container_identities(
 ) -> Path:
     labels = bot.get("labels") or {}
     gateway_labels = gateway.get("labels") or {}
-    if any(item.get("com.tgcloud.install-mode") == "compose" for item in (labels, gateway_labels)):
-        raise ValueError("此实例使用独立 Docker Compose 部署，请按 Compose 指南维护；不由一键脚本接管")
     if not labels.get("com.docker.compose.project"):
         raise ValueError("容器缺少 Compose 项目身份")
     directory = configuration.checked_directory(labels.get("com.docker.compose.project.working_dir", ""))
     configuration.check_product_directory(product, directory)
-    if any((directory / name).exists() or (directory / name).is_symlink() for name in ("compose-bundle.json", "tgcloud-compose.json")):
-        raise ValueError("实例目录含独立 Docker Compose 归属标记；不混用两种部署方式")
     if install_dir and directory != default:
         raise ValueError("指定目录与容器实际目录不一致")
     if labels.get("com.docker.compose.service") != product.bot_service:
@@ -125,6 +122,16 @@ def _verify_instance_mounts(directory: Path, bot: dict, gateway: dict) -> None:
         mount = mounts.get(destination, {})
         if mount.get("Type") != "bind" or mount.get("Source") != str(directory / relative):
             raise ValueError("Bot 持久化挂载与安装目录不一致")
+    if set(mounts) & payload.MONITOR_BINDS.keys():
+        payload.check_monitor_paths(directory)
+        for destination, relative in payload.MONITOR_BINDS.items():
+            mount = mounts.get(destination, {})
+            if (
+                mount.get("Type") != "bind"
+                or mount.get("Source") != str(directory / relative)
+                or mount.get("RW") is not False
+            ):
+                raise ValueError("网关监测挂载必须只读且与安装目录一致")
     gateway_mounts = {item["Destination"]: item for item in gateway.get("mounts", [])}
     for destination, relative in (("/Config", "clouddrive/config"), ("/CloudNAS", "clouddrive/mounts")):
         mount = gateway_mounts.get(destination, {})

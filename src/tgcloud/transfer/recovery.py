@@ -151,7 +151,15 @@ def _retry_task(self: Any, task: dict[str, Any]) -> bool:
         return False
     state = task["state"]
     if task.get("cancel_requested"):
-        # A manual retry withdraws the cancellation intent, not its paths.
+        if state in FAILED_STATES:
+            return self.db.requeue(
+                task_id,
+                sender_id=actor,
+                expected_updated_at=task["updated_at"],
+                local_complete=self._local_complete(task),
+                clear_cancel=True,
+            )
+        # Non-failed state interrupted by cancel_requested: withdraw cancellation intent cleanly.
         self.db.update(task_id, cancel_requested=0)
         self.db.recover(self.settings.download_dir, task_id=task_id)
         task = self.db.get(task_id) or task

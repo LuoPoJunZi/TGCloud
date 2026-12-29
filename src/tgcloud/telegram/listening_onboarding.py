@@ -333,6 +333,16 @@ async def handle_source_callback(
     if action == "listen":
         page = int(args[0]) if args else 1
         await planning_views.listening(owner, event, page=page)
+    elif action == "account-disable-offer":
+        page = int(args[0]) if args else 1
+        await planning_views.output(
+            event,
+            "确认停用监听账号？停用后将暂停所有来源的新接收，已入队任务不受影响。",
+            [
+                [planning_views.token_button(owner, actor, "确认停用监听账号", ("account", False, page))],
+                [planning_views.token_button(owner, actor, "取消返回", ("listen", page))],
+            ],
+        )
     elif action == "account":
         enabled_val = bool(args[0])
         page = int(args[1]) if len(args) > 1 else 1
@@ -406,13 +416,24 @@ async def handle_source_callback(
     elif action == "delete-offer":
         sid, rev = int(args[0]), int(args[1])
         page = int(args[2]) if len(args) > 2 else 1
+        pending_fn = getattr(repo, "pending_downloads", None)
+        queued_ids = pending_fn(actor, sid) if callable(pending_fn) else ()
+        rows = [[planning_views.token_button(owner, actor, "仅删除来源，保留任务", ("delete", sid, rev, page))]]
+        if queued_ids:
+            rows.append([
+                planning_views.token_button(
+                    owner,
+                    actor,
+                    f"删除并取消 {len(queued_ids)} 项排队",
+                    ("listen-tool", "cancel-backlog", sid, rev, queued_ids, True, page),
+                )
+            ])
+        rows.append([planning_views.token_button(owner, actor, "取消返回来源", ("source", sid, page))])
         await planning_views.output(
             event,
-            "确认删除此监听来源？停止新接收，保留任务和云端文件。",
-            [
-                [planning_views.token_button(owner, actor, "确认删除", ("delete", sid, rev, page))],
-                [planning_views.token_button(owner, actor, "取消返回来源", ("source", sid, page))],
-            ],
+            "确认删除此监听来源？停止接收并忽略待确认计划。\n"
+            "仅可取消尚未开始的排队任务，保留进行中任务、本地和云端文件。",
+            rows,
         )
     else:
         return False

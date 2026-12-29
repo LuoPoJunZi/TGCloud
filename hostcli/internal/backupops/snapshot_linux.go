@@ -28,7 +28,7 @@ const (
 )
 
 var (
-	snapshotOptional = []string{"tgcloud-release.json", "tgcloud-source.json", "tgcloud-compose.json", "compose-bundle.json", "compose-access.json"}
+	snapshotOptional = []string{"tgcloud-release.json", "tgcloud-source.json"}
 	lockInstanceFunc = inspect.LockInstance
 	activeTasksFunc  = queryActiveTasks
 	snapshotPyBin    = "/usr/bin/python3"
@@ -54,7 +54,7 @@ from pathlib import Path, PurePosixPath
 MAX_BYTES, MAX_FILES, MIN_FREE = 2 * 1024**3, 20000, 256 * 1024**2
 DB_NAME = "tgcloud.db"
 SIDECARS = ("-wal", "-shm", "-journal")
-OPTIONAL = {"tgcloud-release.json", "tgcloud-source.json", "tgcloud-compose.json", "compose-bundle.json", "compose-access.json", "data/listener/personal.session"}
+OPTIONAL = {"tgcloud-release.json", "tgcloud-source.json", "data/listener/personal.session"}
 
 def sha256_file(path):
     h = hashlib.sha256()

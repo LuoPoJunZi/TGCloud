@@ -134,6 +134,9 @@ def _execute_actionable_plans(
         return
     with runtime.lifecycle_lock() if manage_runtime else nullcontext():
         upgrade.verify_confirmed_source(release, args.source_dir)
+        for plan, _ in actionable:
+            if plan.action == "upgrade" and not plan.configure_https:
+                plan.manager.recheck_upgrade_nat(plan.domain)
         for plan, baseline in actionable:
             install.execute_plan(
                 plan, release, source, baseline, session, log, ui,
@@ -178,6 +181,9 @@ def main(argv: list[str] | None = None, *, friendly: bool | None = None) -> int:
                 return 0
             manage_runtime = friendly or runtime.COMMAND.exists()
             _execute_actionable_plans(actionable, release, source, args, session, log, ui, manage_runtime, friendly)
+        return 0
+    except install.PublicIPCancelled:
+        log("TGCLOUD_CLI_RESULT=CANCELLED；未确认公网 IP，未执行安装/升级/HTTPS 变更")
         return 0
     except KeyboardInterrupt:
         log("TGCLOUD_CLI_RESULT=INTERRUPTED；请核对安装器回退日志；不假定状态已恢复")

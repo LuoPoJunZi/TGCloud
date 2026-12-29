@@ -71,6 +71,12 @@ WAIT_LABELS = {
     "retry": "等待重试时间",
     "member": "等待个人并发额度",
     "budget": "等待暂存额度",
+    "listener_chunk": "监听分块等待",
+    "listener_limit": "监听下载限速",
+    "listener_account": "监听账号未就绪",
+    "listener_cooldown": "监听账号冷却",
+    "listener_buffer": "已登记待调度",
+    "stream_slot": "流式等待上传名额",
     "disk": "等待真实磁盘空间",
     "download_slots": "等待下载名额",
     "download_stall": "等待停滞下载回收",
@@ -197,6 +203,9 @@ def transfer_lines(value: Any) -> list[str]:
 
 def validated_admission(value: Any) -> dict[str, Any] | None:
     keys = {"download_window", "upload_window", "memory_available_bytes", "memory_hard_min_bytes", "memory_limit_bytes", "blocked_by"}
+    has_listener = isinstance(value, dict) and "listener_window" in value
+    if has_listener:
+        keys.update(("listener_window", "chunk_wait_seconds", "listener_soft", "listener_hard"))
     if not isinstance(value, dict) or set(value) != keys:
         return None
     if any(
@@ -204,10 +213,17 @@ def validated_admission(value: Any) -> dict[str, Any] | None:
         for key in keys - {"blocked_by"}
     ):
         return None
+    if has_listener:
+        listener_keys = ("listener_window", "chunk_wait_seconds", "listener_soft", "listener_hard")
+        if any(value[key] is None for key in listener_keys):
+            return None
+        if not 1 <= value["listener_soft"] <= value["listener_hard"]:
+            return None
     blocked = value["blocked_by"]
     if (
         not isinstance(blocked, list)
         or len(blocked) > len(BLOCKER_LABELS)
+        or len(set(blocked)) != len(blocked)
         or any(type(item) is not str or item not in BLOCKER_LABELS for item in blocked)
     ):
         return None
@@ -225,6 +241,11 @@ def admission_lines(value: Any) -> list[str]:
     limit = value["memory_limit_bytes"]
     lines.append("容器内存上限：" + (f"{limit / 1024**2:.1f} MiB" if limit is not None else "未观察到有效硬限制"))
     lines.append(f"实际并发窗口：下载 {value['download_window']}，上传 {value['upload_window']}")
+    if "listener_window" in value:
+        lines.append(
+            f"监听下载上限：{value['listener_window']}，分块等待 {value['chunk_wait_seconds']} 秒，"
+            f"调度范围 / 接收上限 {value['listener_soft']} / {value['listener_hard']}"
+        )
     lines.append(
         "全局等待原因："
         + ("、".join(BLOCKER_LABELS[key] for key in value["blocked_by"]) or "未发现；单任务仍须通过预留、重试和个人额度检查")

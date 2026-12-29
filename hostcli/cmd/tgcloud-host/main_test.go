@@ -31,17 +31,16 @@ func TestRuntimeStatusAndCheck(t *testing.T) {
 	gatewayID := strings.Repeat("b", 64)
 
 	for _, tc := range []struct {
-		name, action, state, mode string
-		stale, probe              bool
-		exit                      int
-		want                      string
+		name, action, state string
+		stale, probe        bool
+		exit                int
+		want                string
 	}{
 		{name: "运行状态", action: "status", state: "running", want: "Bot：运行中"},
 		{name: "运行就绪", action: "check", state: "running", probe: true, want: "业务就绪：基础条件通过"},
 		{name: "停止状态", action: "status", state: "exited", want: "Bot：已停止"},
 		{name: "已停止时不调用探针", action: "check", state: "exited", exit: 1, want: "业务就绪：服务尚未全部运行"},
 		{name: "报告过期", action: "check", state: "running", stale: true, probe: true, exit: 1, want: "Telegram 连接：未核实"},
-		{name: "独立 Compose 实例", action: "check", state: "running", mode: "compose", exit: 2, want: "独立 Docker Compose"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var metadata bytes.Buffer
@@ -64,7 +63,7 @@ func TestRuntimeStatusAndCheck(t *testing.T) {
 				}
 				if err := json.NewEncoder(&metadata).Encode(map[string]any{
 					"id": service.id, "name": "/" + service.name, "state": service.state, "health": "healthy",
-					"project": "tgcloud", "directory": directory, "service": service.label, "mode": tc.mode, "mounts": mounts,
+					"project": "tgcloud", "directory": directory, "service": service.label, "mounts": mounts,
 				}); err != nil {
 					t.Fatal(err)
 				}

@@ -8,13 +8,16 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from tgcloud.monitoring.observations import BACKLOG_SECONDS, idle_minutes
+from tgcloud.persistence.inbox import QUEUE_STATES
+
 KEY = "system-incidents.v1"
 EVENTS = {
     "disk": ("磁盘空间不足", "新任务可能暂停", "释放受管暂存空间并检查磁盘容量"),
     "authentication": ("WebDAV 认证或权限失败", "新的上传任务无法完成", "检查 WebDAV 用户名、密码和目录权限"),
     "destination": ("WebDAV 持续不可用或限流", "上传与调度可能等待", "检查网关健康状态、网络及限流冷却"),
     "review": ("任务需要人工处理", "部分文件已停止自动重试", "查看自己的失败任务和恢复提示，不要直接删除远端文件"),
-    "blocked": ("资源限制导致长时间等待", "部分排队任务无法继续", "检查暂存预算、磁盘余量和系统资源"),
+    "blocked": ("资源受限或排队时间过长", "部分任务仍在等待", "运行 /doctor 查看最长排队、监听限速和暂存预算"),
 }
 
 
@@ -27,19 +30,32 @@ def observations(service: Any, now: float) -> dict[str, bool | None]:
     destination_fresh = 0 < service.destination_last_checked <= now and now - service.destination_last_checked <= max(
         1000, service.settings.remote_health_interval + 45)
     kind = getattr(service, "destination_failure_kind", "")
-    with service.db._lock:
-        review = service.db._conn.execute(
-            "SELECT 1 FROM tasks WHERE sender_id=? AND state IN ('download_failed','upload_failed_retained',"
-            "'verification_failed_retained') LIMIT 1",
-            (service.settings.allowed_user_id,),
-        ).fetchone() is not None
-        task_auth = service.db._conn.execute(
-            "SELECT 1 FROM tasks WHERE state IN ('download_failed','upload_failed_retained',"
-            "'verification_failed_retained') AND failure_kind IN ('authentication','permission') LIMIT 1").fetchone() is not None
-        blocked = service.db._conn.execute(
-            "SELECT 1 FROM tasks WHERE state='queued' AND (wait_reason LIKE '等待本地临时空间%' "
-            "OR wait_reason LIKE '等待真实磁盘空间%' OR wait_reason LIKE '等待个人并发额度%' "
-            "OR wait_reason LIKE '流式任务等待共享上传窗口%') LIMIT 1").fetchone() is not None
+    store = getattr(service.db, "monitoring", None)
+    if store is not None:
+        review, task_auth, blocked = store.task_alerts(service.settings.allowed_user_id)
+    else:
+        with service.db._lock:
+            review = service.db._conn.execute(
+                "SELECT 1 FROM tasks WHERE sender_id=? AND state IN ('download_failed','upload_failed_retained',"
+                "'verification_failed_retained') LIMIT 1",
+                (service.settings.allowed_user_id,),
+            ).fetchone() is not None
+            task_auth = service.db._conn.execute(
+                "SELECT 1 FROM tasks WHERE state IN ('download_failed','upload_failed_retained',"
+                "'verification_failed_retained') AND failure_kind IN ('authentication','permission') LIMIT 1").fetchone() is not None
+            blocked = service.db._conn.execute(
+                "SELECT 1 FROM tasks WHERE state='queued' AND (wait_reason LIKE '等待本地临时空间%' "
+                "OR wait_reason LIKE '等待真实磁盘空间%' OR wait_reason LIKE '等待个人并发额度%' "
+                "OR wait_reason LIKE '流式任务等待共享上传窗口%') LIMIT 1").fetchone() is not None
+    listener = getattr(service, "listener", None)
+    if getattr(listener, "inbox", None) is not None:
+        blocked = blocked or (
+            service.db.count_states(QUEUE_STATES) * 100 >= listener.inbox.limits()[1] * 85
+        )
+    if store is not None:
+        blocked = not service.db.is_paused() and (
+            blocked or idle_minutes(service) >= 15 or store.queue_age(now) >= BACKLOG_SECONDS
+        )
     return {"disk": None if free is None else free <= threshold,
             "authentication": True if task_auth else None if not destination_fresh else kind in {"unauthorized", "authentication", "permission"},
             "destination": None if not destination_fresh or kind in {"unauthorized", "authentication", "permission"}

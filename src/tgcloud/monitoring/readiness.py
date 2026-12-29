@@ -45,6 +45,17 @@ def admission(service: Any, used: int, free: int, *, queued: int = 0) -> dict[st
     if queued and windows["download_window"] is not None and windows["download_window"] > 0 \
             and len(service.download_tasks) >= windows["download_window"]:
         blocked.append("download_busy")
+    listener = getattr(service, "listener", None)
+    if getattr(listener, "inbox", None) is not None and windows["download_window"] is not None:
+        soft, hard = listener.inbox.limits()
+        cap = listener.download_backoff.cap
+        total = windows["download_window"]
+        windows.update(
+            listener_window=min(total, cap) if cap is not None else total,
+            listener_soft=soft,
+            listener_hard=hard,
+            chunk_wait_seconds=max(0, math.ceil(getattr(listener, "chunk_until", 0.0) - time.time())),
+        )
     return {**windows, "memory_available_bytes": available, "memory_hard_min_bytes": minimum,
             "memory_limit_bytes": getattr(snapshot, "memory_limit", None), "blocked_by": blocked}
 

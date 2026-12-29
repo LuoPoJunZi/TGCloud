@@ -63,15 +63,33 @@ def collect(data_dir: Path, *, environment: Mapping[str, str] | None = None, sta
             for kind, count in rows:
                 kind = kind if kind in KINDS else "other"
                 report["failures"][kind] = report["failures"].get(kind, 0) + count
+            admission = snapshot.get("admission") or {}
+            chunk_wait = int(admission.get("chunk_wait_seconds") or 0)
+            chunk_known_active = chunk_wait if "chunk_wait_seconds" in admission else 1
             rows = connection.execute(
                 "SELECT CASE WHEN next_retry_at>? THEN 'retry' "
                 "WHEN wait_reason='等待个人并发额度' THEN 'member' "
+                "WHEN wait_reason LIKE '等待监听账号冷却%' THEN 'listener_cooldown' "
+                "WHEN wait_reason LIKE '监听下载限速%' AND ? > 0 THEN 'listener_chunk' "
+                "WHEN wait_reason LIKE '监听分块等待%' AND ? > 0 THEN 'listener_chunk' "
+                "WHEN wait_reason LIKE '监听下载限速%' THEN 'listener_limit' "
+                "WHEN wait_reason LIKE '等待监听账号%' THEN 'listener_account' "
+                "WHEN wait_reason LIKE '已登记，等待进入监听调度%' THEN 'listener_buffer' "
+                "WHEN wait_reason='流式任务等待共享上传窗口' THEN 'stream_slot' "
                 "WHEN wait_reason='等待本地临时空间额度' THEN 'budget' "
                 "WHEN wait_reason LIKE '等待真实磁盘空间%' THEN 'disk' "
-                "WHEN (wait_reason IS NULL OR wait_reason='') AND ? IS NOT NULL THEN ? "
+                "WHEN (wait_reason IS NULL OR wait_reason='' OR (wait_reason LIKE '监听分块等待%' AND ? = 0)) AND ? IS NOT NULL THEN ? "
                 "ELSE 'other' END AS kind,COUNT(*) "
                 "FROM tasks WHERE state='queued' AND cancel_requested=0 GROUP BY kind",
-                (time.time(), snapshot.get("queue_wait"), snapshot.get("queue_wait"))).fetchall()
+                (
+                    time.time(),
+                    chunk_wait,
+                    chunk_known_active,
+                    chunk_known_active,
+                    snapshot.get("queue_wait"),
+                    snapshot.get("queue_wait"),
+                ),
+            ).fetchall()
             report["waiting"] = {kind: count for kind, count in rows}
     except sqlite3.Error:
         report["failures"] = {"unchecked": 0}

@@ -154,10 +154,17 @@ func managerNames(root string) ([]string, error) {
 	if exists("src/tgcloud/persistence/paths.py") {
 		names = append(names, "src/tgcloud/persistence/paths.py")
 	}
+	if exists("src/tgcloud/domain/readiness_schema.py") {
+		names = append(names, "src/tgcloud/domain/readiness_schema.py")
+	}
+	if exists("packaging/external-webdav.json") {
+		names = append(names, "packaging/external-webdav.json")
+	}
 	directories := []string{"cli", "deployment", "addons"}
+	// Preserve verification of historical installed manager bundles containing Compose.
 	if exists("src/tgcloud/compose/management.py") {
 		directories = append(directories, "compose")
-		names = append(names, "packaging/compose/docker-compose.clouddrive2.yml", "packaging/compose-https.sh", "packaging/external-webdav.json")
+		names = append(names, "packaging/compose/docker-compose.clouddrive2.yml", "packaging/compose-https.sh")
 	}
 	for _, dir := range directories {
 		branch := filepath.Join(root, "src/tgcloud", dir)

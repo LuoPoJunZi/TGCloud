@@ -63,6 +63,14 @@ def recover_tasks(conn: sqlite3.Connection, download_dir: Path, *, task_id: int 
                 # A restart must not retry a MOVE whose result is unknown.
                 recovered["failed"] += 1
                 continue
+            if (
+                row["state"] == "waiting_upload"
+                and float(row["next_retry_at"] or 0) > 0
+                and row["failure_kind"] in {"server", "network"}
+            ):
+                # The ordinary scheduler checks the deadline, gateway and local identity.
+                recovered["waiting_upload"] += 1
+                continue
             row_task_id = int(row["id"])
             local_path = Path(row["local_path"]) if row["local_path"] else None
             if row["transfer_mode"] == "stream":

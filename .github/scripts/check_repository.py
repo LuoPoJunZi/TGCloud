@@ -12,11 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD_FILES = (
-    "packaging/compose-https.sh", "src/tgcloud/compose/https.py", "src/tgcloud/compose/access.py",
-    "src/tgcloud/compose/management.py", "src/tgcloud/compose/lifecycle.py", "src/tgcloud/compose/releases.py",
-    "src/tgcloud/compose/maintenance.py", "src/tgcloud/compose/webdav.py", "docs/operations-guide.md",
-    "packaging/compose-release.json", ".github/scripts/compose_release.py",
-    ".github/workflows/compose-bundles.yml", "docs/compose-guide.md",
+    "docs/operations-guide.md",
     "install.sh", "packaging/external-webdav.json", ".github/scripts/release_metadata.py",
     "scripts/run_source.py", "pyproject.toml", "requirements/bot.lock.txt", "requirements/dev.lock.txt",
     "src/tgcloud/__init__.py", "src/tgcloud/version.py", "src/tgcloud/app.py",

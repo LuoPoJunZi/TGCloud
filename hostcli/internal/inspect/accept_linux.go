@@ -73,7 +73,7 @@ func acceptBot(directory string, checkGateway bool, architecture string, progres
 		return err
 	}
 	if bot.Health != "healthy" || bot.Project == "" || bot.Directory != directory || bot.Service != botName ||
-		bot.Mode == "compose" || !hasMounts(bot, directory, map[string]string{
+		!hasMounts(bot, directory, map[string]string{
 		"/data": "data", "/config": "config", "/downloads": "downloads", "/logs": "logs",
 	}) {
 		return errors.New("待验收的 Bot 未通过健康或一键安装归属检查")

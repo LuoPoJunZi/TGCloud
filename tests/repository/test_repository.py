@@ -167,7 +167,7 @@ class RepositoryContractTests(unittest.TestCase):
     def test_document_index_covers_existing_public_guides(self):
         index = (ROOT / "docs/README.md").read_text(encoding="utf-8")
         for guide in (
-            "install.md", "compose-guide.md", "configuration-guide.md", "bot-guide.md",
+            "install.md", "configuration-guide.md", "bot-guide.md",
             "listening-guide.md", "operations-guide.md", "backup-and-recovery.md",
             "security.md", "development.md", "naming-guide.md", "network-guide.md", "faq.md",
         ):
@@ -342,7 +342,6 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn("permissions: {}", workflow)
         self.assertIn("actions: write", workflow)
         for name in (
-            "Compose deployment bundles",
             "docs-quality",
             "release",
             "repository-quality",

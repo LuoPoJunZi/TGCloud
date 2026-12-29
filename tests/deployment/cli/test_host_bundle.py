@@ -25,8 +25,9 @@ class HostBundleTests(unittest.TestCase):
                 marker = runtime_installer.install(source=ROOT, root=root, command=command)
             bundle = next((root / "runtime").iterdir())
             self.assertEqual(runtime.verify(bundle), marker)
-            self.assertIn("src/tgcloud/compose/management.py", marker["files"])
-            for entry in ("install", "lan", "manage", "listen", "webdav", "uninstall", "compose"):
+            self.assertNotIn("src/tgcloud/compose/management.py", marker["files"])
+            self.assertIn("packaging/external-webdav.json", marker["files"])
+            for entry in ("install", "lan", "manage", "listen", "webdav", "uninstall"):
                 with self.subTest(command=entry):
                     result = subprocess.run([sys.executable, "-I", "-S", "-B",
                         str(bundle / "src/tgcloud/deployment/runtime.py"), entry, "--help"],

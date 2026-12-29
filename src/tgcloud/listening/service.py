@@ -21,6 +21,7 @@ from tgcloud.listening.source_reader import (
     ListenerRateLimited,
     ListenerReadError,
     ReceiveLimited,
+    SourceAccessDenied,
     album_captions,
     connected_identity,
     destination,
@@ -31,6 +32,13 @@ from tgcloud.listening.source_reader import (
 from tgcloud.listening.source_reader import CheckedSource as _BaseCheckedSource
 from tgcloud.listening.transport import FLOOD_WAITS, DownloadBackoff
 from tgcloud.monitoring.observations import record_event
+from tgcloud.persistence.inbox import (
+    BUFFER_WAIT,
+    GAP_STATUS,
+    QUEUE_STATES,
+    ListenerInbox,
+    event_room,
+)
 from tgcloud.persistence.plans import Plans, source_display_name
 
 __all__ = [
@@ -41,6 +49,7 @@ __all__ = [
     "MAINTENANCE_BACKLOG_INTERVAL",
     "MAINTENANCE_INTERVAL",
     "POLL_ROUND_BUDGET",
+    "QUEUE_FULL_STATUS",
     "SOURCE_POLL_TIMEOUT",
     "CheckedSource",
     "Listener",
@@ -48,7 +57,9 @@ __all__ = [
     "ListenerConnectionError",
     "ListenerRateLimited",
     "ListenerReadError",
+    "QueueFull",
     "ReceiveLimited",
+    "SourceAccessDenied",
     "album_captions",
     "connected_identity",
     "message_caption",
@@ -63,6 +74,11 @@ SOURCE_POLL_TIMEOUT = 30
 POLL_ROUND_BUDGET = 30
 MAINTENANCE_INTERVAL = 60
 MAINTENANCE_BACKLOG_INTERVAL = 5
+QUEUE_FULL_STATUS = "资源受限：监听队列或来源名额已满，保留进度，60 秒后重查"
+
+
+class QueueFull(ReceiveLimited):
+    """The same message must be retried once the shared queue drains."""
 
 
 class CheckedSource(_BaseCheckedSource):
@@ -97,6 +113,7 @@ class Listener:
             owner.settings.allowed_user_id,
         )
         self.plans = Plans(self.db, self.admin)
+        self.inbox = ListenerInbox(self.plans.c, lock=self.db._lock)
         self.client = None
         self._session = None
         self._last_notice = None
@@ -106,6 +123,8 @@ class Listener:
         self._maintenance_warning = False
         self._connect_failures = 0
         self.download_backoff = DownloadBackoff()
+        self.chunk_until = self.inbox.chunk_deadline()
+        self._slow_poll_until = 0.0
         self.wait_records = OrderedDict()
 
     def record_wait(self, task: dict[str, Any], seconds: int) -> bool:
@@ -141,10 +160,16 @@ class Listener:
         active = sum(r["until"] > time.monotonic() for r in records)
         return f"Telegram 等待：{count} 次、累计约 {seconds} 秒；" + (f"当前 {active} 项等待" if active else "当前无等待") + "（本次进程最近 64 项任务）"
 
-    def download_limited(self) -> None:
+    def download_limited(self, seconds: int = 0, *, cooldown_seconds: int = 0) -> None:
+        if seconds:
+            until = time.time() + seconds
+            if until > self.chunk_until:
+                self.chunk_until = until
+                self.inbox.remember_chunk_deadline(until)
+        self._slow_poll_until = time.monotonic() + self.download_backoff.RECOVER_INTERVAL
         # Keep this signal separate from the resource window shared by manual tasks.
         window = getattr(self.owner, "download_window", None)
-        self.download_backoff.limited(getattr(window, "value", 1))
+        self.download_backoff.limited(getattr(window, "value", 1), seconds, cooldown_seconds=cooldown_seconds)
 
     def require_admin(self, actor: int) -> None:
         self.plans.authorize(actor, admin=True)
@@ -405,16 +430,19 @@ class Listener:
                 (source["account"], source["chat"], message.id),
             ).fetchone():
                 return
-            if c.execute("SELECT count(*) FROM listener_events").fetchone()[0] >= 20000:
+            if not event_room(c):
                 raise ReceiveLimited("接收记录达到上限，暂停推进；请处理待确认记录")
         item, matched, reason, naming = self.preview(source, message, caption)
         if not matched:
             self.journal(source, message.id, reason, attachment=item["attachment"])
             return
-        if self.db.count_states(("queued", "reserved", "downloading", "streaming")) >= 100:
-            raise ReceiveLimited(
+        soft, _ = self.inbox.limits()
+        depth = self.db.count_states(QUEUE_STATES)
+        if self.inbox.full(depth, source["id"]):
+            raise QueueFull(
                 "资源受限：队列达到监听接收上限；保留进度，优先处理手动任务"
             )
+        listener_depth = self.db.count_states(QUEUE_STATES, listener_only=True)
         plan, created = self.plans.create(
             self.admin,
             item,
@@ -428,6 +456,8 @@ class Listener:
         if not source["config"]["confirmation"]:
             try:
                 task, task_created = self.plans.submit(self.admin, plan["id"], plan["revision"])
+                if task_created and task and listener_depth >= soft:
+                    self.db.set_wait_reason(task["id"], BUFFER_WAIT, states=("queued",))
                 if task_created and task and item.get("group"):
                     hook = getattr(self.owner, "_register_batch_task", None)
                     if callable(hook):
@@ -441,10 +471,7 @@ class Listener:
             except (ValueError, RuntimeError):
                 # Persist the exact admission boundary: registered is not the same as queued.
                 with self.plans.transaction(self.admin, admin=True):
-                    self.db._conn.execute(
-                        "UPDATE listener_events SET result='等待额度或配置核对（待确认保留）' WHERE plan=?",
-                        (plan["id"],),
-                    )
+                    self.inbox.hold_plan(plan["id"])
         if created and (self._last_notice is None or time.monotonic() - self._last_notice > 60):
             self._last_notice = time.monotonic()
             await self.owner._notify(
@@ -558,6 +585,8 @@ class Listener:
             "ChatAdminRequiredError", "ChatForwardsRestrictedError", "MediaEmptyError",
         }:
             status, paused = "来源或附件读取被拒绝，已暂停；核对权限后手动启用", True
+        elif isinstance(exc, QueueFull):
+            status = QUEUE_FULL_STATUS
         elif (
             isinstance(exc, ReceiveLimited)
             or isinstance(exc, ValueError)
@@ -607,6 +636,15 @@ class Listener:
         sources = self.plans.sources(self.admin)
         sources = ([s for s in sources if s["id"] > self._poll_after]
                    + [s for s in sources if s["id"] <= self._poll_after])
+        # Give one due blocked source first access to a newly available slot.
+        blocked = self.plans.oldest_blocked(self.admin, QUEUE_FULL_STATUS, time.time())
+        if blocked is not None:
+            for index, candidate in enumerate(sources):
+                if candidate["id"] == blocked:
+                    sources.insert(0, sources.pop(index))
+                    break
+        # Spread large source lists over rotating rounds instead of bursts.
+        remaining = 4 if started < self._slow_poll_until else 8
         for saved in sources:
             value = account.state(self.db)
             if (self.owner._stop.is_set() or not value["enabled"]
@@ -620,6 +658,24 @@ class Listener:
                     or source["account"] != value["account"]):
                 continue
             self._poll_after = source["id"]
+            # Only defer sources already blocked on a matching attachment.
+            # Do not refresh polled_at or advance the cursor on a local check.
+            if (
+                source.get("status") == QUEUE_FULL_STATUS
+                and self.inbox.full(self.db.count_states(QUEUE_STATES), source["id"])
+            ):
+                with self.plans.transaction(self.admin, admin=True):
+                    if self.inbox.cursor(source) is not None:
+                        if source.get("polled_at") and time.time() - source["polled_at"] > LOOKBACK:
+                            self.inbox.mark_gap(source, source["cursor"])
+                            status = GAP_STATUS
+                        else:
+                            status = QUEUE_FULL_STATUS
+                        self.inbox.fail(source, status, False)
+                remaining -= 1
+                if remaining <= 0 or time.monotonic() - started >= POLL_ROUND_BUDGET:
+                    return
+                continue
             try:
                 await asyncio.wait_for(self.poll(source), timeout=SOURCE_POLL_TIMEOUT)
             except Exception as exc:  # noqa: BLE001 - isolate external source failures
@@ -627,7 +683,8 @@ class Listener:
                     return  # An old request must not revoke a replacement account/client.
                 if not await self.source_failure(source, exc):
                     return
-            if time.monotonic() - started >= POLL_ROUND_BUDGET:
+            remaining -= 1
+            if remaining <= 0 or time.monotonic() - started >= POLL_ROUND_BUDGET:
                 return
 
     async def run(self) -> None:

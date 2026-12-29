@@ -15,7 +15,7 @@ from tgcloud.persistence import bundle
 
 
 class SnapshotTests(SnapshotFixture):
-    def test_compose_metadata_only_enters_explicit_compose_backup(self):
+    def test_unexpected_metadata_is_excluded_from_instance_backup(self):
         for edition in PRODUCTS:
             with self.subTest(edition=edition):
                 instance, _, _ = self.fixture(edition)
@@ -25,8 +25,6 @@ class SnapshotTests(SnapshotFixture):
                 script_files = backup.selected_files(instance)
                 self.assertFalse(names & script_files.keys())
                 self.assertIn("tgcloud-release.json", script_files)
-                instance.deployment_mode = "compose"
-                self.assertTrue(names <= backup.selected_files(instance).keys())
                 self.assertEqual((instance.directory / ".env").read_bytes(), b"SYNTHETIC_BACKUP_FIXTURE=true\n")
 
     def test_both_editions_backup_database_session_identity_and_restore_exact_services(self):

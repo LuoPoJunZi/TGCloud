@@ -119,28 +119,9 @@ func readHTTPSPrivate(path string, limit int64) ([]byte, error) {
 }
 
 func (entry httpsEntry) sharedStateAvailable() error {
-	path := filepath.Join(entry.root, "state")
-	for _, name := range []string{"compose-transaction.json", "external-transaction.json"} {
-		if _, err := os.Lstat(filepath.Join(path, name)); !errors.Is(err, os.ErrNotExist) {
-			return errors.New("共享代理还有待处理的事务；停止，保留现有入口")
-		}
-	}
-	registry := filepath.Join(path, "compose-instances.json")
-	if _, err := os.Lstat(registry); errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	raw, err := readHTTPSPrivate(registry, 65536)
-	var ownership struct {
-		Format         int
-		Owner, Project string
-		Instances      map[string]json.RawMessage
-	}
-	var fields map[string]json.RawMessage
-	if err != nil || json.Unmarshal(raw, &ownership) != nil || json.Unmarshal(raw, &fields) != nil ||
-		len(fields) != 4 || fields["format"] == nil || fields["owner"] == nil || fields["project"] == nil ||
-		fields["instances"] == nil || ownership.Format != 1 || ownership.Owner != "tgcloud.compose.https" ||
-		ownership.Project != "tgcloud" || ownership.Instances == nil || len(ownership.Instances) != 0 {
-		return errors.New("共享代理归属无法核对或仍承载独立 Compose，未修改入口")
+	path := filepath.Join(entry.root, "state", "external-transaction.json")
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("共享代理还有待处理的事务；停止，保留现有入口")
 	}
 	return nil
 }

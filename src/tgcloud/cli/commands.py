@@ -14,7 +14,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(prog="tgcloud", description="TGCloud Linux 安装与维护入口")
     parser.add_argument("--version", action="version", version="TGCloud CLI v" + VERSION)
-    parser.add_argument("command", choices=("install", "lan", "uninstall", "webdav", "manage", "compose", "proxy", "naming-preview", "listen"), nargs="?", default="manage")
+    parser.add_argument("command", choices=("install", "lan", "uninstall", "webdav", "manage", "proxy", "naming-preview", "listen"), nargs="?", default="manage")
     # Leave every existing Edition-specific option to its original parser.
     arguments = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(arguments[:1])
@@ -26,9 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in {"install", "lan"} and not remaining:
         from .management import main as management
         return management([], mode_hint="public" if args.command == "install" else "lan")
-    if args.command == "compose":
-        from tgcloud.compose.management import main as operation
-    elif args.command == "listen":
+    if args.command == "listen":
         from tgcloud.deployment.ops.listening import main as operation
     elif args.command == "naming-preview":
         from .naming import main as operation

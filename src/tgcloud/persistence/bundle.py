@@ -77,7 +77,7 @@ def pack(snapshot: Path, archive: Path, edition: str, source_version: str) -> No
     selected = [*required(edition, database), "config", "clouddrive/config"]
     if (snapshot / "data/listener/personal.session").is_file():
         selected.append("data/listener/personal.session")
-    for optional in ("tgcloud-release.json", "tgcloud-source.json", "tgcloud-compose.json", "compose-bundle.json", "compose-access.json"):
+    for optional in ("tgcloud-release.json", "tgcloud-source.json"):
         if (snapshot / optional).is_file():
             selected.append(optional)
     records = {}
@@ -168,7 +168,7 @@ def verified_snapshot(archive: Path, scratch: Path, edition: str, target_version
         total = 0
         for name, record in records.items():
             validate_name(name)
-            if (name not in {*required(edition, database), "tgcloud-release.json", "tgcloud-source.json", "tgcloud-compose.json", "compose-bundle.json", "compose-access.json", "data/listener/personal.session"}
+            if (name not in {*required(edition, database), "tgcloud-release.json", "tgcloud-source.json", "data/listener/personal.session"}
                     and not name.startswith(("config/", gateway))):
                 raise ValueError("entry outside declared snapshot scope")
             if name.endswith(("-wal", "-shm", "-journal")):
