@@ -500,7 +500,7 @@ class LifecycleTests(unittest.TestCase):
         domain = "cd.example.com"
         (self.adapter.assets / "webroot").mkdir(parents=True, exist_ok=True)
         self.adapter.docker.command = Mock(side_effect=["", "", "", ""])
-        with patch("tgcloud.deployment.proxy.external_certificates.time.sleep") as sleeper:
+        with patch("os.chown", create=True), patch("tgcloud.deployment.proxy.external_certificates.time.sleep") as sleeper:
             # 4 failed attempts raise ValueError
             with self.assertRaisesRegex(ValueError, "HTTP-01"):
                 ExternalEntry.verify_webroot(self.adapter, domain)
@@ -513,7 +513,7 @@ class LifecycleTests(unittest.TestCase):
 
         succeed_on_second.calls = 0
         self.adapter.docker.command = Mock(side_effect=succeed_on_second)
-        with patch("tgcloud.deployment.proxy.external_certificates.time.sleep"):
+        with patch("os.chown", create=True), patch("tgcloud.deployment.proxy.external_certificates.time.sleep"):
             ExternalEntry.verify_webroot(self.adapter, domain)
         self.assertEqual(self.adapter.docker.command.call_count, 2)
 
