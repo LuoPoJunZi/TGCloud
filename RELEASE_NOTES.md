@@ -1,3 +1,17 @@
+## TGCloud v0.3.1
+
+- 更新 CloudDrive2 网关镜像和 Bot Python 基础镜像的固定摘要，继续使用 AMD64／ARM64 原生架构校验。
+- 更新开发与质量检查依赖，包括 PyYAML、Pygments、urllib3、cyclonedx-python-lib 和 idna，并保留完整哈希锁定。
+- 依赖和镜像更新不改变 Bot 配置、数据库格式或公网与可信内网安装入口。
+
+## 安装与升级
+
+公网一键安装运行 `bash <(curl -fsSL https://raw.githubusercontent.com/LuoPoJunZi/TGCloud/main/install.sh)`。可信内网在命令末尾追加 `--lan`。已有实例可通过安装向导或 `tgcloud` 管理菜单升级。详见[安装指南](https://github.com/LuoPoJunZi/TGCloud/blob/v0.3.1/docs/install.md)
+
+## 发布附件
+
+GitHub Actions 从同一个标签自动生成源码包和 SHA256 校验文件。源码包随附 Linux AMD64 和 ARM64 的 Go 宿主工具。
+
 ## TGCloud v0.3.0
 
 - 移除独立 Docker Compose 部署链路，仅保留面向 CloudDrive2 的一键安装脚本（公网 HTTPS 与可信内网）及对应宿主工具、文档与 CI 验证。
